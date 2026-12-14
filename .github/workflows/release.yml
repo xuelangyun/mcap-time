@@ -30,8 +30,8 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Download Go modules
-        run: go mod download
+      - name: Resolve dependencies and generate checksums
+        run: go mod tidy
 
       - name: Embed Windows executable icon
         shell: pwsh
@@ -69,8 +69,8 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Download Go modules
-        run: go mod download
+      - name: Resolve dependencies and generate checksums
+        run: go mod tidy
 
       - name: Validate frontend script
         run: node --check web/app.js
