@@ -757,6 +757,7 @@
       const topicActions = document.createElement("div");
       topicActions.className = "topic-play-actions";
       for (const topic of topics) {
+        if (!isPlayableTopic(topic.topic)) continue;
         const playButton = document.createElement("button");
         playButton.type = "button";
         playButton.className = "topic-play-btn";
@@ -800,6 +801,10 @@
     attachTableSortBehavior(table, "detailDurationSort");
     wrapper.appendChild(table);
     return wrapper;
+  }
+
+  function isPlayableTopic(topic) {
+    return !String(topic || "").toLowerCase().includes("image_rect_raw");
   }
 
   function shortTopicName(topic) {
