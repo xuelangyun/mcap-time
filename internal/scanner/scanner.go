@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -283,46 +284,59 @@ func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
 
 // inspectDir 探测目录是否直接包含 FIN.mcap，并返回按名称升序排序的直接子目录名列表
 func inspectDir(dirPath string) (bool, []string, error) {
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return false, nil, fmt.Errorf("读取目录 %s 失败: %w", dirPath, err)
-	}
-
 	hasFin := false
-	subDirs := make([]string, 0, len(entries))
-	for _, entry := range entries {
+	subDirs := make([]string, 0, 32)
+	err := readDirBatches(dirPath, func(entry os.DirEntry) {
 		name := entry.Name()
 		if entry.IsDir() {
 			subDirs = append(subDirs, name)
-			continue
+			return
 		}
 		if IsFinMcap(name) {
 			hasFin = true
 		}
+	})
+	if err != nil {
+		return false, nil, fmt.Errorf("读取目录 %s 失败: %w", dirPath, err)
 	}
+	// ReadDir(n) 按文件系统返回顺序读取；显式排序以保持原有扫描顺序。
 	sort.Strings(subDirs)
 	return hasFin, subDirs, nil
 }
 
-// scanItemDir 解析单条数据目录下的 *.FIN.mcap 文件
-func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult {
-	entries, err := os.ReadDir(dirPath)
+// readDirBatches 分批读取目录项，避免 os.ReadDir 一次性分配完整的 DirEntry 切片。
+// visit 只在当前批次内同步调用；调用方如需保留名称，应自行复制到结果集合。
+func readDirBatches(dirPath string, visit func(os.DirEntry)) error {
+	dir, err := os.Open(dirPath)
 	if err != nil {
-		return ItemResult{
-			Name:         dirName,
-			Path:         dirPath,
-			Status:       StatusInvalidMcap,
-			ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
+		return err
+	}
+	defer dir.Close()
+
+	const batchSize = 256
+	for {
+		entries, readErr := dir.ReadDir(batchSize)
+		for _, entry := range entries {
+			visit(entry)
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			return readErr
 		}
 	}
+}
 
+// scanItemDir 解析单条数据目录下的 *.FIN.mcap 文件
+func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult {
 	finFiles := make([]string, 0, 2)
 	otherMcap := make([]string, 0, 2)
 	fileCount := 0
 
-	for _, entry := range entries {
+	err := readDirBatches(dirPath, func(entry os.DirEntry) {
 		if entry.IsDir() {
-			continue
+			return
 		}
 		fileCount++
 		name := entry.Name()
@@ -330,6 +344,14 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult
 			finFiles = append(finFiles, name)
 		} else if strings.HasSuffix(name, ".mcap") {
 			otherMcap = append(otherMcap, name)
+		}
+	})
+	if err != nil {
+		return ItemResult{
+			Name:         dirName,
+			Path:         dirPath,
+			Status:       StatusInvalidMcap,
+			ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
 		}
 	}
 	sort.Strings(finFiles)
