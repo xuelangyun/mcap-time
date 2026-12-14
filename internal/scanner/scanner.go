@@ -268,8 +268,11 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 	groups := make([]GroupResult, len(subDirs))
 	var tasks []scanTask
 	if includeTasks {
-		// 任务数量通常接近条目数；先按已发现条目数量动态扩容，避免默认单线程分配任务数组。
-		tasks = make([]scanTask, 0, len(subDirs)*8)
+		taskCount := 0
+		for _, children := range childSubDirs {
+			taskCount += len(children)
+		}
+		tasks = make([]scanTask, 0, taskCount)
 	}
 	for gIdx, groupName := range subDirs {
 		groupPath := filepath.Join(rootPath, groupName)
