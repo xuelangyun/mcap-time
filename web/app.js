@@ -475,7 +475,7 @@
       nameCell.title = entry.group.name;
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
-      durationCell.textContent = `${formatHMS(entry.durationNs)}  (${(entry.durationNs / 1e9).toFixed(1)}s)`;
+      durationCell.textContent = formatHMS(entry.durationNs);
 
       const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
       countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
