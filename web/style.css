@@ -1186,12 +1186,12 @@ tbody td.tabular {
 }
 
 .overview-table .overview-name { width: 45%; }
-.overview-table .overview-duration { width: 28%; text-align: right; }
-.overview-table .overview-count { width: 17%; text-align: right; }
-.overview-table .overview-error { width: 10%; text-align: right; }
+.overview-table .overview-duration { width: 28%; text-align: left; }
+.overview-table .overview-count { width: 17%; text-align: left; }
+.overview-table .overview-error { width: 10%; text-align: left; }
 
 .overview-table td:nth-child(n+2) {
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
