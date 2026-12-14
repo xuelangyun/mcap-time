@@ -207,7 +207,7 @@ func splitScanPaths(raw string) []string {
 	})
 	paths := make([]string, 0, len(parts))
 	for _, part := range parts {
-		path := strings.TrimSpace(strings.Trim(part, "`'"))
+		path := strings.TrimSpace(strings.Trim(part, "\"'`"))
 		if path != "" {
 			paths = append(paths, path)
 		}
