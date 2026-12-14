@@ -432,7 +432,7 @@
     el.sumErrHint.textContent = totalErr > 0 ? "点明细“异常”筛选" : "全部正常";
     el.anomalyCard.classList.toggle("has-anomaly", totalErr > 0);
 
-    if (res.level === "root" && groupMetrics.length > 0) {
+    if ((res.level === "root" || res.level === "multi") && groupMetrics.length > 0) {
       el.groupOverviewContainer.appendChild(buildGroupOverview(groupMetrics));
     }
 
