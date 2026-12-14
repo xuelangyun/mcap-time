@@ -21,7 +21,7 @@
     filterMode: "all", // all | ok | error
     durationSort: "none", // none | desc | asc
     durationMinSeconds: "",
-    durationMaxSeconds: ""
+    durationMaxSeconds: "",
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
