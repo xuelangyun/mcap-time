@@ -24,6 +24,7 @@ type Config struct {
 	DefaultRoot     string   // 界面自动填充的默认目录路径
 	DefaultWorkers  int      // 扫描并发度（<=1 为单线程顺序扫描）
 	WebFS           fs.FS    // 嵌入的静态资源文件系统
+	DesktopWindow   bool     // 是否由本地独立窗口承载页面
 	RequestShutdown func()   // 收到本机安全退出请求时触发
 }
 
@@ -33,6 +34,7 @@ type configResponse struct {
 	OS             string `json:"os"`             // 运行操作系统（windows / linux 等）
 	DefaultWorkers int    `json:"defaultWorkers"` // 默认扫描协程数
 	CanShutdown    bool   `json:"canShutdown"`    // 当前连接是否允许安全关闭本机服务
+	DesktopWindow  bool   `json:"desktopWindow"`  // 是否启用关闭窗口即退出
 }
 
 // scanRequest 描述 /api/scan 请求结构体
@@ -82,7 +84,22 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			OS:             runtime.GOOS,
 			DefaultWorkers: workers,
 			CanShutdown:    cfg.RequestShutdown != nil && isLoopbackClient(r),
+			DesktopWindow:  cfg.DesktopWindow,
 		})
+	})
+
+	// 独立桌面窗口关闭时通过 sendBeacon 通知主进程，确保关闭窗口后同步停止本机服务。
+	mux.HandleFunc("POST /api/window/closed", func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.DesktopWindow || cfg.RequestShutdown == nil {
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "当前服务未启用独立窗口退出"})
+			return
+		}
+		if !isSameOriginLoopbackRequest(r) {
+			writeJSON(w, http.StatusForbidden, errorResponse{Error: "窗口退出通知仅允许从本机页面发起"})
+			return
+		}
+		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已收到窗口关闭通知"})
+		cfg.RequestShutdown()
 	})
 
 	mux.HandleFunc("POST /api/shutdown", func(w http.ResponseWriter, r *http.Request) {
