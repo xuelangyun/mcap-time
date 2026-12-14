@@ -496,7 +496,7 @@
 
     const table = document.createElement("table");
     table.className = "result-table overview-table";
-    table.innerHTML = "<thead><tr><th class='overview-name'>分组</th><th class='overview-duration'>累计时长</th><th class='overview-count'>正常 / 总数</th><th class='overview-error'>异常</th></tr></thead>";
+    table.innerHTML = "<thead><tr><th class='overview-name'>分组</th><th class='overview-duration'>累计时长</th><th class='overview-size'>总大小</th><th class='overview-count'>正常 / 总数</th><th class='overview-error'>异常</th></tr></thead>";
 
     const tbody = document.createElement("tbody");
     const orderedGroups = sortByDuration(groupMetrics, (entry) => entry.durationNs);
@@ -515,6 +515,10 @@
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
       durationCell.textContent = formatHMS(entry.durationNs);
+
+      const sizeCell = createTableCell(row, "总大小", "tabular count-cell");
+      const totalSize = (entry.group.items || []).reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0);
+      sizeCell.textContent = totalSize > 0 ? formatBytes(totalSize) : "-";
 
       const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
       countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
