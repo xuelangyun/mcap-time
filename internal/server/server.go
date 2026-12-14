@@ -203,7 +203,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 // splitScanPaths 支持在单个输入框中用分号或换行分隔多个扫描目录。
 func splitScanPaths(raw string) []string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ';' || r == '；' || r == '\\n' || r == '\\r'
+		return r == ';' || r == '；' || r == '\n' || r == '\r'
 	})
 	paths := make([]string, 0, len(parts))
 	for _, part := range parts {
