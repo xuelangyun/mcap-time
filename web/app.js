@@ -18,6 +18,7 @@
 
   const state = {
     scanResult: null,
+    paths: [],
     selectedTopic: "",
     filterMode: "all", // all | ok | error
     detailDurationSort: "", // "" | "ascending" | "descending"
@@ -43,6 +44,8 @@
     shutdownOverlay: document.getElementById("shutdownOverlay"),
     scanForm: document.getElementById("scanForm"),
     pathInput: document.getElementById("pathInput"),
+    pathTags: document.getElementById("pathTags"),
+    addPathBtn: document.getElementById("addPathBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
     controlsRow: document.getElementById("controlsRow"),
@@ -111,8 +114,9 @@
         el.envBadge.textContent = `${cfg.os} · ${modeText}`;
         el.exitBtn.hidden = !cfg.canShutdown;
         if (cfg.defaultRoot) {
-          el.pathInput.value = cfg.defaultRoot;
-          await runScan(cfg.defaultRoot);
+          state.paths = splitPaths(cfg.defaultRoot);
+          renderPathTags();
+          await runScan();
         }
       }
     } catch (_) {
@@ -135,7 +139,8 @@
 
     el.scanForm.addEventListener("submit", async (evt) => {
       evt.preventDefault();
-      await runScan(el.pathInput.value);
+      addPendingPath();
+      await runScan();
     });
 
     el.groupOverviewContainer.addEventListener("click", (evt) => {
@@ -187,9 +192,23 @@
       });
     }
 
+    el.addPathBtn.addEventListener("click", addPendingPath);
+    el.pathTags.addEventListener("click", (evt) => {
+      const removeBtn = evt.target.closest("[data-remove-path]");
+      if (!removeBtn) return;
+      state.paths.splice(Number(removeBtn.dataset.removePath), 1);
+      renderPathTags();
+    });
+    el.pathInput.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        addPendingPath();
+      }
+    });
+
     el.browseBtn.addEventListener("click", async () => {
       el.dirDialog.showModal();
-      const startPath = el.pathInput.value.trim();
+      const startPath = el.pathInput.value.trim() || state.paths[state.paths.length - 1] || "";
       await loadDirectory(startPath, true);
     });
 
@@ -202,9 +221,8 @@
 
     el.dirConfirmBtn.addEventListener("click", async () => {
       if (!state.dirBrowseCurrent) return;
-      el.pathInput.value = state.dirBrowseCurrent;
+      addPath(state.dirBrowseCurrent);
       el.dirDialog.close("confirm");
-      await runScan(state.dirBrowseCurrent);
     });
 
     el.deleteDialog.addEventListener("close", () => {
@@ -262,10 +280,53 @@
     }
   }
 
-  async function runScan(rawPath) {
-    const path = rawPath.trim();
-    if (!path) {
-      showError("请输入要统计的目录路径。");
+  function splitPaths(raw) {
+    return String(raw || "").split(/[;；\r\n]+/).map((p) => p.trim().replace(/^["'`]|["'`]$/g, "")).filter(Boolean);
+  }
+
+  function addPath(path) {
+    const normalized = String(path || "").trim().replace(/^["'`]|["'`]$/g, "");
+    if (!normalized) return;
+    if (state.paths.some((p) => p.toLowerCase() === normalized.toLowerCase())) {
+      showNotice("该目录已添加。");
+      return;
+    }
+    state.paths.push(normalized);
+    renderPathTags();
+    el.pathInput.value = "";
+  }
+
+  function addPendingPath() {
+    const pending = splitPaths(el.pathInput.value);
+    if (!pending.length) return;
+    pending.forEach(addPath);
+    el.pathInput.value = "";
+  }
+
+  function renderPathTags() {
+    el.pathTags.replaceChildren();
+    state.paths.forEach((path, index) => {
+      const tag = document.createElement("span");
+      tag.className = "path-tag";
+      const label = document.createElement("span");
+      label.className = "path-tag-label";
+      label.textContent = path;
+      label.title = path;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "path-tag-remove";
+      remove.dataset.removePath = String(index);
+      remove.setAttribute("aria-label", `删除目录 ${path}`);
+      remove.textContent = "×";
+      tag.append(label, remove);
+      el.pathTags.appendChild(tag);
+    });
+  }
+
+  async function runScan() {
+    const path = state.paths.join(";");
+    if (!state.paths.length) {
+      showError("请先添加至少一个目录路径。");
       return;
     }
 
