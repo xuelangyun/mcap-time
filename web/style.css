@@ -51,7 +51,8 @@ code,
 }
 
 .header-inner {
-  max-width: 1440px;
+  width: 100%;
+  max-width: 1920px;
   margin-inline: auto;
   padding: 0.45rem 1rem;
   display: flex;
@@ -1478,4 +1479,64 @@ th[aria-sort="descending"] .sort-indicator::after {
   ::view-transition-new(*) {
     animation: none;
   }
+}
+
+
+/* 本机程序安全退出入口与结果页状态 */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.exit-warning {
+  margin: 0;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.exit-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+#shutdownDialog {
+  width: min(460px, calc(100vw - 2rem));
+}
+
+.shutdown-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(243, 245, 248, 0.94);
+  backdrop-filter: blur(3px);
+}
+
+.shutdown-overlay[hidden] {
+  display: none;
+}
+
+.shutdown-card {
+  width: min(440px, 100%);
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.12);
+  text-align: center;
+}
+
+.shutdown-card h1 {
+  margin: 0 0 0.55rem;
+  font-size: 1.15rem;
+}
+
+.shutdown-card p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.86rem;
 }
