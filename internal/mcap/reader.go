@@ -121,6 +121,7 @@ func newSummaryState() *summaryState {
 type Parser struct {
 	summaryBuf []byte // Summary 段复用缓冲区
 	msgIdxBuf  []byte // MessageIndex 复用缓冲区
+	readBuf    []byte // 相邻 MessageIndex 连续读取缓冲区
 }
 
 // NewParser 创建可复用缓冲区的 MCAP 解析器
@@ -128,6 +129,7 @@ func NewParser() *Parser {
 	return &Parser{
 		summaryBuf: make([]byte, 0, 2<<20),
 		msgIdxBuf:  make([]byte, 0, 128<<10),
+		readBuf:   make([]byte, 0, 2<<20),
 	}
 }
 
@@ -271,29 +273,10 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 		return state.tasks[i].offset < state.tasks[j].offset
 	})
 
-	// 单向升序 ReadAt 读取 MessageIndex（无需解压 Chunk）
-	ranges := make(map[uint16]timeRange, len(state.videoChannels))
-	for _, task := range state.tasks {
-		tr, ok, err := p.readMessageIndexRange(f, fileSize, task.offset, task.cid)
-		if err != nil {
-			return FileResult{}, err
-		}
-		if !ok {
-			continue
-		}
-		cur := ranges[task.cid]
-		if !cur.hasTime {
-			cur = tr
-		} else {
-			if tr.minNS < cur.minNS {
-				cur.minNS = tr.minNS
-			}
-			if tr.maxNS > cur.maxNS {
-				cur.maxNS = tr.maxNS
-			}
-			cur.count += tr.count
-		}
-		ranges[task.cid] = cur
+	// MessageIndex 已按文件偏移排序；合并相邻索引读取，减少小块 I/O。
+	ranges, err := p.readMessageIndexRanges(f, fileSize, state.tasks)
+	if err != nil {
+		return FileResult{}, err
 	}
 
 	// 组装每个视频 topic 的最终统计结果
@@ -337,6 +320,126 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 		return res.VideoTopics[i].Topic < res.VideoTopics[j].Topic
 	})
 	return res, nil
+}
+
+const (
+	maxIndexBatchGap  = 256 << 10 // 相邻索引间隙不超过 256 KiB 时尝试合并
+	maxIndexBatchSize = 8 << 20   // 单次连续读取最多 8 MiB
+)
+
+// readMessageIndexRanges 按文件偏移升序合并相邻索引，降低小块随机 I/O。
+func (p *Parser) readMessageIndexRanges(f *os.File, fileSize int64, tasks []offsetTask) (map[uint16]timeRange, error) {
+	ranges := make(map[uint16]timeRange, 8)
+	for i := 0; i < len(tasks); {
+		j := i + 1
+		for j < len(tasks) &&
+			tasks[j].offset > tasks[j-1].offset &&
+			tasks[j].offset-tasks[j-1].offset <= maxIndexBatchGap &&
+			tasks[j].offset-tasks[i].offset <= maxIndexBatchSize {
+			j++
+		}
+
+		// 至少两条索引且整段不超过上限时，合并为一次连续读取。
+		batched := false
+		if j-i >= 2 {
+			last := tasks[j-1]
+			var hdr [9]byte
+			n, err := f.ReadAt(hdr[:], int64(last.offset))
+			if err == nil && n == len(hdr) && hdr[0] == opMessageIndex {
+				lastLen := binary.LittleEndian.Uint64(hdr[1:9])
+				end := last.offset + 9 + lastLen
+				start := tasks[i].offset
+				if lastLen >= 6 && lastLen <= maxMsgIdxSize &&
+					end <= uint64(fileSize-tailLen) && end > start &&
+					end-start <= maxIndexBatchSize {
+					batchLen := int(end - start)
+					if cap(p.readBuf) < batchLen {
+						p.readBuf = make([]byte, batchLen)
+					} else {
+						p.readBuf = p.readBuf[:batchLen]
+					}
+					readN, readErr := f.ReadAt(p.readBuf, int64(start))
+					if readErr == nil && readN == batchLen {
+						for k := i; k < j; k++ {
+							rel := int(tasks[k].offset - start)
+							tr, ok, parseErr := parseMessageIndexRecord(p.readBuf[rel:], tasks[k].cid)
+							if parseErr != nil {
+								return nil, parseErr
+							}
+							if ok {
+								mergeTimeRange(ranges, tasks[k].cid, tr)
+							}
+						}
+						batched = true
+					}
+				}
+			}
+		}
+
+		if batched {
+			i = j
+			continue
+		}
+
+		tr, ok, err := p.readMessageIndexRange(f, fileSize, tasks[i].offset, tasks[i].cid)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			mergeTimeRange(ranges, tasks[i].cid, tr)
+		}
+		i++
+	}
+	return ranges, nil
+}
+
+func mergeTimeRange(ranges map[uint16]timeRange, cid uint16, tr timeRange) {
+	cur := ranges[cid]
+	if !cur.hasTime {
+		ranges[cid] = tr
+		return
+	}
+	if tr.minNS < cur.minNS {
+		cur.minNS = tr.minNS
+	}
+	if tr.maxNS > cur.maxNS {
+		cur.maxNS = tr.maxNS
+	}
+	cur.count += tr.count
+	ranges[cid] = cur
+}
+
+// parseMessageIndexRecord 从已读取的数据片段解析一条 MessageIndex。
+func parseMessageIndexRecord(record []byte, expectedCID uint16) (timeRange, bool, error) {
+	if len(record) < 9 || record[0] != opMessageIndex {
+		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 记录头异常", ErrCorruptFile)
+	}
+	rlen := binary.LittleEndian.Uint64(record[1:9])
+	if rlen < 6 || rlen > maxMsgIdxSize || rlen > uint64(len(record)-9) {
+		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 长度异常(%d)", ErrCorruptFile, rlen)
+	}
+	body := record[9 : 9+int(rlen)]
+	cid := binary.LittleEndian.Uint16(body[0:2])
+	if cid != expectedCID {
+		return timeRange{}, false, nil
+	}
+	arrLen := binary.LittleEndian.Uint32(body[2:6])
+	if uint64(6)+uint64(arrLen) > rlen {
+		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 数组越界", ErrCorruptFile)
+	}
+	count := uint64(arrLen / 16)
+	if count == 0 {
+		return timeRange{}, false, nil
+	}
+	records := body[6 : 6+int(count*16)]
+	minTS := binary.LittleEndian.Uint64(records[0:8])
+	maxTS := minTS
+	for i := 16; i < len(records); i += 16 {
+		ts := binary.LittleEndian.Uint64(records[i : i+8])
+		if ts < minTS { minTS = ts }
+		if ts > maxTS { maxTS = ts }
+	}
+	return timeRange{hasTime:true,minNS:minTS,maxNS:maxTS,count:count}, true, nil
 }
 
 // readMessageIndexRange 在指定偏移读取一条未压缩 MessageIndex 记录并提取精确首尾时间戳
