@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"container/list"
 	"encoding/binary"
 	"errors"
@@ -173,11 +174,6 @@ func probeFirstTopicFrame(reader *mcap.Reader, topic string) (videoProbeResponse
 	var lastErr error
 
 	for {
-		select {
-		case <-ctx.Done():
-			return videoProbeResponse{}, nil, ctx.Err()
-		default:
-		}
 		schema, channel, next, nextErr := messages.NextInto(&msg)
 		if errors.Is(nextErr, io.EOF) {
 			break
@@ -240,6 +236,11 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 	collecting := false
 
 	for {
+		select {
+		case <-ctx.Done():
+			return videoProbeResponse{}, nil, ctx.Err()
+		default:
+		}
 		schema, channel, next, nextErr := messages.NextInto(&msg)
 		if errors.Is(nextErr, io.EOF) {
 			break
