@@ -22,7 +22,7 @@ import (
 var webFS embed.FS
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8077", "HTTP 服务监听地址（默认端口 8077；局域网/服务器访问可设为 0.0.0.0:8077）")
+	addr := flag.String("addr", "127.0.0.1:0", "HTTP 服务监听地址（默认由操作系统自动分配空闲随机端口；局域网/服务器访问可设为 0.0.0.0:端口）")
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
 	flag.Parse()
@@ -44,13 +44,19 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:              *addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	browserURL, err := makeBrowserURL(*addr)
+	// 先由操作系统分配空闲端口，避免固定端口与其他程序冲突。
+	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
+		log.Fatalf("启动 HTTP 监听失败（%s）: %v", *addr, err)
+	}
+	listenAddr := listener.Addr().String()
+	browserURL, err := makeBrowserURL(listenAddr)
+	if err != nil {
+		_ = listener.Close()
 		log.Fatalf("解析浏览器访问地址失败: %v", err)
 	}
 
@@ -59,8 +65,8 @@ func main() {
 		if *workers > 1 {
 			mode = fmt.Sprintf("并发 %d 协程", *workers)
 		}
-		log.Printf("MCAP 视频时长统计工具已启动: %s （监听地址: %s，扫描模式: %s）", browserURL, *addr, mode)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("MCAP Time 已启动: %s （监听地址: %s，扫描模式: %s）", browserURL, listenAddr, mode)
+		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP 服务异常退出: %v", err)
 		}
 	}()
