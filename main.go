@@ -122,7 +122,9 @@ func openBrowser(pageURL string) error {
 		return err
 	}
 	go func() {
-		_ = cmd.Wait()
+		if err := cmd.Wait(); err != nil {
+			log.Printf("系统浏览器进程退出异常: %v", err)
+		}
 	}()
 	return nil
 }
