@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 
@@ -17,9 +19,10 @@ const maxScanReqBytes = 1 << 20 // 限制扫描请求 JSON 体为 1 MiB
 
 // Config 定义 HTTP 服务的启动配置
 type Config struct {
-	DefaultRoot    string // 界面自动填充的默认目录路径
-	DefaultWorkers int    // 扫描并发度（<=1 为单线程顺序扫描）
-	WebFS          fs.FS  // 嵌入的静态资源文件系统
+	DefaultRoot     string   // 界面自动填充的默认目录路径
+	DefaultWorkers  int      // 扫描并发度（<=1 为单线程顺序扫描）
+	WebFS           fs.FS    // 嵌入的静态资源文件系统
+	RequestShutdown func()   // 收到本机安全退出请求时触发
 }
 
 // configResponse 描述 /api/config 接口返回结构体
@@ -27,6 +30,7 @@ type configResponse struct {
 	DefaultRoot    string `json:"defaultRoot"`    // 默认路径
 	OS             string `json:"os"`             // 运行操作系统（windows / linux 等）
 	DefaultWorkers int    `json:"defaultWorkers"` // 默认扫描协程数
+	CanShutdown    bool   `json:"canShutdown"`    // 当前连接是否允许安全关闭本机服务
 }
 
 // scanRequest 描述 /api/scan 请求结构体
@@ -75,7 +79,22 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			DefaultRoot:    cfg.DefaultRoot,
 			OS:             runtime.GOOS,
 			DefaultWorkers: workers,
+			CanShutdown:    cfg.RequestShutdown != nil && isLoopbackClient(r),
 		})
+	})
+
+	mux.HandleFunc("POST /api/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.RequestShutdown == nil {
+			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "当前服务不支持界面安全退出"})
+			return
+		}
+		if !isSameOriginLoopbackRequest(r) {
+			writeJSON(w, http.StatusForbidden, errorResponse{Error: "安全退出仅允许从本机页面发起"})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已收到安全退出请求"})
+		cfg.RequestShutdown()
 	})
 
 	mux.HandleFunc("GET /api/fs/list", func(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +166,51 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	mux.Handle("GET /", fileServer)
 
 	return mux, nil
+}
+
+// isLoopbackClient 仅允许通过本机回环地址访问的客户端使用安全退出。
+func isLoopbackClient(r *http.Request) bool {
+	host := r.Host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
+	}
+
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	remoteIP := net.ParseIP(strings.Trim(remoteHost, "[]"))
+	return remoteIP != nil && remoteIP.IsLoopback()
+}
+
+// isSameOriginLoopbackRequest 防止跨站请求或远程客户端触发服务退出。
+func isSameOriginLoopbackRequest(r *http.Request) bool {
+	if !isLoopbackClient(r) {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	parsedOrigin, err := url.Parse(origin)
+	if err != nil || parsedOrigin.Host == "" {
+		return false
+	}
+	if parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https" {
+		return false
+	}
+	if !strings.EqualFold(parsedOrigin.Host, r.Host) {
+		return false
+	}
+	fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	return fetchSite == "" || fetchSite == "same-origin"
 }
 
 // decodeJSONBody 解码限制大小后的请求 JSON 体
