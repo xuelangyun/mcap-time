@@ -25,8 +25,6 @@
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
-    openGroups: new Set(),
-    expandedItems: new Set(),
     pendingDelete: null
   };
 
@@ -48,8 +46,6 @@
     countAll: document.getElementById("countAll"),
     countOk: document.getElementById("countOk"),
     countErr: document.getElementById("countErr"),
-    bulkActions: document.getElementById("bulkActions"),
-    toggleAllGroupsBtn: document.getElementById("toggleAllGroupsBtn"),
     errorBanner: document.getElementById("errorBanner"),
     statusNotice: document.getElementById("statusNotice"),
     summarySection: document.getElementById("summarySection"),
@@ -145,39 +141,6 @@
         renderResults();
       });
     }
-
-    el.toggleAllGroupsBtn.addEventListener("click", () => {
-      const detailsList = el.resultsContainer.querySelectorAll(".group-accordion > details.group-card");
-      const expand = el.toggleAllGroupsBtn.getAttribute("aria-expanded") !== "true";
-      for (const d of detailsList) {
-        d.open = expand;
-        const groupName = d.dataset.groupName;
-        if (groupName) {
-          if (expand) {
-            state.openGroups.add(groupName);
-          } else {
-            state.openGroups.delete(groupName);
-          }
-        }
-      }
-      el.toggleAllGroupsBtn.setAttribute("aria-expanded", String(expand));
-    });
-
-    el.resultsContainer.addEventListener("toggle", (evt) => {
-      const target = evt.target;
-      if (!(target instanceof HTMLDetailsElement) || !target.matches(".group-accordion > details.group-card")) {
-        return;
-      }
-      const groupName = target.dataset.groupName;
-      if (groupName) {
-        if (target.open) {
-          state.openGroups.add(groupName);
-        } else {
-          state.openGroups.delete(groupName);
-        }
-      }
-      syncToggleAllButtonState();
-    }, { capture: true });
 
     el.browseBtn.addEventListener("click", async () => {
       el.dirDialog.showModal();
@@ -281,11 +244,6 @@
       el.durationSortSelect.value = "none";
       el.minDurationInput.value = "";
       el.maxDurationInput.value = "";
-      state.expandedItems.clear();
-      state.openGroups.clear();
-      if (data.groups && data.groups.length > 0) {
-        state.openGroups.add(data.groups[0].name);
-      }
 
       for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
         b.classList.toggle("is-active", b.dataset.filter === "all");
@@ -374,40 +332,43 @@
     let totalFrames = 0;
 
     const groups = res.groups || [];
-    const groupMetrics = groups.map((g, gIdx) => {
-      let gDurNs = 0;
-      let gFrames = 0;
-      let gOk = 0;
-      let gErr = 0;
-      const items = g.items || [];
-      const evaluated = items.map((item) => {
-        const m = evalItemMetric(item, state.selectedTopic);
-        const anomaly = isItemAnomaly(item, m);
-        if (m.hasTopic) {
-          gDurNs += m.durationNs;
-          gFrames += m.frameCount;
+    const groupMetrics = groups.map((group, groupIndex) => {
+      let durationNs = 0;
+      let frames = 0;
+      let okCount = 0;
+      let errCount = 0;
+      const evaluated = (group.items || []).map((item) => {
+        const metric = evalItemMetric(item, state.selectedTopic);
+        const anomaly = isItemAnomaly(item, metric);
+        if (metric.hasTopic) {
+          durationNs += metric.durationNs;
+          frames += metric.frameCount;
         }
-        if (anomaly) {
-          gErr++;
-        } else {
-          gOk++;
-        }
-        return { item, metric: m, anomaly };
+        if (anomaly) errCount++;
+        else okCount++;
+        return { item, metric, anomaly, groupIndex, groupName: group.name };
       });
 
-      totalItems += items.length;
-      totalOk += gOk;
-      totalErr += gErr;
-      totalDurationNs += gDurNs;
-      totalFrames += gFrames;
+      totalItems += evaluated.length;
+      totalOk += okCount;
+      totalErr += errCount;
+      totalDurationNs += durationNs;
+      totalFrames += frames;
 
-      return { groupIndex: gIdx, group: g, durationNs: gDurNs, frames: gFrames, okCount: gOk, errCount: gErr, evaluated };
+      return {
+        groupIndex,
+        group,
+        durationNs,
+        frames,
+        okCount,
+        errCount,
+        evaluated
+      };
     });
 
     el.countAll.textContent = String(totalItems);
     el.countOk.textContent = String(totalOk);
     el.countErr.textContent = String(totalErr);
-    const orderedGroupMetrics = sortByDuration(groupMetrics, (entry) => entry.durationNs);
 
     el.sumDurationMain.textContent = formatHMS(totalDurationNs);
     const totalSec = totalDurationNs / 1e9;
@@ -418,26 +379,39 @@
     el.sumOkCount.textContent = `${totalOk} / ${totalItems}`;
     el.sumFramesText.textContent = `${totalFrames.toLocaleString()} 帧`;
     el.sumErrCount.textContent = String(totalErr);
-    el.sumErrHint.textContent = totalErr > 0 ? "点“异常”排查" : "全部正常";
+    el.sumErrHint.textContent = totalErr > 0 ? "点“异常”筛选" : "全部正常";
     el.anomalyCard.classList.toggle("has-anomaly", totalErr > 0);
 
-    if (res.level === "root") {
-      el.bulkActions.hidden = false;
-      const accordion = document.createElement("section");
-      accordion.className = "group-accordion";
-      accordion.setAttribute("aria-label", "任务分组统计列表");
-
-      for (const gm of orderedGroupMetrics) {
-        accordion.appendChild(buildGroupDetails(gm));
-      }
-      el.resultsContainer.appendChild(accordion);
-      syncToggleAllButtonState();
-    } else {
-      el.bulkActions.hidden = true;
-      for (const gm of orderedGroupMetrics) {
-        el.resultsContainer.appendChild(buildFlatBatchCard(gm));
-      }
+    if (res.level === "root" && groupMetrics.length > 0) {
+      el.resultsContainer.appendChild(buildGroupOverview(groupMetrics));
     }
+
+    const minSeconds = parseDurationBound(state.durationMinSeconds);
+    const maxSeconds = parseDurationBound(state.durationMaxSeconds);
+    const allEntries = groupMetrics.flatMap((groupMetric) => groupMetric.evaluated);
+    const filteredEntries = allEntries.filter((entry) => {
+      if (state.filterMode === "ok" && entry.anomaly) return false;
+      if (state.filterMode === "error" && !entry.anomaly) return false;
+
+      if (minSeconds !== null || maxSeconds !== null) {
+        if (!entry.metric.hasTopic) return false;
+        const seconds = entry.metric.durationNs / 1e9;
+        if (minSeconds !== null && seconds < minSeconds) return false;
+        if (maxSeconds !== null && seconds > maxSeconds) return false;
+      }
+      return true;
+    });
+    const orderedEntries = sortByDuration(filteredEntries, (entry) => entry.metric.durationNs);
+
+    if (orderedEntries.length === 0) {
+      const note = document.createElement("p");
+      note.className = "results-empty-note";
+      note.textContent = "当前筛选条件下无匹配数据。";
+      el.resultsContainer.appendChild(note);
+      return;
+    }
+
+    el.resultsContainer.appendChild(buildResultsTable(orderedEntries));
   }
 
   function sortByDuration(entries, getDuration) {
@@ -458,212 +432,86 @@
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
   }
 
-  function createDurationPill(durationNs) {
-    const pill = document.createElement("span");
-    pill.className = "metric-pill is-duration";
-
-    const label = document.createElement("span");
-    label.className = "duration-label";
-    label.textContent = "累计";
-
-    const value = document.createElement("strong");
-    value.className = "duration-value mono tabular";
-    value.textContent = formatHMS(durationNs);
-
-    const seconds = document.createElement("span");
-    seconds.className = "duration-seconds tabular";
-    seconds.textContent = `(${(durationNs / 1e9).toFixed(1)}s)`;
-
-    pill.append(label, value, seconds);
-    return pill;
+  function createTableCell(row, label, className = "") {
+    const cell = document.createElement("td");
+    cell.dataset.label = label;
+    if (className) cell.className = className;
+    row.appendChild(cell);
+    return cell;
   }
 
-  function syncToggleAllButtonState() {
-    const items = el.resultsContainer.querySelectorAll(".group-accordion > details.group-card");
-    const allOpen = items.length > 0 && Array.prototype.every.call(items, (d) => d.open);
-    el.toggleAllGroupsBtn.setAttribute("aria-expanded", String(allOpen));
-  }
+  function buildGroupOverview(groupMetrics) {
+    const section = document.createElement("section");
+    section.className = "group-overview";
+    section.setAttribute("aria-label", "分组累计时长");
 
-  function buildGroupDetails(gm) {
-    const details = document.createElement("details");
-    details.className = "group-card";
-    details.dataset.groupName = gm.group.name;
-    details.open = state.openGroups.has(gm.group.name);
-
-    const summary = document.createElement("summary");
-    summary.className = "group-summary";
-
-    const nameSpan = document.createElement("span");
-    nameSpan.className = "group-name mono";
-    nameSpan.textContent = gm.group.name;
-
-    const metrics = document.createElement("span");
-    metrics.className = "group-metrics tabular";
-
-    const durPill = createDurationPill(gm.durationNs);
-
-    const countPill = document.createElement("span");
-    countPill.className = "metric-pill";
-    countPill.textContent = `${gm.okCount}/${(gm.group.items || []).length} 条`;
-
-    metrics.appendChild(durPill);
-    metrics.appendChild(countPill);
-
-    if (gm.errCount > 0) {
-      const errPill = document.createElement("span");
-      errPill.className = "metric-pill is-err";
-      errPill.textContent = `异常 ${gm.errCount}`;
-      metrics.appendChild(errPill);
-    }
-
-    summary.appendChild(nameSpan);
-    summary.appendChild(metrics);
-    details.appendChild(summary);
-
-    if (gm.group.isEmpty || gm.evaluated.length === 0) {
-      const emptyNote = document.createElement("p");
-      emptyNote.className = "group-empty-note";
-      emptyNote.textContent = "该分组下暂无数据子目录。";
-      details.appendChild(emptyNote);
-      return details;
-    }
-
-    details.appendChild(buildItemsTable(gm));
-    return details;
-  }
-
-  function buildFlatBatchCard(gm) {
-    const card = document.createElement("section");
-    card.className = "batch-card";
-    card.setAttribute("aria-label", `${gm.group.name} 明细`);
-
-    const header = document.createElement("div");
-    header.className = "batch-header";
-
-    const title = document.createElement("h2");
-    title.className = "batch-title mono";
-    title.textContent = gm.group.name;
-
-    const metrics = document.createElement("div");
-    metrics.className = "group-metrics tabular";
-
-    const durPill = createDurationPill(gm.durationNs);
-    metrics.appendChild(durPill);
-
-    const countPill = document.createElement("span");
-    countPill.className = "metric-pill";
-    countPill.textContent = `${gm.okCount}/${(gm.group.items || []).length} 条`;
-    metrics.appendChild(countPill);
-
-    if (gm.errCount > 0) {
-      const errPill = document.createElement("span");
-      errPill.className = "metric-pill is-err";
-      errPill.textContent = `异常 ${gm.errCount}`;
-      metrics.appendChild(errPill);
-    }
-
-    header.appendChild(title);
-    header.appendChild(metrics);
-    card.appendChild(header);
-
-    if (gm.group.isEmpty || gm.evaluated.length === 0) {
-      const emptyNote = document.createElement("p");
-      emptyNote.className = "group-empty-note";
-      emptyNote.textContent = "该目录下暂无数据条目。";
-      card.appendChild(emptyNote);
-      return card;
-    }
-
-    card.appendChild(buildItemsTable(gm));
-    return card;
-  }
-
-  function buildItemsTable(gm) {
-    const minSeconds = parseDurationBound(state.durationMinSeconds);
-    const maxSeconds = parseDurationBound(state.durationMaxSeconds);
-    const filteredByStatus = gm.evaluated.filter((entry) => {
-      if (state.filterMode === "ok" && entry.anomaly) return false;
-      if (state.filterMode === "error" && !entry.anomaly) return false;
-      return true;
-    });
-    const filteredByDuration = filteredByStatus.filter((entry) => {
-      if (minSeconds === null && maxSeconds === null) return true;
-      if (!entry.metric.hasTopic) return false;
-      const seconds = entry.metric.durationNs / 1e9;
-      if (minSeconds !== null && seconds < minSeconds) return false;
-      if (maxSeconds !== null && seconds > maxSeconds) return false;
-      return true;
-    });
-    const filtered = sortByDuration(filteredByDuration, (entry) => entry.metric.durationNs);
-
-    if (filtered.length === 0) {
-      const note = document.createElement("p");
-      note.className = "group-empty-note";
-      note.textContent = "当前筛选条件下无匹配数据。";
-      return note;
-    }
+    const heading = document.createElement("div");
+    heading.className = "results-section-heading";
+    heading.textContent = "分组汇总";
+    section.appendChild(heading);
 
     const wrapper = document.createElement("div");
-    wrapper.className = "table-wrapper";
-    wrapper.tabIndex = 0;
-    wrapper.setAttribute("role", "region");
-    wrapper.setAttribute("aria-label", `${gm.group.name} 数据明细表`);
+    wrapper.className = "table-wrapper result-table-wrapper overview-table-wrapper";
 
     const table = document.createElement("table");
-    const thead = document.createElement("thead");
-    const headRow = document.createElement("tr");
-    const cols = [
-      { label: "数据目录", cls: "col-name" },
-      { label: "状态", cls: "col-status" },
-      { label: "时长", cls: "col-dur" },
-      { label: "帧数", cls: "col-frames" },
-      { label: "大小", cls: "col-size" },
-      { label: "文件 / 说明", cls: "col-note" },
-      { label: "操作", cls: "col-actions" }
-    ];
-    for (const c of cols) {
-      const th = document.createElement("th");
-      th.scope = "col";
-      th.className = c.cls;
-      th.textContent = c.label;
-      headRow.appendChild(th);
-    }
-    thead.appendChild(headRow);
-    table.appendChild(thead);
+    table.className = "result-table overview-table";
+    table.innerHTML = "<thead><tr><th class='overview-name'>分组</th><th class='overview-duration'>累计时长</th><th class='overview-count'>正常 / 总数</th><th class='overview-error'>异常</th></tr></thead>";
 
     const tbody = document.createElement("tbody");
-    for (const entry of filtered) {
-      const { item, metric } = entry;
-      const isExpanded = state.expandedItems.has(item.path);
+    const orderedGroups = sortByDuration(groupMetrics, (entry) => entry.durationNs);
+    for (const entry of orderedGroups) {
+      const row = document.createElement("tr");
+      const nameCell = createTableCell(row, "分组", "mono single-line");
+      nameCell.textContent = entry.group.name;
+      nameCell.title = entry.group.name;
 
-      const tr = document.createElement("tr");
-      tr.className = "item-row";
+      const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
+      durationCell.textContent = `${formatHMS(entry.durationNs)}  (${(entry.durationNs / 1e9).toFixed(1)}s)`;
 
-      // 目录名列：点击展开/收起详情与操作栏
-      const nameTh = document.createElement("th");
-      nameTh.scope = "row";
-      const nameBtn = document.createElement("button");
-      nameBtn.type = "button";
-      nameBtn.className = "item-name-btn";
-      nameBtn.setAttribute("aria-expanded", String(isExpanded));
-      nameBtn.title = `${item.name}（点击展开详情或操作）`;
+      const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
+      countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
 
-      const caret = document.createElement("span");
-      caret.className = "item-caret";
-      caret.setAttribute("aria-hidden", "true");
+      const errorCell = createTableCell(row, "异常", "tabular count-cell");
+      errorCell.textContent = String(entry.errCount);
+      if (entry.errCount > 0) errorCell.classList.add("text-error");
 
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    wrapper.appendChild(table);
+    section.appendChild(wrapper);
+    return section;
+  }
+
+  function buildResultsTable(entries) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-wrapper result-table-wrapper";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-label", "MCAP 数据明细");
+
+    const table = document.createElement("table");
+    table.className = "result-table detail-table";
+    table.innerHTML = "<thead><tr><th class='col-group'>分组</th><th class='col-name'>数据目录</th><th class='col-status'>状态</th><th class='col-dur'>时长</th><th class='col-frames'>帧数</th><th class='col-size'>大小</th><th class='col-note'>Topic / 文件说明</th><th class='col-actions'>操作</th></tr></thead>";
+
+    const tbody = document.createElement("tbody");
+    for (const entry of entries) {
+      const { item, metric, groupIndex, groupName } = entry;
+      const row = document.createElement("tr");
+      row.className = "result-row";
+
+      const groupCell = createTableCell(row, "分组", "mono single-line");
+      groupCell.textContent = groupName || "-";
+      groupCell.title = groupName || "";
+
+      const nameCell = createTableCell(row, "数据目录", "mono");
       const nameText = document.createElement("span");
-      nameText.className = "single-line mono item-name-text";
+      nameText.className = "single-line result-item-name";
       nameText.textContent = item.name;
+      nameText.title = item.path;
+      nameCell.appendChild(nameText);
 
-      nameBtn.appendChild(caret);
-      nameBtn.appendChild(nameText);
-      nameTh.appendChild(nameBtn);
-      tr.appendChild(nameTh);
-
-      // 状态列
-      const statusTd = document.createElement("td");
-      statusTd.dataset.label = "状态";
+      const statusCell = createTableCell(row, "状态");
       const badge = document.createElement("span");
       let statusKey = item.status;
       let statusText = STATUS_LABELS[item.status] || item.status;
@@ -673,152 +521,63 @@
       }
       badge.className = `status-badge status-${statusKey}`;
       badge.textContent = statusText;
-      statusTd.appendChild(badge);
-      tr.appendChild(statusTd);
+      statusCell.appendChild(badge);
 
-      // 时长列
-      const durTd = document.createElement("td");
-      durTd.dataset.label = "时长";
-      durTd.className = "tabular mono";
-      durTd.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(1)}s` : "-";
-      tr.appendChild(durTd);
+      const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
+      durationCell.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(1)}s` : "-";
 
-      // 帧数列
-      const framesTd = document.createElement("td");
-      framesTd.dataset.label = "帧数";
-      framesTd.className = "tabular";
-      framesTd.textContent = metric.hasTopic ? metric.frameCount.toLocaleString() : "-";
-      tr.appendChild(framesTd);
+      const framesCell = createTableCell(row, "帧数", "tabular count-cell");
+      framesCell.textContent = metric.hasTopic ? metric.frameCount.toLocaleString() : "-";
 
-      // 大小列
-      const sizeTd = document.createElement("td");
-      sizeTd.dataset.label = "大小";
-      sizeTd.className = "tabular";
-      sizeTd.textContent = item.fileSize > 0 ? formatBytes(item.fileSize) : "-";
-      tr.appendChild(sizeTd);
+      const sizeCell = createTableCell(row, "大小", "tabular count-cell");
+      sizeCell.textContent = item.fileSize > 0 ? formatBytes(item.fileSize) : "-";
 
-      // 文件/说明列
-      const noteTd = document.createElement("td");
-      noteTd.dataset.label = "文件 / 说明";
+      const noteCell = createTableCell(row, "Topic / 文件说明", "topic-note-cell");
+      const topics = item.videoTopics || [];
+      const topicSummary = topics.map((topic) => {
+        const seconds = (topic.durationNs || 0) / 1e9;
+        return `${topic.topic} ${seconds.toFixed(1)}s / ${(topic.frameCount || 0).toLocaleString()}帧`;
+      }).join("；");
       const noteText = item.errorMessage || (item.finFiles && item.finFiles.join(", ")) || "-";
-      const noteSpan = document.createElement("span");
-      noteSpan.className = "single-line";
-      noteSpan.title = noteText;
-      noteSpan.textContent = noteText;
-      noteTd.appendChild(noteSpan);
-      tr.appendChild(noteTd);
 
-      // 行内紧凑操作列：打开文件夹 + 删除（二次确认）
-      const actTd = document.createElement("td");
-      actTd.dataset.label = "操作";
-      const actBox = document.createElement("div");
-      actBox.className = "row-actions";
+      const topicLine = document.createElement("span");
+      topicLine.className = "single-line topic-line";
+      topicLine.textContent = topicSummary || "-";
+      topicLine.title = topicSummary;
+      noteCell.appendChild(topicLine);
 
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "action-btn";
-      openBtn.textContent = "打开";
-      openBtn.addEventListener("click", () => openItemFolder(item, openBtn));
+      const fileLine = document.createElement("span");
+      fileLine.className = "single-line file-line";
+      fileLine.textContent = noteText;
+      fileLine.title = noteText;
+      noteCell.appendChild(fileLine);
 
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "action-btn action-btn-danger";
-      delBtn.textContent = "删除";
-      delBtn.addEventListener("click", () => requestDeleteItem(gm.groupIndex, item));
+      const actionsCell = createTableCell(row, "操作");
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
 
-      actBox.appendChild(openBtn);
-      actBox.appendChild(delBtn);
-      actTd.appendChild(actBox);
-      tr.appendChild(actTd);
+      const openButton = document.createElement("button");
+      openButton.type = "button";
+      openButton.className = "action-btn";
+      openButton.textContent = "打开";
+      openButton.title = "打开数据目录";
+      openButton.addEventListener("click", () => openItemFolder(item, openButton));
 
-      // 详情展开行：显示完整路径、快捷操作与全部视频 Topic 明细
-      const detailRow = buildItemDetailRow(gm.groupIndex, item, isExpanded);
-      nameBtn.addEventListener("click", () => {
-        const willOpen = detailRow.hidden;
-        detailRow.hidden = !willOpen;
-        nameBtn.setAttribute("aria-expanded", String(willOpen));
-        if (willOpen) {
-          state.expandedItems.add(item.path);
-        } else {
-          state.expandedItems.delete(item.path);
-        }
-      });
+      const deleteButton = document.createElement("button");
+      deleteButton.type = "button";
+      deleteButton.className = "action-btn action-btn-danger";
+      deleteButton.textContent = "删除";
+      deleteButton.title = "永久删除数据目录";
+      deleteButton.addEventListener("click", () => requestDeleteItem(groupIndex, item));
 
-      tbody.appendChild(tr);
-      tbody.appendChild(detailRow);
+      actions.append(openButton, deleteButton);
+      actionsCell.appendChild(actions);
+      tbody.appendChild(row);
     }
 
     table.appendChild(tbody);
     wrapper.appendChild(table);
     return wrapper;
-  }
-
-  function buildItemDetailRow(groupIndex, item, isExpanded) {
-    const detailRow = document.createElement("tr");
-    detailRow.className = "item-detail-row";
-    detailRow.hidden = !isExpanded;
-
-    const td = document.createElement("td");
-    td.colSpan = 7;
-
-    const panel = document.createElement("div");
-    panel.className = "detail-panel";
-
-    const bar = document.createElement("div");
-    bar.className = "detail-bar";
-
-    const pathCode = document.createElement("code");
-    pathCode.className = "detail-path";
-    pathCode.textContent = item.path;
-
-    const actions = document.createElement("div");
-    actions.className = "detail-actions";
-
-    const openFolderBtn = document.createElement("button");
-    openFolderBtn.type = "button";
-    openFolderBtn.className = "btn btn-secondary btn-sm";
-    openFolderBtn.textContent = "打开文件夹";
-    openFolderBtn.addEventListener("click", () => openItemFolder(item, openFolderBtn));
-
-    const deleteItemBtn = document.createElement("button");
-    deleteItemBtn.type = "button";
-    deleteItemBtn.className = "btn btn-danger btn-sm";
-    deleteItemBtn.textContent = "删除数据";
-    deleteItemBtn.addEventListener("click", () => requestDeleteItem(groupIndex, item));
-
-    actions.appendChild(openFolderBtn);
-    actions.appendChild(deleteItemBtn);
-    bar.appendChild(pathCode);
-    bar.appendChild(actions);
-    panel.appendChild(bar);
-
-    const topics = item.videoTopics || [];
-    if (topics.length > 0) {
-      const list = document.createElement("ul");
-      list.className = "sub-topic-list";
-      for (const vt of topics) {
-        const li = document.createElement("li");
-        li.className = "sub-topic-item";
-
-        const left = document.createElement("code");
-        left.textContent = vt.topic;
-
-        const right = document.createElement("span");
-        right.className = "tabular";
-        const sec = (vt.durationNs || 0) / 1e9;
-        const fps = sec > 0 && vt.frameCount > 1 ? ` · ${(vt.frameCount / sec).toFixed(2)} fps` : "";
-        right.textContent = `${sec.toFixed(1)}s · ${vt.frameCount} 帧${fps}`;
-
-        li.appendChild(left);
-        li.appendChild(right);
-        list.appendChild(li);
-      }
-      panel.appendChild(list);
-    }
-
-    td.appendChild(panel);
-    detailRow.appendChild(td);
-    return detailRow;
   }
 
   async function openItemFolder(item, triggerBtn) {
