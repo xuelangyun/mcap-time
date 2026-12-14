@@ -4,12 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MCAP 视频时长统计</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="alternate icon" href="/icon.ico">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="page-header">
     <div class="header-inner">
       <div class="brand-inline">
+        <img class="app-icon" src="/icon.svg" alt="" aria-hidden="true">
         <h1>MCAP 视频时长统计</h1>
         <span class="subtitle-inline"><code>*.FIN.mcap</code> 精确首尾帧统计</span>
       </div>
@@ -46,6 +49,20 @@
           <button type="button" class="chip-btn is-active" data-filter="all" id="filterAllBtn">全部 (<span id="countAll">0</span>)</button>
           <button type="button" class="chip-btn" data-filter="ok" id="filterOkBtn">正常 (<span id="countOk">0</span>)</button>
           <button type="button" class="chip-btn" data-filter="error" id="filterErrBtn">异常 (<span id="countErr">0</span>)</button>
+        </div>
+
+        <div class="duration-controls" role="group" aria-label="按时长排序和筛选">
+          <label for="durationSortSelect" class="inline-label">时长排序</label>
+          <select id="durationSortSelect" aria-label="时长排序方式">
+            <option value="none">默认</option>
+            <option value="desc">从长到短</option>
+            <option value="asc">从短到长</option>
+          </select>
+          <label for="minDurationInput" class="inline-label">秒数</label>
+          <input id="minDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最短" aria-label="最短时长，秒">
+          <span class="duration-separator" aria-hidden="true">至</span>
+          <input id="maxDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最长" aria-label="最长时长，秒">
+          <button type="button" id="clearDurationFilterBtn" class="btn btn-secondary btn-sm">清除</button>
         </div>
 
         <div class="bulk-actions" id="bulkActions" hidden>
