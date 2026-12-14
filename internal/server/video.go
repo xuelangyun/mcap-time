@@ -217,6 +217,82 @@ func probeFirstTopicFrame(reader *mcap.Reader, topic string) (videoProbeResponse
 	return videoProbeResponse{}, mediaFrame{}, fmt.Errorf("无法解析 Topic %s（schema: %s, encoding: %s）: %s", topic, lastSchema, lastEncoding, reason)
 }
 
+
+// probeAndCollectVideoSamples 在同一次索引遍历中确定播放模式并收集 MP4 样本。
+// 首条可解码消息为图像时立即返回，MJPEG 仍由后续流式读取器处理。
+func probeAndCollectVideoSamples(reader *mcap.Reader, topic string) (videoProbeResponse, []videoSample, error) {
+	messages, err := reader.Messages(mcap.WithTopics([]string{topic}), mcap.UsingIndex(true))
+	if err != nil {
+		return videoProbeResponse{}, nil, fmt.Errorf("初始化视频消息读取失败: %w", err)
+	}
+
+	var msg mcap.Message
+	matchedMsgs := 0
+	var lastSchema, lastEncoding string
+	var lastErr error
+	var samples []videoSample
+	var probe videoProbeResponse
+	collecting := false
+
+	for {
+		schema, channel, next, nextErr := messages.NextInto(&msg)
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			return videoProbeResponse{}, nil, fmt.Errorf("读取 MCAP 视频消息失败: %w", nextErr)
+		}
+		if channel == nil || next == nil || channel.Topic != topic {
+			continue
+		}
+		matchedMsgs++
+		lastEncoding = channel.MessageEncoding
+		lastSchema = ""
+		if schema != nil {
+			lastSchema = schema.Name
+		}
+
+		frame, decodeErr := extractMediaFrame(next.Data, lastSchema, lastEncoding)
+		if decodeErr != nil {
+			lastErr = decodeErr
+			continue
+		}
+
+		if !collecting {
+			if frame.kind != "video" {
+				return videoProbeResponse{
+					Mode: "mjpeg", Schema: lastSchema, Encoding: lastEncoding,
+					Codec: frame.codec, FFmpegAvailable: detectFFmpeg() != "",
+				}, nil, nil
+			}
+			probe = videoProbeResponse{
+				Mode: "mp4", Schema: lastSchema, Encoding: lastEncoding,
+				Codec: frame.codec, FFmpegAvailable: detectFFmpeg() != "",
+			}
+			collecting = true
+			samples = make([]videoSample, 0, 512)
+		}
+		if frame.kind == "video" && len(frame.data) > 0 {
+			samples = append(samples, videoSample{
+				logTimeNS: next.LogTime,
+				data: append([]byte(nil), frame.data...),
+			})
+		}
+	}
+
+	if !collecting {
+		if matchedMsgs == 0 {
+			return videoProbeResponse{}, nil, fmt.Errorf("Topic %s 中未找到任何视频消息", topic)
+		}
+		reason := "未识别到支持的视频/图像编码"
+		if lastErr != nil {
+			reason = lastErr.Error()
+		}
+		return videoProbeResponse{}, nil, fmt.Errorf("无法解析 Topic %s（schema: %s, encoding: %s）: %s", topic, lastSchema, lastEncoding, reason)
+	}
+	return probe, samples, nil
+}
+
 // probeMCAPVideo 探测指定 MCAP 文件内 Topic 的视频编码和推荐播放模式
 func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	filePath := strings.TrimSpace(r.URL.Query().Get("file"))
@@ -264,14 +340,25 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	defer reader.Close()
 
-	probe, _, err := probeFirstTopicFrame(reader, topic)
+	cacheKey := mp4CacheKey{
+		filePath: filePath, modNano: info.ModTime().UnixNano(),
+		fileSize: info.Size(), topic: topic, transcode: transcode,
+	}
+	if cached, modTime, ok := globalMP4Cache.get(cacheKey); ok {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeContent(w, r, filepath.Base(filePath)+".mp4", modTime, bytes.NewReader(cached))
+		return
+	}
+
+	probe, samples, err := probeAndCollectVideoSamples(reader, topic)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 
 	if probe.Mode == "mp4" {
-		serveMCAPAsMP4(w, r, f, info, filePath, topic, probe.Codec, transcode)
+		serveMCAPAsMP4(w, r, f, info, filePath, topic, probe.Codec, transcode, samples)
 		return
 	}
 
@@ -291,7 +378,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveMCAPAsMP4 将 MCAP 中的 H.264/H.265 样本封装为 MP4（支持缓存、可选转码与 Range 拖动）
-func serveMCAPAsMP4(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, filePath string, topic string, codec string, transcode string) {
+func serveMCAPAsMP4(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, filePath string, topic string, codec string, transcode string, samples []videoSample) {
 	cacheKey := mp4CacheKey{
 		filePath:  filePath,
 		modNano:   info.ModTime().UnixNano(),
@@ -316,7 +403,7 @@ func serveMCAPAsMP4(w http.ResponseWriter, r *http.Request, f *os.File, info os.
 		}
 	}
 
-	if mp4Bytes == nil {
+	if mp4Bytes == nil && samples == nil {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			http.Error(w, "重置 MCAP 文件偏移失败: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -376,6 +463,18 @@ func serveMCAPAsMP4(w http.ResponseWriter, r *http.Request, f *os.File, info os.
 		}
 		mp4Bytes = built
 
+		rawKey := cacheKey
+		rawKey.transcode = ""
+		globalMP4Cache.put(rawKey, mp4Bytes, info.ModTime())
+	}
+
+	if mp4Bytes == nil {
+		built, err := buildMP4FromSamples(codec, samples)
+		if err != nil {
+			http.Error(w, "封装 MP4 视频失败: "+err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		mp4Bytes = built
 		rawKey := cacheKey
 		rawKey.transcode = ""
 		globalMP4Cache.put(rawKey, mp4Bytes, info.ModTime())
