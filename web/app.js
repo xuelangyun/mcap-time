@@ -12,7 +12,8 @@
   const LEVEL_LABELS = {
     root: "合集层",
     batch: "任务层",
-    item: "单条层"
+    item: "单条层",
+    multi: "多路径"
   };
 
   const state = {
@@ -1041,8 +1042,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           path,
-          rootPath: state.scanResult.rootPath,
-          level: state.scanResult.level
+          rootPath: state.scanResult.groups[groupIndex]?.rootPath || state.scanResult.rootPath,
+          level: state.scanResult.groups[groupIndex]?.level || state.scanResult.level
         })
       });
       const data = await resp.json();
