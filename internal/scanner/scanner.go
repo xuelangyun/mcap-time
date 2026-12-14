@@ -46,10 +46,12 @@ type ItemResult struct {
 
 // GroupResult 描述任务分组层级的聚合结构
 type GroupResult struct {
-	Name    string       `json:"name"`    // 分组目录名
-	Path    string       `json:"path"`    // 分组完整路径
-	IsEmpty bool         `json:"isEmpty"` // 是否为空分组（无子数据目录）
-	Items   []ItemResult `json:"items"`   // 该分组下的单条数据明细
+	Name     string       `json:"name"`     // 分组目录名
+	Path     string       `json:"path"`     // 分组完整路径
+	RootPath string       `json:"rootPath"` // 该分组所属扫描根目录
+	Level    string       `json:"level"`    // 该分组所属扫描层级
+	IsEmpty  bool         `json:"isEmpty"`  // 是否为空分组（无子数据目录）
+	Items    []ItemResult `json:"items"`    // 该分组下的单条数据明细
 }
 
 // ScanResult 描述整次目录扫描的完整返回值
@@ -100,6 +102,10 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	level, groups, tasks, err := buildScanPlan(cleanPath)
 	if err != nil {
 		return ScanResult{}, err
+	}
+	for i := range groups {
+		groups[i].RootPath = cleanPath
+		groups[i].Level = level
 	}
 
 	if len(tasks) > 0 {
