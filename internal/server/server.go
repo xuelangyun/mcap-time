@@ -141,6 +141,8 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已删除数据目录"})
 	})
 
+	registerVideoPlayback(mux)
+
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("GET /", fileServer)
 
