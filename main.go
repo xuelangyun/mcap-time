@@ -32,6 +32,7 @@ func main() {
 		DefaultRoot:    *defaultRoot,
 		DefaultWorkers: *workers,
 		WebFS:          webFS,
+		DesktopWindow:  runtime.GOOS == "linux",
 		RequestShutdown: func() {
 			select {
 			case shutdownRequested <- struct{}{}:
@@ -141,7 +142,7 @@ func openBrowser(pageURL string) error {
 	case "darwin":
 		cmd = exec.Command("open", pageURL)
 	default:
-		cmd = exec.Command("xdg-open", pageURL)
+		return openLinuxAppWindow(pageURL)
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -149,6 +150,64 @@ func openBrowser(pageURL string) error {
 	go func() {
 		if err := cmd.Wait(); err != nil {
 			log.Printf("系统浏览器进程退出异常: %v", err)
+		}
+	}()
+	return nil
+}
+
+// openLinuxAppWindow 优先使用 Chromium 系浏览器的应用窗口模式，避免打开普通浏览器标签页。
+// 如果没有 Chromium 系浏览器，则尝试 Firefox 独立窗口，最后回退到系统默认浏览器。
+func openLinuxAppWindow(pageURL string) error {
+	appBrowsers := []string{
+		"google-chrome-stable",
+		"google-chrome",
+		"chromium",
+		"chromium-browser",
+		"microsoft-edge-stable",
+		"microsoft-edge",
+		"brave-browser",
+	}
+	for _, name := range appBrowsers {
+		browserPath, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		cmd := exec.Command(browserPath,
+			"--app="+pageURL,
+			"--no-first-run",
+			"--no-default-browser-check",
+		)
+		if err := startBrowserCommand(cmd); err != nil {
+			return fmt.Errorf("启动 %s 应用窗口失败: %w", name, err)
+		}
+		log.Printf("已使用 %s 应用窗口打开 MCAP Time", name)
+		return nil
+	}
+
+	if firefoxPath, err := exec.LookPath("firefox"); err == nil {
+		cmd := exec.Command(firefoxPath, "--new-window", pageURL)
+		if err := startBrowserCommand(cmd); err != nil {
+			return fmt.Errorf("启动 Firefox 独立窗口失败: %w", err)
+		}
+		log.Print("已使用 Firefox 独立窗口打开 MCAP Time")
+		return nil
+	}
+
+	cmd := exec.Command("xdg-open", pageURL)
+	if err := startBrowserCommand(cmd); err != nil {
+		return fmt.Errorf("调用系统默认浏览器失败: %w", err)
+	}
+	log.Print("已调用系统默认浏览器打开 MCAP Time")
+	return nil
+}
+
+func startBrowserCommand(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("浏览器进程退出异常: %v", err)
 		}
 	}()
 	return nil
