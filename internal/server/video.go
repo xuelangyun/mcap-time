@@ -359,6 +359,9 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 
 	probe, samples, err := probeAndCollectVideoSamples(r.Context(), reader, topic)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
