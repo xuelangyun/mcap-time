@@ -1297,3 +1297,30 @@ tbody td.tabular {
   font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
+
+
+/* 分组汇总可选中并联动明细 */
+.group-select-btn {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 650;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.group-select-btn:hover { text-decoration: underline; }
+.overview-table tr.is-selected-group td { background: var(--primary-soft); }
+.detail-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-top: 0.45rem;
+}
