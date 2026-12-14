@@ -643,7 +643,7 @@
 
   function shortTopicName(topic) {
     const lower = topic.toLowerCase();
-    if (lower.includes("left_color") || lower.includes("left_eye") || lower.includes("left_eye")) return "左眼";
+    if (lower === "/cam_arm_l/color/video" || lower.includes("left_color") || lower.includes("left_eye")) return "左眼";
     if (lower.includes("right_color") || lower.includes("right_eye")) return "右眼";
     if (lower.includes("left_arm")) return "左臂";
     if (lower.includes("right_arm")) return "右臂";
