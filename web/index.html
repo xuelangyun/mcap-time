@@ -16,7 +16,10 @@
         <h1>MCAP 视频时长统计</h1>
         <span class="subtitle-inline"><code>*.FIN.mcap</code> 精确首尾帧统计</span>
       </div>
-      <div class="env-badge" id="envBadge">就绪</div>
+      <div class="header-actions">
+        <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
+        <div class="env-badge" id="envBadge">就绪</div>
+      </div>
     </div>
   </header>
 
@@ -177,6 +180,30 @@
     </div>
   </dialog>
 
+  <dialog id="shutdownDialog" aria-labelledby="shutdownDialogTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="shutdownDialogTitle">确认安全退出？</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭退出确认窗口">关闭</button>
+        </form>
+      </div>
+      <div class="delete-body">
+        <p class="exit-warning">退出后将停止本机 MCAP Time 服务，当前页面将无法继续扫描或播放。</p>
+        <p class="exit-note">不会删除或修改已扫描的数据，也不会删除磁盘上的任何文件。</p>
+        <p class="error-banner" id="shutdownError" role="alert" hidden></p>
+      </div>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" id="shutdownCancelBtn" class="btn btn-secondary btn-sm" value="cancel" autofocus>取消</button>
+          </form>
+          <button type="button" id="shutdownConfirmBtn" class="btn btn-danger btn-sm">安全退出</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="videoDialog" class="video-dialog" aria-labelledby="videoTitle">
     <div class="video-dialog-shell">
       <div class="dialog-header">
@@ -192,6 +219,13 @@
       <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
     </div>
   </dialog>
+
+  <div id="shutdownOverlay" class="shutdown-overlay" role="status" aria-live="polite" hidden>
+    <div class="shutdown-card">
+      <h1>程序已安全退出</h1>
+      <p>本机 MCAP Time 服务已停止运行，可以关闭此浏览器标签页。</p>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>
