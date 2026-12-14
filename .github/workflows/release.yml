@@ -81,7 +81,7 @@ jobs:
         run: |
           mkdir -p dist
           go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/mcap-time .
-          tar -C dist -I 'gzip -9' -cf dist/mcap-time-linux-amd64.tar.gz -C dist mcap-time
+          tar -I 'gzip -9' -cf dist/mcap-time-linux-amd64.tar.gz -C dist mcap-time
 
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
