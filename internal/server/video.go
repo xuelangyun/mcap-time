@@ -173,6 +173,11 @@ func probeFirstTopicFrame(reader *mcap.Reader, topic string) (videoProbeResponse
 	var lastErr error
 
 	for {
+		select {
+		case <-ctx.Done():
+			return videoProbeResponse{}, nil, ctx.Err()
+		default:
+		}
 		schema, channel, next, nextErr := messages.NextInto(&msg)
 		if errors.Is(nextErr, io.EOF) {
 			break
@@ -220,7 +225,7 @@ func probeFirstTopicFrame(reader *mcap.Reader, topic string) (videoProbeResponse
 
 // probeAndCollectVideoSamples 在同一次索引遍历中确定播放模式并收集 MP4 样本。
 // 首条可解码消息为图像时立即返回，MJPEG 仍由后续流式读取器处理。
-func probeAndCollectVideoSamples(reader *mcap.Reader, topic string) (videoProbeResponse, []videoSample, error) {
+func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic string) (videoProbeResponse, []videoSample, error) {
 	messages, err := reader.Messages(mcap.WithTopics([]string{topic}), mcap.UsingIndex(true))
 	if err != nil {
 		return videoProbeResponse{}, nil, fmt.Errorf("初始化视频消息读取失败: %w", err)
@@ -351,7 +356,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	probe, samples, err := probeAndCollectVideoSamples(reader, topic)
+	probe, samples, err := probeAndCollectVideoSamples(r.Context(), reader, topic)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
