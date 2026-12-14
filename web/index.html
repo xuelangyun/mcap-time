@@ -174,6 +174,21 @@
     </div>
   </dialog>
 
+  <dialog id="videoDialog" class="video-dialog" aria-labelledby="videoTitle">
+    <div class="video-dialog-shell">
+      <div class="dialog-header">
+        <h2 id="videoTitle">视频播放</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭视频播放器">关闭</button>
+        </form>
+      </div>
+      <div class="video-stage">
+        <img id="videoImage" alt="MCAP 视频画面">
+      </div>
+      <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
+    </div>
+  </dialog>
+
   <script src="/app.js"></script>
 </body>
 </html>
