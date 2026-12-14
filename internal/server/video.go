@@ -79,7 +79,7 @@ func streamMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		if channel == nil || next == nil || channel.Topic != topic {
 			continue
 		}
-		frame, mimeType, err := decodeROSCompressedImage(next.Data)
+		frame, mimeType, err := decodeROSCompressedImage(next.Data, channel.MessageEncoding == "cdr")
 		if err != nil {
 			continue
 		}
@@ -120,36 +120,58 @@ func streamMCAPVideo(w http.ResponseWriter, r *http.Request) {
 
 // decodeROSCompressedImage extracts the encoded image bytes from a ROS 2
 // sensor_msgs/msg/CompressedImage serialized message.
-func decodeROSCompressedImage(data []byte) ([]byte, string, error) {
-	if len(data) < 20 {
-		return nil, "", errors.New("CompressedImage 消息长度不足")
+func decodeROSCompressedImage(data []byte, cdr bool) ([]byte, string, error) {
+	offset := 0
+	if cdr {
+		// ROS 2 CDR encapsulation header (4 bytes), followed by aligned fields.
+		if len(data) < 4 {
+			return nil, "", errors.New("CDR encapsulation header 缺失")
+		}
+		offset = 4
+	} else {
+		// ROS 1 sensor_msgs/CompressedImage begins with Header.seq.
+		offset = 4
 	}
-	offset := 8 // Header.stamp.sec + nanosec
-	frameIDLen := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
-	offset += 4
-	if frameIDLen < 0 || frameIDLen > len(data)-offset {
-		return nil, "", errors.New("CompressedImage frame_id 长度非法")
+	readString := func() (string, error) {
+		if len(data)-offset < 4 {
+			return "", errors.New("CompressedImage 字符串长度字段缺失")
+		}
+		n := uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
+		offset += 4
+		if n == 0 || n > uint64(len(data)-offset) {
+			return "", errors.New("CompressedImage 字符串长度非法")
+		}
+		value := string(data[offset : offset+int(n)])
+		offset += int(n)
+		value = strings.TrimRight(value, "\x00")
+		if cdr {
+			offset = (offset + 3) &^ 3
+		}
+		return value, nil
 	}
-	offset += frameIDLen
-	if len(data)-offset < 4 {
-		return nil, "", errors.New("CompressedImage format 字段缺失")
+
+	// Header: ROS 2 has stamp + frame_id; ROS 1 also has seq (handled above).
+	if len(data)-offset < 8 {
+		return nil, "", errors.New("CompressedImage Header 时间戳缺失")
 	}
-	formatLen := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
-	offset += 4
-	if formatLen < 0 || formatLen > len(data)-offset {
-		return nil, "", errors.New("CompressedImage format 长度非法")
+	offset += 8
+	if _, err := readString(); err != nil {
+		return nil, "", fmt.Errorf("解析 frame_id 失败: %w", err)
 	}
-	format := strings.ToLower(string(data[offset : offset+formatLen]))
-	offset += formatLen
+	format, err := readString()
+	if err != nil {
+		return nil, "", fmt.Errorf("解析 format 失败: %w", err)
+	}
 	if len(data)-offset < 4 {
 		return nil, "", errors.New("CompressedImage data 字段缺失")
 	}
-	imageLen := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+	imageLen := uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
 	offset += 4
-	if imageLen <= 0 || imageLen > len(data)-offset {
+	if imageLen == 0 || imageLen > uint64(len(data)-offset) || imageLen > maxVideoFrameBytes {
 		return nil, "", errors.New("CompressedImage 图像数据长度非法")
 	}
-	image := data[offset : offset+imageLen]
+	image := data[offset : offset+int(imageLen)]
+	format = strings.ToLower(format)
 	mimeType := ""
 	switch {
 	case strings.Contains(format, "jpeg"), strings.Contains(format, "jpg"):
