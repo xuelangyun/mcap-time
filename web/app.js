@@ -19,6 +19,9 @@
     scanResult: null,
     selectedTopic: "",
     filterMode: "all", // all | ok | error
+    durationSort: "none", // none | desc | asc
+    durationMinSeconds: "",
+    durationMaxSeconds: ""
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
@@ -35,6 +38,10 @@
     scanBtn: document.getElementById("scanBtn"),
     controlsRow: document.getElementById("controlsRow"),
     topicSelect: document.getElementById("topicSelect"),
+    durationSortSelect: document.getElementById("durationSortSelect"),
+    minDurationInput: document.getElementById("minDurationInput"),
+    maxDurationInput: document.getElementById("maxDurationInput"),
+    clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
     filterAllBtn: document.getElementById("filterAllBtn"),
     filterOkBtn: document.getElementById("filterOkBtn"),
     filterErrBtn: document.getElementById("filterErrBtn"),
@@ -103,6 +110,29 @@
 
     el.topicSelect.addEventListener("change", () => {
       state.selectedTopic = el.topicSelect.value;
+      renderResults();
+    });
+
+    el.durationSortSelect.addEventListener("change", () => {
+      state.durationSort = el.durationSortSelect.value;
+      renderResults();
+    });
+
+    for (const input of [el.minDurationInput, el.maxDurationInput]) {
+      input.addEventListener("input", () => {
+        state.durationMinSeconds = el.minDurationInput.value;
+        state.durationMaxSeconds = el.maxDurationInput.value;
+        renderResults();
+      });
+    }
+
+    el.clearDurationFilterBtn.addEventListener("click", () => {
+      state.durationSort = "none";
+      state.durationMinSeconds = "";
+      state.durationMaxSeconds = "";
+      el.durationSortSelect.value = "none";
+      el.minDurationInput.value = "";
+      el.maxDurationInput.value = "";
       renderResults();
     });
 
@@ -245,6 +275,12 @@
       state.scanResult = data;
       state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
       state.filterMode = "all";
+      state.durationSort = "none";
+      state.durationMinSeconds = "";
+      state.durationMaxSeconds = "";
+      el.durationSortSelect.value = "none";
+      el.minDurationInput.value = "";
+      el.maxDurationInput.value = "";
       state.expandedItems.clear();
       state.openGroups.clear();
       if (data.groups && data.groups.length > 0) {
@@ -371,10 +407,11 @@
     el.countAll.textContent = String(totalItems);
     el.countOk.textContent = String(totalOk);
     el.countErr.textContent = String(totalErr);
+    const orderedGroupMetrics = sortByDuration(groupMetrics, (entry) => entry.durationNs);
 
     el.sumDurationMain.textContent = formatHMS(totalDurationNs);
     const totalSec = totalDurationNs / 1e9;
-    el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(2)} 分 · ${totalSec.toFixed(2)} 秒`;
+    el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(1)} 分 · ${totalSec.toFixed(1)} 秒`;
     el.sumLevelText.textContent = `${LEVEL_LABELS[res.level] || res.level} · ${groups.length} 组`;
     const modeLabel = res.workers <= 1 ? "顺序" : `并发 ${res.workers}`;
     el.sumScanMeta.textContent = `${res.elapsedMs} ms · ${modeLabel}`;
@@ -390,17 +427,55 @@
       accordion.className = "group-accordion";
       accordion.setAttribute("aria-label", "任务分组统计列表");
 
-      for (const gm of groupMetrics) {
+      for (const gm of orderedGroupMetrics) {
         accordion.appendChild(buildGroupDetails(gm));
       }
       el.resultsContainer.appendChild(accordion);
       syncToggleAllButtonState();
     } else {
       el.bulkActions.hidden = true;
-      for (const gm of groupMetrics) {
+      for (const gm of orderedGroupMetrics) {
         el.resultsContainer.appendChild(buildFlatBatchCard(gm));
       }
     }
+  }
+
+  function sortByDuration(entries, getDuration) {
+    if (state.durationSort === "none") return entries;
+    return [...entries].sort((left, right) => {
+      const leftDuration = getDuration(left);
+      const rightDuration = getDuration(right);
+      if (leftDuration === rightDuration) return 0;
+      const comparison = leftDuration > rightDuration ? 1 : -1;
+      return state.durationSort === "desc" ? -comparison : comparison;
+    });
+  }
+
+  function parseDurationBound(value) {
+    const normalized = String(value ?? "").trim();
+    if (!normalized) return null;
+    const parsed = Number(normalized);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  function createDurationPill(durationNs) {
+    const pill = document.createElement("span");
+    pill.className = "metric-pill is-duration";
+
+    const label = document.createElement("span");
+    label.className = "duration-label";
+    label.textContent = "累计";
+
+    const value = document.createElement("strong");
+    value.className = "duration-value mono tabular";
+    value.textContent = formatHMS(durationNs);
+
+    const seconds = document.createElement("span");
+    seconds.className = "duration-seconds tabular";
+    seconds.textContent = `(${(durationNs / 1e9).toFixed(1)}s)`;
+
+    pill.append(label, value, seconds);
+    return pill;
   }
 
   function syncToggleAllButtonState() {
@@ -425,9 +500,7 @@
     const metrics = document.createElement("span");
     metrics.className = "group-metrics tabular";
 
-    const durPill = document.createElement("span");
-    durPill.className = "metric-pill is-duration";
-    durPill.textContent = `累计 ${formatHMS(gm.durationNs)} (${(gm.durationNs / 1e9).toFixed(2)}s)`;
+    const durPill = createDurationPill(gm.durationNs);
 
     const countPill = document.createElement("span");
     countPill.className = "metric-pill";
@@ -474,9 +547,7 @@
     const metrics = document.createElement("div");
     metrics.className = "group-metrics tabular";
 
-    const durPill = document.createElement("span");
-    durPill.className = "metric-pill is-duration";
-    durPill.textContent = `累计 ${formatHMS(gm.durationNs)} (${(gm.durationNs / 1e9).toFixed(2)}s)`;
+    const durPill = createDurationPill(gm.durationNs);
     metrics.appendChild(durPill);
 
     const countPill = document.createElement("span");
@@ -508,11 +579,22 @@
   }
 
   function buildItemsTable(gm) {
-    const filtered = gm.evaluated.filter((entry) => {
-      if (state.filterMode === "ok") return !entry.anomaly;
-      if (state.filterMode === "error") return entry.anomaly;
+    const minSeconds = parseDurationBound(state.durationMinSeconds);
+    const maxSeconds = parseDurationBound(state.durationMaxSeconds);
+    const filteredByStatus = gm.evaluated.filter((entry) => {
+      if (state.filterMode === "ok" && entry.anomaly) return false;
+      if (state.filterMode === "error" && !entry.anomaly) return false;
       return true;
     });
+    const filteredByDuration = filteredByStatus.filter((entry) => {
+      if (minSeconds === null && maxSeconds === null) return true;
+      if (!entry.metric.hasTopic) return false;
+      const seconds = entry.metric.durationNs / 1e9;
+      if (minSeconds !== null && seconds < minSeconds) return false;
+      if (maxSeconds !== null && seconds > maxSeconds) return false;
+      return true;
+    });
+    const filtered = sortByDuration(filteredByDuration, (entry) => entry.metric.durationNs);
 
     if (filtered.length === 0) {
       const note = document.createElement("p");
@@ -598,7 +680,7 @@
       const durTd = document.createElement("td");
       durTd.dataset.label = "时长";
       durTd.className = "tabular mono";
-      durTd.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(3)}s` : "-";
+      durTd.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(1)}s` : "-";
       tr.appendChild(durTd);
 
       // 帧数列
@@ -725,7 +807,7 @@
         right.className = "tabular";
         const sec = (vt.durationNs || 0) / 1e9;
         const fps = sec > 0 && vt.frameCount > 1 ? ` · ${(vt.frameCount / sec).toFixed(2)} fps` : "";
-        right.textContent = `${sec.toFixed(3)}s · ${vt.frameCount} 帧${fps}`;
+        right.textContent = `${sec.toFixed(1)}s · ${vt.frameCount} 帧${fps}`;
 
         li.appendChild(left);
         li.appendChild(right);
@@ -892,7 +974,7 @@
     const secs = totalSec % 60;
     const hh = String(hours).padStart(2, "0");
     const mm = String(mins).padStart(2, "0");
-    const ss = secs.toFixed(2).padStart(5, "0");
+    const ss = secs.toFixed(1).padStart(4, "0");
     return `${hh}:${mm}:${ss}`;
   }
 
