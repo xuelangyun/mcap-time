@@ -652,7 +652,6 @@
           group.isEmpty = true;
         }
       }
-      state.expandedItems.delete(path);
       el.deleteDialog.close("deleted");
       renderResults();
       showNotice(`已从磁盘永久删除：${name}`);
