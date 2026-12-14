@@ -23,10 +23,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Go (latest stable)
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: false
 
       - name: Embed Windows executable icon
@@ -34,12 +35,14 @@ jobs:
         run: |
           go run github.com/akavel/rsrc@latest -arch amd64 -ico web/icon.ico -o rsrc_windows_amd64.syso
 
-      - name: Build and package
+      - name: Build and package (size optimized)
         shell: pwsh
+        env:
+          CGO_ENABLED: "0"
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          go build -trimpath -ldflags="-s -w" -o dist/mcap-time.exe .
-          Compress-Archive -Path dist/mcap-time.exe -DestinationPath dist/mcap-time-windows-amd64.zip -Force
+          go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/mcap-time.exe .
+          Compress-Archive -Path dist/mcap-time.exe -DestinationPath dist/mcap-time-windows-amd64.zip -CompressionLevel Optimal -Force
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
@@ -56,10 +59,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Go (latest stable)
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: false
 
       - name: Validate frontend script
@@ -68,7 +72,7 @@ jobs:
       - name: Run Go tests
         run: go test ./...
 
-      - name: Build and package
+      - name: Build and package (size optimized)
         shell: bash
         env:
           CGO_ENABLED: "0"
@@ -76,8 +80,8 @@ jobs:
           GOARCH: amd64
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o dist/mcap-time .
-          tar -C dist -czf dist/mcap-time-linux-amd64.tar.gz mcap-time
+          go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/mcap-time .
+          tar -C dist -I 'gzip -9' -cf dist/mcap-time-linux-amd64.tar.gz -C dist mcap-time
 
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
