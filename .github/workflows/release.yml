@@ -30,6 +30,9 @@ jobs:
           check-latest: true
           cache: false
 
+      - name: Download Go modules
+        run: go mod download
+
       - name: Embed Windows executable icon
         shell: pwsh
         run: |
@@ -65,6 +68,9 @@ jobs:
           go-version: stable
           check-latest: true
           cache: false
+
+      - name: Download Go modules
+        run: go mod download
 
       - name: Validate frontend script
         run: node --check web/app.js
