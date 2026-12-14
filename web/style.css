@@ -1540,3 +1540,64 @@ th[aria-sort="descending"] .sort-indicator::after {
   color: var(--text-muted);
   font-size: 0.86rem;
 }
+
+
+/* 多路径标签编辑器 */
+.path-editor {
+  display: flex;
+  flex: 1 1 520px;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.path-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.path-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 0.3rem;
+  padding: 0.16rem 0.3rem 0.16rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  font-size: 0.76rem;
+}
+.path-tag-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.path-tag-remove {
+  flex: 0 0 auto;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.path-tag-remove:hover {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+.path-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.path-add-row input {
+  flex: 1 1 240px;
+  min-width: 120px;
+}
