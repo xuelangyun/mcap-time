@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"errors"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"sort"
 	"strings"
 
 	"mcap-time/internal/fsbrowse"
@@ -118,15 +120,45 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			return
 		}
 
-		res, err := scanner.Scan(scanner.ScanOptions{
-			Path:    req.Path,
-			Workers: workers,
-		})
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		paths := splitScanPaths(req.Path)
+		if len(paths) == 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请填写有效的目录路径"})
 			return
 		}
-		writeJSON(w, http.StatusOK, res)
+
+		combined := scanner.ScanResult{
+			RootPath: strings.Join(paths, "; "),
+			Level:    "multi",
+			Workers:  workers,
+		}
+		topicSet := make(map[string]struct{})
+		for _, path := range paths {
+			res, err := scanner.Scan(scanner.ScanOptions{Path: path, Workers: workers})
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("扫描路径 %s 失败: %v", path, err)})
+				return
+			}
+			combined.ElapsedMS += res.ElapsedMS
+			combined.Groups = append(combined.Groups, res.Groups...)
+			for _, topic := range res.AvailableTopics {
+				topicSet[topic] = struct{}{}
+			}
+			if combined.DefaultTopic == "" && res.DefaultTopic != "" {
+				combined.DefaultTopic = res.DefaultTopic
+			}
+		}
+		combined.AvailableTopics = make([]string, 0, len(topicSet))
+		for topic := range topicSet {
+			combined.AvailableTopics = append(combined.AvailableTopics, topic)
+		}
+		sort.Strings(combined.AvailableTopics)
+		if len(paths) == 1 {
+			if len(combined.Groups) > 0 {
+				combined.Level = combined.Groups[0].Level
+			}
+			combined.RootPath = paths[0]
+		}
+		writeJSON(w, http.StatusOK, combined)
 	})
 
 	mux.HandleFunc("POST /api/fs/open", func(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +198,21 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	mux.Handle("GET /", fileServer)
 
 	return mux, nil
+}
+
+// splitScanPaths 支持在单个输入框中用分号或换行分隔多个扫描目录。
+func splitScanPaths(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ';' || r == '；' || r == '\\n' || r == '\\r'
+	})
+	paths := make([]string, 0, len(parts))
+	for _, part := range parts {
+		path := strings.TrimSpace(strings.Trim(part, "`'"))
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
 }
 
 // isLoopbackClient 仅允许通过本机回环地址访问的客户端使用安全退出。
