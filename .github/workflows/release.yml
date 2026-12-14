@@ -27,7 +27,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Embed Windows executable icon
         shell: pwsh
@@ -60,7 +60,13 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Validate frontend script
+        run: node --check web/app.js
+
+      - name: Run Go tests
+        run: go test ./...
 
       - name: Build and package
         shell: bash
