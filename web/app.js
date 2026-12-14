@@ -22,6 +22,7 @@
     durationSort: "none", // none | desc | asc
     durationMinSeconds: "",
     durationMaxSeconds: "",
+    selectedGroupIndex: null,
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
@@ -108,6 +109,14 @@
       await runScan(el.pathInput.value);
     });
 
+    el.resultsContainer.addEventListener("click", (evt) => {
+      const groupButton = evt.target.closest("[data-group-index]");
+      if (!groupButton) return;
+      const index = Number(groupButton.dataset.groupIndex);
+      state.selectedGroupIndex = state.selectedGroupIndex === index ? null : index;
+      renderResults();
+    });
+
     el.topicSelect.addEventListener("change", () => {
       state.selectedTopic = el.topicSelect.value;
       renderResults();
@@ -130,6 +139,7 @@
       state.durationSort = "none";
       state.durationMinSeconds = "";
       state.durationMaxSeconds = "";
+      state.selectedGroupIndex = null;
       el.durationSortSelect.value = "none";
       el.minDurationInput.value = "";
       el.maxDurationInput.value = "";
@@ -397,7 +407,29 @@
 
     const minSeconds = parseDurationBound(state.durationMinSeconds);
     const maxSeconds = parseDurationBound(state.durationMaxSeconds);
-    const allEntries = groupMetrics.flatMap((groupMetric) => groupMetric.evaluated);
+    const allEntries = groupMetrics
+      .filter((groupMetric) => state.selectedGroupIndex === null || groupMetric.groupIndex === state.selectedGroupIndex)
+      .flatMap((groupMetric) => groupMetric.evaluated);
+
+    if (state.selectedGroupIndex !== null) {
+      const selectedGroup = groups[state.selectedGroupIndex];
+      const detailHeading = document.createElement("div");
+      detailHeading.className = "results-section-heading detail-section-heading";
+      const label = document.createElement("span");
+      label.textContent = selectedGroup ? `分组明细：${selectedGroup.name}` : "分组明细";
+      detailHeading.appendChild(label);
+      const clearGroup = document.createElement("button");
+      clearGroup.type = "button";
+      clearGroup.className = "action-btn";
+      clearGroup.textContent = "显示全部分组";
+      clearGroup.addEventListener("click", () => {
+        state.selectedGroupIndex = null;
+        renderResults();
+      });
+      detailHeading.appendChild(clearGroup);
+      el.resultsContainer.appendChild(detailHeading);
+    }
+
     const filteredEntries = allEntries.filter((entry) => {
       if (state.filterMode === "ok" && entry.anomaly) return false;
       if (state.filterMode === "error" && !entry.anomaly) return false;
@@ -471,8 +503,15 @@
     for (const entry of orderedGroups) {
       const row = document.createElement("tr");
       const nameCell = createTableCell(row, "分组", "mono single-line");
-      nameCell.textContent = entry.group.name;
-      nameCell.title = entry.group.name;
+      const groupButton = document.createElement("button");
+      groupButton.type = "button";
+      groupButton.className = "group-select-btn";
+      groupButton.dataset.groupIndex = String(entry.groupIndex);
+      groupButton.setAttribute("aria-pressed", String(state.selectedGroupIndex === entry.groupIndex));
+      groupButton.textContent = entry.group.name;
+      groupButton.title = `点击查看 ${entry.group.name} 的明细`;
+      nameCell.appendChild(groupButton);
+      row.classList.toggle("is-selected-group", state.selectedGroupIndex === entry.groupIndex);
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
       durationCell.textContent = formatHMS(entry.durationNs);
