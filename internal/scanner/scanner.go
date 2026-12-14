@@ -68,10 +68,8 @@ type ScanResult struct {
 
 // scanTask 描述扁平化后的单条顺序扫描任务
 type scanTask struct {
-	groupIdx int    // 所属分组索引
-	itemIdx  int    // 分组内条目索引
-	name     string // 条目目录名
-	path     string // 条目目录路径
+	groupIdx int // 所属分组索引
+	itemIdx  int // 分组内条目索引
 }
 
 // IsFinMcap 判断文件名是否为目标 FIN.mcap 文件
@@ -100,7 +98,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		workers = 1
 	}
 
-	level, groups, tasks, err := buildScanPlan(cleanPath)
+	level, groups, tasks, err := buildScanPlan(cleanPath, workers > 1)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -109,16 +107,18 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		groups[i].Level = level
 	}
 
-	if len(tasks) > 0 {
-		if workers == 1 || len(tasks) == 1 {
-			// 默认顺序扫描：单线程复用 Parser 缓冲区，避免并发随机寻道抖动
-			parser := mcap.NewParser()
-			for _, task := range tasks {
-				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, task.name, task.path)
+	if workers == 1 {
+		// 默认顺序扫描：直接遍历结果槽位，不额外构建 task 列表。
+		// 每个 Parser 只由当前 goroutine 使用，保持 SSD 顺序读取。
+		parser := mcap.NewParser()
+		for gi := range groups {
+			for ii := range groups[gi].Items {
+				item := groups[gi].Items[ii]
+				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path)
 			}
-		} else {
-			runWorkerPool(workers, tasks, groups)
 		}
+	} else if len(tasks) > 0 {
+		runWorkerPool(workers, tasks, groups)
 	}
 
 	// 汇总所有出现过的视频 topic 并挑选默认主视频 topic
@@ -152,11 +152,16 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult) {
 	if workers > len(tasks) {
 		workers = len(tasks)
 	}
-	taskCh := make(chan scanTask, len(tasks))
-	for _, task := range tasks {
-		taskCh <- task
+	if workers <= 0 {
+		return
 	}
-	close(taskCh)
+
+	// 只保留少量待处理任务，避免再为整个任务列表分配一份大缓冲区。
+	queueSize := workers * 2
+	if queueSize > len(tasks) {
+		queueSize = len(tasks)
+	}
+	taskCh := make(chan scanTask, queueSize)
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -165,15 +170,21 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult) {
 			defer wg.Done()
 			parser := mcap.NewParser()
 			for task := range taskCh {
-				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, task.name, task.path)
+				item := groups[task.groupIdx].Items[task.itemIdx]
+				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path)
 			}
 		}()
 	}
+
+	for _, task := range tasks {
+		taskCh <- task
+	}
+	close(taskCh)
 	wg.Wait()
 }
 
 // buildScanPlan 自动识别目录层级并构建按名称升序排列的顺序扫描计划
-func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
+func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, []scanTask, error) {
 	hasDirectFin, subDirs, err := inspectDir(rootPath)
 	if err != nil {
 		return "", nil, nil, err
@@ -186,11 +197,12 @@ func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
 			{
 				Name:  name,
 				Path:  rootPath,
-				Items: make([]ItemResult, 1),
+				Items: []ItemResult{{Name: name, Path: rootPath}},
 			},
 		}
-		tasks := []scanTask{
-			{groupIdx: 0, itemIdx: 0, name: name, path: rootPath},
+		var tasks []scanTask
+		if includeTasks {
+			tasks = []scanTask{{groupIdx: 0, itemIdx: 0}}
 		}
 		return LevelItem, groups, tasks, nil
 	}
@@ -231,13 +243,15 @@ func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
 	// 情况 2：直接子目录包含 FIN.mcap 或全部都没有更深层子目录 -> 任务分组层
 	if anyChildHasFin || !anyChildHasSubdir {
 		items := make([]ItemResult, len(subDirs))
-		tasks := make([]scanTask, len(subDirs))
+		var tasks []scanTask
+		if includeTasks {
+			tasks = make([]scanTask, 0, len(subDirs))
+		}
 		for i, childName := range subDirs {
-			tasks[i] = scanTask{
-				groupIdx: 0,
-				itemIdx:  i,
-				name:     childName,
-				path:     filepath.Join(rootPath, childName),
+			itemPath := filepath.Join(rootPath, childName)
+			items[i] = ItemResult{Name: childName, Path: itemPath}
+			if includeTasks {
+				tasks = append(tasks, scanTask{groupIdx: 0, itemIdx: i})
 			}
 		}
 		groups := []GroupResult{
@@ -252,7 +266,11 @@ func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
 
 	// 情况 3：存在二级子目录 -> 合集根目录层（如 data_original）
 	groups := make([]GroupResult, len(subDirs))
-	tasks := make([]scanTask, 0, len(subDirs)*64)
+	var tasks []scanTask
+	if includeTasks {
+		// 任务数量通常接近条目数；先按已发现条目数量动态扩容，避免默认单线程分配任务数组。
+		tasks = make([]scanTask, 0, len(subDirs)*8)
+	}
 	for gIdx, groupName := range subDirs {
 		groupPath := filepath.Join(rootPath, groupName)
 		grandChildren := childSubDirs[gIdx]
@@ -265,18 +283,18 @@ func buildScanPlan(rootPath string) (string, []GroupResult, []scanTask, error) {
 			}
 			continue
 		}
+		items := make([]ItemResult, len(grandChildren))
+		for iIdx, itemName := range grandChildren {
+			itemPath := filepath.Join(groupPath, itemName)
+			items[iIdx] = ItemResult{Name: itemName, Path: itemPath}
+			if includeTasks {
+				tasks = append(tasks, scanTask{groupIdx: gIdx, itemIdx: iIdx})
+			}
+		}
 		groups[gIdx] = GroupResult{
 			Name:  groupName,
 			Path:  groupPath,
-			Items: make([]ItemResult, len(grandChildren)),
-		}
-		for iIdx, itemName := range grandChildren {
-			tasks = append(tasks, scanTask{
-				groupIdx: gIdx,
-				itemIdx:  iIdx,
-				name:     itemName,
-				path:     filepath.Join(groupPath, itemName),
-			})
+			Items: items,
 		}
 	}
 	return LevelRoot, groups, tasks, nil
