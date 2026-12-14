@@ -27,13 +27,19 @@
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
-    pendingDelete: null
+    pendingDelete: null,
+    shutdownInProgress: false
   };
 
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
   const el = {
     envBadge: document.getElementById("envBadge"),
+    exitBtn: document.getElementById("exitBtn"),
+    shutdownDialog: document.getElementById("shutdownDialog"),
+    shutdownError: document.getElementById("shutdownError"),
+    shutdownConfirmBtn: document.getElementById("shutdownConfirmBtn"),
+    shutdownOverlay: document.getElementById("shutdownOverlay"),
     scanForm: document.getElementById("scanForm"),
     pathInput: document.getElementById("pathInput"),
     browseBtn: document.getElementById("browseBtn"),
@@ -102,6 +108,7 @@
         const cfg = await resp.json();
         const modeText = cfg.defaultWorkers <= 1 ? "顺序扫描" : `并发 ${cfg.defaultWorkers}`;
         el.envBadge.textContent = `${cfg.os} · ${modeText}`;
+        el.exitBtn.hidden = !cfg.canShutdown;
         if (cfg.defaultRoot) {
           el.pathInput.value = cfg.defaultRoot;
           await runScan(cfg.defaultRoot);
@@ -113,6 +120,18 @@
   }
 
   function bindEvents() {
+    el.exitBtn.addEventListener("click", () => {
+      if (el.scanBtn.disabled) {
+        showNotice("当前仍在扫描，请等待扫描完成后再安全退出。");
+        return;
+      }
+      el.shutdownError.hidden = true;
+      el.shutdownError.textContent = "";
+      el.shutdownDialog.showModal();
+    });
+
+    el.shutdownConfirmBtn.addEventListener("click", requestSafeShutdown);
+
     el.scanForm.addEventListener("submit", async (evt) => {
       evt.preventDefault();
       await runScan(el.pathInput.value);
@@ -815,6 +834,50 @@
     if (lower === "/cam_arm_r/color/video" || lower.includes("cam_arm_r") || lower.includes("right_arm")) return "右手";
     if (lower.includes("head")) return "头部";
     return topic.split("/").filter(Boolean).slice(-2).join("/");
+  }
+
+  async function requestSafeShutdown() {
+    if (state.shutdownInProgress) return;
+    if (el.scanBtn.disabled) {
+      el.shutdownDialog.close();
+      showNotice("当前仍在扫描，请等待扫描完成后再安全退出。");
+      return;
+    }
+
+    state.shutdownInProgress = true;
+    el.shutdownConfirmBtn.disabled = true;
+    el.shutdownConfirmBtn.textContent = "正在安全退出…";
+    el.shutdownError.hidden = true;
+    el.shutdownError.textContent = "";
+
+    // 先释放正在播放的视频请求，避免退出时仍有媒体连接占用服务。
+    if (el.videoDialog.open) {
+      el.videoDialog.close();
+    } else {
+      stopVideoElements();
+    }
+
+    try {
+      const resp = await fetch("/api/shutdown", {
+        method: "POST",
+        headers: { "Accept": "application/json" },
+        cache: "no-store"
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `安全退出失败 (${resp.status})`);
+      }
+
+      el.shutdownDialog.close();
+      el.shutdownOverlay.hidden = false;
+      document.body.classList.add("is-shutdown");
+    } catch (err) {
+      state.shutdownInProgress = false;
+      el.shutdownConfirmBtn.disabled = false;
+      el.shutdownConfirmBtn.textContent = "安全退出";
+      el.shutdownError.textContent = err.message || "安全退出失败，请检查本机服务状态。";
+      el.shutdownError.hidden = false;
+    }
   }
 
   function stopVideoElements() {
