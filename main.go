@@ -27,10 +27,17 @@ func main() {
 	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
 	flag.Parse()
 
+	shutdownRequested := make(chan struct{}, 1)
 	handler, err := server.NewHandler(server.Config{
 		DefaultRoot:    *defaultRoot,
 		DefaultWorkers: *workers,
 		WebFS:          webFS,
+		RequestShutdown: func() {
+			select {
+			case shutdownRequested <- struct{}{}:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("初始化 HTTP 服务失败: %v", err)
@@ -62,11 +69,23 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(ctx)
+	select {
+	case sig := <-sigCh:
+		log.Printf("收到系统退出信号 %v，正在安全关闭 HTTP 服务...", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("等待请求完成超时，正在关闭 HTTP 服务: %v", err)
+			_ = srv.Close()
+		}
+	case <-shutdownRequested:
+		log.Print("收到界面安全退出请求，正在等待当前请求完成...")
+		if err := srv.Shutdown(context.Background()); err != nil {
+			log.Printf("安全关闭 HTTP 服务失败: %v", err)
+			_ = srv.Close()
+		}
+		log.Print("MCAP Time 已安全退出")
+	}
 }
 
 
