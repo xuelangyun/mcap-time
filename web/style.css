@@ -89,7 +89,8 @@ code,
 }
 
 .container {
-  max-width: 1440px;
+  width: 100%;
+  max-width: 1920px;
   margin-inline: auto;
   padding: 0.65rem 1rem 1.75rem;
   display: flex;
@@ -1147,6 +1148,23 @@ tbody td.tabular {
 .result-table .col-note { width: 23%; }
 .result-table .col-actions { width: 9%; }
 
+/* 明细行紧凑显示，表格随页面可用宽度自适应展开 */
+.detail-table th,
+.detail-table td {
+  padding-block: 0.22rem;
+  padding-inline: 0.4rem;
+}
+
+.detail-table .topic-play-actions {
+  gap: 0.16rem;
+  margin-top: 0.1rem;
+}
+
+.detail-table .topic-play-btn {
+  padding: 0.08rem 0.32rem;
+  line-height: 1.25;
+}
+
 .result-table .duration-cell,
 .result-table .count-cell {
   text-align: right;
@@ -1273,6 +1291,26 @@ tbody td.tabular {
 
 .video-dialog-shell {
   padding: 0.8rem;
+}
+
+.video-dialog .dialog-header h2 {
+  margin: 0;
+  font-size: 0.98rem;
+  line-height: 1.35;
+  font-weight: 700;
+}
+
+.video-dialog .dialog-header form {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin: 0;
+}
+
+.video-dialog .dialog-header .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .video-stage {
