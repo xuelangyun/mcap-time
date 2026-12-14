@@ -1230,3 +1230,70 @@ tbody td.tabular {
     min-width: 1040px;
   }
 }
+
+
+/* MCAP 内嵌图像流播放器 */
+.topic-play-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.22rem;
+  margin-top: 0.22rem;
+}
+
+.topic-play-btn {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.12rem 0.38rem;
+  color: var(--primary);
+  background: #f7faff;
+  font-size: 0.7rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.topic-play-btn:hover {
+  border-color: var(--primary);
+  background: #edf4ff;
+}
+
+.video-dialog {
+  width: min(960px, calc(100vw - 28px));
+  max-width: 960px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+}
+
+.video-dialog::backdrop {
+  background: rgb(15 23 42 / 68%);
+}
+
+.video-dialog-shell {
+  padding: 0.8rem;
+}
+
+.video-stage {
+  display: grid;
+  min-height: 220px;
+  max-height: 72vh;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #090d14;
+}
+
+.video-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 72vh;
+  object-fit: contain;
+}
+
+.video-status {
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
