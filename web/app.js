@@ -73,7 +73,11 @@
     deleteItemInfo: document.getElementById("deleteItemInfo"),
     deleteError: document.getElementById("deleteError"),
     deleteCancelBtn: document.getElementById("deleteCancelBtn"),
-    deleteConfirmBtn: document.getElementById("deleteConfirmBtn")
+    deleteConfirmBtn: document.getElementById("deleteConfirmBtn"),
+    videoDialog: document.getElementById("videoDialog"),
+    videoTitle: document.getElementById("videoTitle"),
+    videoImage: document.getElementById("videoImage"),
+    videoStatus: document.getElementById("videoStatus")
   };
 
   let noticeTimer = null;
@@ -172,6 +176,11 @@
     });
 
     el.deleteConfirmBtn.addEventListener("click", handleConfirmDelete);
+
+    el.videoDialog.addEventListener("close", () => {
+      el.videoImage.removeAttribute("src");
+      el.videoStatus.textContent = "";
+    });
   }
 
   // 不支持 closedby="any" 的浏览器降级轻关闭支持
@@ -546,6 +555,19 @@
       topicLine.title = topicSummary;
       noteCell.appendChild(topicLine);
 
+      const topicActions = document.createElement("div");
+      topicActions.className = "topic-play-actions";
+      for (const topic of topics) {
+        const playButton = document.createElement("button");
+        playButton.type = "button";
+        playButton.className = "topic-play-btn";
+        playButton.textContent = `▶ ${shortTopicName(topic.topic)}`;
+        playButton.title = `播放 ${topic.topic}`;
+        playButton.addEventListener("click", () => playItemTopic(item, topic.topic));
+        topicActions.appendChild(playButton);
+      }
+      if (topicActions.childElementCount > 0) noteCell.appendChild(topicActions);
+
       const fileLine = document.createElement("span");
       fileLine.className = "single-line file-line";
       fileLine.textContent = noteText;
@@ -578,6 +600,37 @@
     table.appendChild(tbody);
     wrapper.appendChild(table);
     return wrapper;
+  }
+
+  function shortTopicName(topic) {
+    const lower = topic.toLowerCase();
+    if (lower.includes("left_color") || lower.includes("left_eye") || lower.includes("left_eye")) return "左眼";
+    if (lower.includes("right_color") || lower.includes("right_eye")) return "右眼";
+    if (lower.includes("left_arm")) return "左臂";
+    if (lower.includes("right_arm")) return "右臂";
+    if (lower.includes("head")) return "头部";
+    return topic.split("/").filter(Boolean).slice(-2).join("/");
+  }
+
+  function playItemTopic(item, topic) {
+    const finFiles = Array.isArray(item.finFiles) ? item.finFiles : [];
+    if (finFiles.length === 0) {
+      showError("该目录没有可播放的 FIN.mcap 文件。");
+      return;
+    }
+    const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
+    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\\\") ? "\\\\" : "/") + fileName;
+    const url = `/api/video/play?file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
+    el.videoTitle.textContent = `${shortTopicName(topic)} · ${item.name}`;
+    el.videoStatus.textContent = "正在读取 MCAP 视频流…";
+    el.videoImage.onerror = () => {
+      el.videoStatus.textContent = "视频流读取失败，检查该 Topic 是否为 CompressedImage 格式。";
+    };
+    el.videoImage.onload = () => {
+      el.videoStatus.textContent = `正在播放：${topic}`;
+    };
+    el.videoImage.src = url;
+    el.videoDialog.showModal();
   }
 
   async function openItemFolder(item, triggerBtn) {
