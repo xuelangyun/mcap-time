@@ -19,7 +19,8 @@
     scanResult: null,
     selectedTopic: "",
     filterMode: "all", // all | ok | error
-    durationSort: "none", // none | desc | asc
+    detailDurationSort: "", // "" | "ascending" | "descending"
+    overviewDurationSort: "", // "" | "ascending" | "descending"
     durationMinSeconds: "",
     durationMaxSeconds: "",
     selectedGroupIndex: null,
@@ -29,6 +30,8 @@
     pendingDelete: null
   };
 
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
   const el = {
     envBadge: document.getElementById("envBadge"),
     scanForm: document.getElementById("scanForm"),
@@ -37,7 +40,6 @@
     scanBtn: document.getElementById("scanBtn"),
     controlsRow: document.getElementById("controlsRow"),
     topicSelect: document.getElementById("topicSelect"),
-    durationSortSelect: document.getElementById("durationSortSelect"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
     clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
@@ -60,7 +62,12 @@
     sumErrCount: document.getElementById("sumErrCount"),
     sumErrHint: document.getElementById("sumErrHint"),
     emptyState: document.getElementById("emptyState"),
-    resultsContainer: document.getElementById("resultsContainer"),
+    groupOverviewContainer: document.getElementById("groupOverviewContainer"),
+    detailPanel: document.getElementById("detailPanel"),
+    detailHeadingText: document.getElementById("detailHeadingText"),
+    clearGroupBtn: document.getElementById("clearGroupBtn"),
+    sortStatus: document.getElementById("sortStatus"),
+    detailTableContainer: document.getElementById("detailTableContainer"),
     dirDialog: document.getElementById("dirDialog"),
     dirRootsBtn: document.getElementById("dirRootsBtn"),
     dirUpBtn: document.getElementById("dirUpBtn"),
@@ -77,11 +84,13 @@
     deleteConfirmBtn: document.getElementById("deleteConfirmBtn"),
     videoDialog: document.getElementById("videoDialog"),
     videoTitle: document.getElementById("videoTitle"),
+    videoPlayer: document.getElementById("videoPlayer"),
     videoImage: document.getElementById("videoImage"),
     videoStatus: document.getElementById("videoStatus")
   };
 
   let noticeTimer = null;
+  let videoPlayToken = 0;
 
   // 初始化事件与默认配置
   async function init() {
@@ -109,7 +118,7 @@
       await runScan(el.pathInput.value);
     });
 
-    el.resultsContainer.addEventListener("click", (evt) => {
+    el.groupOverviewContainer.addEventListener("click", (evt) => {
       const groupButton = evt.target.closest("[data-group-index]");
       if (!groupButton) return;
       const index = Number(groupButton.dataset.groupIndex);
@@ -117,13 +126,13 @@
       renderResults();
     });
 
-    el.topicSelect.addEventListener("change", () => {
-      state.selectedTopic = el.topicSelect.value;
+    el.clearGroupBtn.addEventListener("click", () => {
+      state.selectedGroupIndex = null;
       renderResults();
     });
 
-    el.durationSortSelect.addEventListener("change", () => {
-      state.durationSort = el.durationSortSelect.value;
+    el.topicSelect.addEventListener("change", () => {
+      state.selectedTopic = el.topicSelect.value;
       renderResults();
     });
 
@@ -136,13 +145,15 @@
     }
 
     el.clearDurationFilterBtn.addEventListener("click", () => {
-      state.durationSort = "none";
+      state.filterMode = "all";
+      state.detailDurationSort = "";
       state.durationMinSeconds = "";
       state.durationMaxSeconds = "";
-      state.selectedGroupIndex = null;
-      el.durationSortSelect.value = "none";
       el.minDurationInput.value = "";
       el.maxDurationInput.value = "";
+      for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
+        b.classList.toggle("is-active", b.dataset.filter === "all");
+      }
       renderResults();
     });
 
@@ -188,7 +199,8 @@
     el.deleteConfirmBtn.addEventListener("click", handleConfirmDelete);
 
     el.videoDialog.addEventListener("close", () => {
-      el.videoImage.removeAttribute("src");
+      videoPlayToken++;
+      stopVideoElements();
       el.videoStatus.textContent = "";
     });
   }
@@ -257,10 +269,11 @@
       state.scanResult = data;
       state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
       state.filterMode = "all";
-      state.durationSort = "none";
+      state.detailDurationSort = "";
+      state.overviewDurationSort = "";
       state.durationMinSeconds = "";
       state.durationMaxSeconds = "";
-      el.durationSortSelect.value = "none";
+      state.selectedGroupIndex = null;
       el.minDurationInput.value = "";
       el.maxDurationInput.value = "";
 
@@ -342,7 +355,9 @@
     el.controlsRow.hidden = false;
     el.summarySection.hidden = false;
     el.emptyState.hidden = true;
-    el.resultsContainer.replaceChildren();
+    el.groupOverviewContainer.replaceChildren();
+    el.detailPanel.hidden = false;
+    el.detailTableContainer.replaceChildren();
 
     let totalItems = 0;
     let totalOk = 0;
@@ -385,24 +400,20 @@
       };
     });
 
-    el.countAll.textContent = String(totalItems);
-    el.countOk.textContent = String(totalOk);
-    el.countErr.textContent = String(totalErr);
-
     el.sumDurationMain.textContent = formatHMS(totalDurationNs);
     const totalSec = totalDurationNs / 1e9;
-    el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(1)} 分 · ${totalSec.toFixed(1)} 秒`;
+    el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(1)} 分 · ${Math.round(totalSec)} 秒`;
     el.sumLevelText.textContent = `${LEVEL_LABELS[res.level] || res.level} · ${groups.length} 组`;
     const modeLabel = res.workers <= 1 ? "顺序" : `并发 ${res.workers}`;
     el.sumScanMeta.textContent = `${res.elapsedMs} ms · ${modeLabel}`;
     el.sumOkCount.textContent = `${totalOk} / ${totalItems}`;
     el.sumFramesText.textContent = `${totalFrames.toLocaleString()} 帧`;
     el.sumErrCount.textContent = String(totalErr);
-    el.sumErrHint.textContent = totalErr > 0 ? "点“异常”筛选" : "全部正常";
+    el.sumErrHint.textContent = totalErr > 0 ? "点明细“异常”筛选" : "全部正常";
     el.anomalyCard.classList.toggle("has-anomaly", totalErr > 0);
 
     if (res.level === "root" && groupMetrics.length > 0) {
-      el.resultsContainer.appendChild(buildGroupOverview(groupMetrics));
+      el.groupOverviewContainer.appendChild(buildGroupOverview(groupMetrics));
     }
 
     const minSeconds = parseDurationBound(state.durationMinSeconds);
@@ -411,23 +422,19 @@
       .filter((groupMetric) => state.selectedGroupIndex === null || groupMetric.groupIndex === state.selectedGroupIndex)
       .flatMap((groupMetric) => groupMetric.evaluated);
 
+    const detailOkCount = allEntries.filter((entry) => !entry.anomaly).length;
+    const detailErrCount = allEntries.length - detailOkCount;
+    el.countAll.textContent = String(allEntries.length);
+    el.countOk.textContent = String(detailOkCount);
+    el.countErr.textContent = String(detailErrCount);
+
     if (state.selectedGroupIndex !== null) {
       const selectedGroup = groups[state.selectedGroupIndex];
-      const detailHeading = document.createElement("div");
-      detailHeading.className = "results-section-heading detail-section-heading";
-      const label = document.createElement("span");
-      label.textContent = selectedGroup ? `分组明细：${selectedGroup.name}` : "分组明细";
-      detailHeading.appendChild(label);
-      const clearGroup = document.createElement("button");
-      clearGroup.type = "button";
-      clearGroup.className = "action-btn";
-      clearGroup.textContent = "显示全部分组";
-      clearGroup.addEventListener("click", () => {
-        state.selectedGroupIndex = null;
-        renderResults();
-      });
-      detailHeading.appendChild(clearGroup);
-      el.resultsContainer.appendChild(detailHeading);
+      el.detailHeadingText.textContent = selectedGroup ? `分组明细：${selectedGroup.name}` : "分组明细";
+      el.clearGroupBtn.hidden = false;
+    } else {
+      el.detailHeadingText.textContent = "数据明细";
+      el.clearGroupBtn.hidden = true;
     }
 
     const filteredEntries = allEntries.filter((entry) => {
@@ -442,27 +449,32 @@
       }
       return true;
     });
-    const orderedEntries = sortByDuration(filteredEntries, (entry) => entry.metric.durationNs);
+    const orderedEntries = sortByDuration(
+      filteredEntries,
+      (entry) => (entry.metric.hasTopic ? entry.metric.durationNs : -1),
+      state.detailDurationSort
+    );
 
     if (orderedEntries.length === 0) {
       const note = document.createElement("p");
       note.className = "results-empty-note";
       note.textContent = "当前筛选条件下无匹配数据。";
-      el.resultsContainer.appendChild(note);
+      el.detailTableContainer.appendChild(note);
       return;
     }
 
-    el.resultsContainer.appendChild(buildResultsTable(orderedEntries));
+    el.detailTableContainer.appendChild(buildResultsTable(orderedEntries));
   }
 
-  function sortByDuration(entries, getDuration) {
-    if (state.durationSort === "none") return entries;
+  function sortByDuration(entries, getDuration, direction) {
+    if (direction !== "ascending" && direction !== "descending") return entries;
+    const factor = direction === "ascending" ? 1 : -1;
     return [...entries].sort((left, right) => {
       const leftDuration = getDuration(left);
       const rightDuration = getDuration(right);
       if (leftDuration === rightDuration) return 0;
       const comparison = leftDuration > rightDuration ? 1 : -1;
-      return state.durationSort === "desc" ? -comparison : comparison;
+      return factor * comparison;
     });
   }
 
@@ -481,6 +493,105 @@
     return cell;
   }
 
+  function createPlainHeaderCell(label, className = "") {
+    const th = document.createElement("th");
+    th.scope = "col";
+    if (className) th.className = className;
+    th.textContent = label;
+    return th;
+  }
+
+  function createSortableHeaderCell(label, className, tableId, sortDirection) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    if (className) th.className = className;
+    th.dataset.type = "number";
+    if (sortDirection === "ascending" || sortDirection === "descending") {
+      th.setAttribute("aria-sort", sortDirection);
+    }
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sort-btn";
+    btn.setAttribute("commandfor", tableId);
+    btn.setAttribute("command", "--sort");
+    btn.setAttribute("aria-description", "可排序");
+    btn.textContent = label;
+
+    const icon = document.createElement("span");
+    icon.className = "sort-indicator";
+    icon.setAttribute("aria-hidden", "true");
+    btn.appendChild(icon);
+
+    th.appendChild(btn);
+    return th;
+  }
+
+  function attachTableSortBehavior(table, sortStateKey) {
+    table.addEventListener("command", (evt) => {
+      if (evt.command === "--sort" && evt.source) {
+        sortTableByButton(table, evt.source, sortStateKey);
+      }
+    });
+    // 仅在不支持 Invoker Commands 的浏览器中注册降级 click 监听，避免排序执行两次
+    if (!("commandForElement" in HTMLButtonElement.prototype)) {
+      for (const btn of table.tHead.querySelectorAll('button[command="--sort"]')) {
+        btn.addEventListener("click", () => sortTableByButton(table, btn, sortStateKey));
+      }
+    }
+  }
+
+  function sortTableByButton(table, button, sortStateKey) {
+    const th = button.closest("th");
+    const tbody = table.tBodies[0];
+    if (!th || !tbody) return;
+
+    const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
+    state[sortStateKey] = direction;
+
+    for (const header of table.tHead.rows[0].cells) {
+      header.removeAttribute("aria-sort");
+    }
+    th.setAttribute("aria-sort", direction);
+
+    const colIdx = th.cellIndex;
+    const isNum = th.dataset.type === "number";
+    const factor = direction === "ascending" ? 1 : -1;
+    const keyed = [...tbody.rows].map((row) => {
+      const cell = row.cells[colIdx];
+      const raw = cell.dataset.value ?? cell.textContent.trim();
+      return { row, val: isNum ? Number(raw) : raw };
+    });
+    keyed.sort((a, b) => {
+      if (isNum) {
+        if (a.val === b.val) return 0;
+        return factor * (a.val > b.val ? 1 : -1);
+      }
+      return factor * collator.compare(a.val, b.val);
+    });
+    const orderedRows = keyed.map((entry) => entry.row);
+
+    const applyOrder = () => {
+      const move = Object.hasOwn(Element.prototype, "moveBefore")
+        ? (node) => tbody.moveBefore(node, null)
+        : (node) => tbody.append(node);
+      for (const row of orderedRows) move(row);
+    };
+
+    if (orderedRows.length <= 200 && table.startViewTransition) {
+      table.startViewTransition(applyOrder);
+    } else {
+      applyOrder();
+    }
+
+    if (document.activeElement !== button) {
+      button.focus({ preventScroll: true });
+    }
+    const colLabel = button.textContent.trim();
+    const dirLabel = direction === "ascending" ? "升序" : "降序";
+    el.sortStatus.textContent = `已按${colLabel}${dirLabel}排列，共 ${orderedRows.length} 行`;
+  }
+
   function buildGroupOverview(groupMetrics) {
     const section = document.createElement("section");
     section.className = "group-overview";
@@ -493,13 +604,34 @@
 
     const wrapper = document.createElement("div");
     wrapper.className = "table-wrapper result-table-wrapper overview-table-wrapper";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-labelledby", "overviewCaption");
 
     const table = document.createElement("table");
+    table.id = "overviewTable";
     table.className = "result-table overview-table";
-    table.innerHTML = "<thead><tr><th class='overview-name'>分组</th><th class='overview-duration'>累计时长</th><th class='overview-size'>总大小</th><th class='overview-count'>正常 / 总数</th><th class='overview-error'>异常</th></tr></thead>";
+
+    const caption = document.createElement("caption");
+    caption.id = "overviewCaption";
+    caption.className = "visually-hidden";
+    caption.textContent = "分组汇总表";
+    table.appendChild(caption);
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    headRow.append(
+      createPlainHeaderCell("分组", "overview-name"),
+      createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", state.overviewDurationSort),
+      createPlainHeaderCell("总大小", "overview-size"),
+      createPlainHeaderCell("正常 / 总数", "overview-count"),
+      createPlainHeaderCell("异常", "overview-error")
+    );
+    thead.appendChild(headRow);
+    table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    const orderedGroups = sortByDuration(groupMetrics, (entry) => entry.durationNs);
+    const orderedGroups = sortByDuration(groupMetrics, (entry) => entry.durationNs, state.overviewDurationSort);
     for (const entry of orderedGroups) {
       const row = document.createElement("tr");
       const nameCell = createTableCell(row, "分组", "mono single-line");
@@ -514,6 +646,7 @@
       row.classList.toggle("is-selected-group", state.selectedGroupIndex === entry.groupIndex);
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
+      durationCell.dataset.value = String(entry.durationNs);
       durationCell.textContent = formatHMS(entry.durationNs);
 
       const sizeCell = createTableCell(row, "总大小", "tabular count-cell");
@@ -530,6 +663,7 @@
       tbody.appendChild(row);
     }
     table.appendChild(tbody);
+    attachTableSortBehavior(table, "overviewDurationSort");
     wrapper.appendChild(table);
     section.appendChild(wrapper);
     return section;
@@ -540,11 +674,32 @@
     wrapper.className = "table-wrapper result-table-wrapper";
     wrapper.tabIndex = 0;
     wrapper.setAttribute("role", "region");
-    wrapper.setAttribute("aria-label", "MCAP 数据明细");
+    wrapper.setAttribute("aria-labelledby", "detailCaption");
 
     const table = document.createElement("table");
+    table.id = "detailTable";
     table.className = "result-table detail-table";
-    table.innerHTML = "<thead><tr><th class='col-group'>分组</th><th class='col-name'>数据目录</th><th class='col-status'>状态</th><th class='col-dur'>时长</th><th class='col-frames'>帧数</th><th class='col-size'>大小</th><th class='col-note'>Topic / 文件说明</th><th class='col-actions'>操作</th></tr></thead>";
+
+    const caption = document.createElement("caption");
+    caption.id = "detailCaption";
+    caption.className = "visually-hidden";
+    caption.textContent = "MCAP 数据明细";
+    table.appendChild(caption);
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    headRow.append(
+      createPlainHeaderCell("分组", "col-group"),
+      createPlainHeaderCell("数据目录", "col-name"),
+      createPlainHeaderCell("状态", "col-status"),
+      createSortableHeaderCell("时长", "col-dur", "detailTable", state.detailDurationSort),
+      createPlainHeaderCell("帧数", "col-frames"),
+      createPlainHeaderCell("大小", "col-size"),
+      createPlainHeaderCell("Topic / 文件说明", "col-note"),
+      createPlainHeaderCell("操作", "col-actions")
+    );
+    thead.appendChild(headRow);
+    table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
     for (const entry of entries) {
@@ -576,6 +731,7 @@
       statusCell.appendChild(badge);
 
       const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
+      durationCell.dataset.value = String(metric.hasTopic ? metric.durationNs : -1);
       durationCell.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(1)}s` : "-";
 
       const framesCell = createTableCell(row, "帧数", "tabular count-cell");
@@ -641,39 +797,124 @@
     }
 
     table.appendChild(tbody);
+    attachTableSortBehavior(table, "detailDurationSort");
     wrapper.appendChild(table);
     return wrapper;
   }
 
   function shortTopicName(topic) {
     const lower = topic.toLowerCase();
-    if (lower === "/cam_arm_l/color/video" || lower.includes("left_color") || lower.includes("left_eye")) return "左眼";
-    if (lower.includes("right_color") || lower.includes("right_eye")) return "右眼";
-    if (lower.includes("left_arm")) return "左臂";
-    if (lower.includes("right_arm")) return "右臂";
+    if (lower === "/cam_head_f/stereo_color_l/video" || lower.includes("stereo_color_l") || lower.includes("left_color") || lower.includes("left_eye")) return "左眼";
+    if (lower === "/cam_head_f/stereo_color_r/video" || lower.includes("stereo_color_r") || lower.includes("right_color") || lower.includes("right_eye")) return "右眼";
+    if (lower === "/cam_arm_l/color/video" || lower.includes("cam_arm_l") || lower.includes("left_arm")) return "左手";
+    if (lower === "/cam_arm_r/color/video" || lower.includes("cam_arm_r") || lower.includes("right_arm")) return "右手";
     if (lower.includes("head")) return "头部";
     return topic.split("/").filter(Boolean).slice(-2).join("/");
   }
 
-  function playItemTopic(item, topic) {
+  function stopVideoElements() {
+    el.videoImage.onload = null;
+    el.videoImage.onerror = null;
+    el.videoImage.removeAttribute("src");
+    el.videoImage.hidden = true;
+
+    el.videoPlayer.onloadeddata = null;
+    el.videoPlayer.onplaying = null;
+    el.videoPlayer.onerror = null;
+    el.videoPlayer.pause();
+    el.videoPlayer.removeAttribute("src");
+    el.videoPlayer.load();
+    el.videoPlayer.hidden = true;
+  }
+
+  async function playItemTopic(item, topic) {
     const finFiles = Array.isArray(item.finFiles) ? item.finFiles : [];
     if (finFiles.length === 0) {
       showError("该目录没有可播放的 FIN.mcap 文件。");
       return;
     }
     const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
-    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\\\") ? "\\\\" : "/") + fileName;
-    const url = `/api/video/play?file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
+    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName;
+    const baseQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
+
+    const token = ++videoPlayToken;
+    stopVideoElements();
     el.videoTitle.textContent = `${shortTopicName(topic)} · ${item.name}`;
-    el.videoStatus.textContent = "正在读取 MCAP 视频流…";
-    el.videoImage.onerror = () => {
-      el.videoStatus.textContent = "视频流读取失败，检查该 Topic 是否为 CompressedImage 格式。";
-    };
-    el.videoImage.onload = () => {
-      el.videoStatus.textContent = `正在播放：${topic}`;
-    };
-    el.videoImage.src = url;
-    el.videoDialog.showModal();
+    el.videoStatus.textContent = "正在探测 MCAP 视频格式…";
+    if (!el.videoDialog.open) {
+      el.videoDialog.showModal();
+    }
+
+    try {
+      const resp = await fetch(`/api/video/probe?${baseQuery}`);
+      const data = await resp.json().catch(() => ({}));
+      if (token !== videoPlayToken) return;
+      if (!resp.ok) {
+        el.videoStatus.textContent = data.error || `视频探测失败 (${resp.status})`;
+        return;
+      }
+
+      if (data.mode === "mp4") {
+        const canPlayH265 = Boolean(
+          el.videoPlayer.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+          el.videoPlayer.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+        );
+        let useTranscode = data.codec === "h265" && !canPlayH265 && Boolean(data.ffmpegAvailable);
+        let retriedTranscode = useTranscode;
+
+        const startMP4 = () => {
+          const playUrl = useTranscode
+            ? `/api/video/play?${baseQuery}&transcode=h264`
+            : `/api/video/play?${baseQuery}`;
+          el.videoImage.hidden = true;
+          el.videoPlayer.hidden = false;
+          el.videoStatus.textContent = useTranscode
+            ? "浏览器不支持原生 H.265，正在转码为 H.264 播放…"
+            : `正在加载 ${String(data.codec || "MP4").toUpperCase()} 视频…`;
+          el.videoPlayer.onloadeddata = () => {
+            if (token !== videoPlayToken) return;
+            el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "mp4").toUpperCase()})`;
+          };
+          el.videoPlayer.onplaying = () => {
+            if (token !== videoPlayToken) return;
+            el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "mp4").toUpperCase()})`;
+          };
+          el.videoPlayer.onerror = () => {
+            if (token !== videoPlayToken) return;
+            if (data.codec === "h265" && !retriedTranscode && data.ffmpegAvailable) {
+              retriedTranscode = true;
+              useTranscode = true;
+              startMP4();
+              return;
+            }
+            el.videoStatus.textContent = data.codec === "h265" && !data.ffmpegAvailable
+              ? "当前浏览器不支持 H.265/HEVC 硬解，且本机未检测到 ffmpeg 转码。"
+              : `视频播放失败（schema: ${data.schema || "未知"}, codec: ${data.codec || "未知"}）。`;
+          };
+          el.videoPlayer.src = playUrl;
+          el.videoPlayer.play().catch(() => {});
+        };
+
+        startMP4();
+        return;
+      }
+
+      el.videoPlayer.hidden = true;
+      el.videoImage.hidden = false;
+      el.videoStatus.textContent = "正在读取 MCAP 图像流…";
+      el.videoImage.onload = () => {
+        if (token !== videoPlayToken) return;
+        el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "image").toUpperCase()})`;
+      };
+      el.videoImage.onerror = () => {
+        if (token !== videoPlayToken) return;
+        el.videoStatus.textContent = `图像流读取失败（schema: ${data.schema || "未知"}, encoding: ${data.encoding || "未知"}）。`;
+      };
+      el.videoImage.src = `/api/video/play?${baseQuery}`;
+    } catch (err) {
+      if (token !== videoPlayToken) return;
+      el.videoStatus.textContent = err.message || "视频探测请求失败";
+    }
   }
 
   async function openItemFolder(item, triggerBtn) {
@@ -822,13 +1063,13 @@
   }
 
   function formatHMS(ns) {
-    const totalSec = Math.max(0, ns / 1e9);
+    const totalSec = Math.max(0, Math.round(ns / 1e9));
     const hours = Math.floor(totalSec / 3600);
     const mins = Math.floor((totalSec % 3600) / 60);
     const secs = totalSec % 60;
     const hh = String(hours).padStart(2, "0");
     const mm = String(mins).padStart(2, "0");
-    const ss = secs.toFixed(1).padStart(4, "0");
+    const ss = String(secs).padStart(2, "0");
     return `${hh}:${mm}:${ss}`;
   }
 

@@ -44,27 +44,6 @@
           <label for="topicSelect" class="inline-label">视频 Topic</label>
           <select id="topicSelect"></select>
         </div>
-
-        <div class="filter-buttons" role="group" aria-label="状态筛选">
-          <button type="button" class="chip-btn is-active" data-filter="all" id="filterAllBtn">全部 (<span id="countAll">0</span>)</button>
-          <button type="button" class="chip-btn" data-filter="ok" id="filterOkBtn">正常 (<span id="countOk">0</span>)</button>
-          <button type="button" class="chip-btn" data-filter="error" id="filterErrBtn">异常 (<span id="countErr">0</span>)</button>
-        </div>
-
-        <div class="duration-controls" role="group" aria-label="按时长排序和筛选">
-          <label for="durationSortSelect" class="inline-label">时长排序</label>
-          <select id="durationSortSelect" aria-label="时长排序方式">
-            <option value="none">默认</option>
-            <option value="desc">从长到短</option>
-            <option value="asc">从短到长</option>
-          </select>
-          <label for="minDurationInput" class="inline-label">秒数</label>
-          <input id="minDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最短" aria-label="最短时长，秒">
-          <span class="duration-separator" aria-hidden="true">至</span>
-          <input id="maxDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最长" aria-label="最长时长，秒">
-          <button type="button" id="clearDurationFilterBtn" class="btn btn-secondary btn-sm">清除</button>
-        </div>
-
       </div>
 
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
@@ -74,8 +53,8 @@
     <section class="summary-bar" id="summarySection" aria-label="汇总统计指标" hidden>
       <div class="summary-item is-primary">
         <span class="summary-k">累计总时长</span>
-        <strong class="summary-v tabular mono" id="sumDurationMain">00:00:00.00</strong>
-        <span class="summary-meta tabular" id="sumDurationSub">0.00 分 · 0.00 秒</span>
+        <strong class="summary-v tabular mono" id="sumDurationMain">00:00:00</strong>
+        <span class="summary-meta tabular" id="sumDurationSub">0.0 分 · 0 秒</span>
       </div>
       <div class="summary-item">
         <span class="summary-k">层级</span>
@@ -98,7 +77,31 @@
       <div class="empty-state" id="emptyState">
         <p>请输入或浏览选择 <code>data_original</code> 根目录、任务目录（如 <code>293120_460675</code>）或单条数据目录，点击“开始统计”。</p>
       </div>
-      <div id="resultsContainer"></div>
+      <div id="groupOverviewContainer"></div>
+      <div class="detail-panel" id="detailPanel" hidden>
+        <div class="detail-toolbar">
+          <div class="detail-heading-group">
+            <span class="results-section-heading" id="detailHeadingText">数据明细</span>
+            <button type="button" id="clearGroupBtn" class="action-btn" hidden>显示全部分组</button>
+          </div>
+          <div class="detail-filters" role="group" aria-label="明细过滤条件">
+            <div class="filter-buttons" role="group" aria-label="状态筛选">
+              <button type="button" class="chip-btn is-active" data-filter="all" id="filterAllBtn">全部 (<span id="countAll">0</span>)</button>
+              <button type="button" class="chip-btn" data-filter="ok" id="filterOkBtn">正常 (<span id="countOk">0</span>)</button>
+              <button type="button" class="chip-btn" data-filter="error" id="filterErrBtn">异常 (<span id="countErr">0</span>)</button>
+            </div>
+            <div class="duration-controls" role="group" aria-label="按时长秒数筛选">
+              <label for="minDurationInput" class="inline-label">秒数</label>
+              <input id="minDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最短" aria-label="最短时长，秒">
+              <span class="duration-separator" aria-hidden="true">至</span>
+              <input id="maxDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最长" aria-label="最长时长，秒">
+              <button type="button" id="clearDurationFilterBtn" class="btn btn-secondary btn-sm">清除</button>
+            </div>
+          </div>
+        </div>
+        <p id="sortStatus" role="status" class="visually-hidden"></p>
+        <div id="detailTableContainer"></div>
+      </div>
     </section>
   </main>
 
@@ -183,7 +186,8 @@
         </form>
       </div>
       <div class="video-stage">
-        <img id="videoImage" alt="MCAP 视频画面">
+        <video id="videoPlayer" controls autoplay playsinline hidden></video>
+        <img id="videoImage" alt="MCAP 视频画面" hidden>
       </div>
       <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
     </div>
