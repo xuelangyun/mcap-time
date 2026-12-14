@@ -10,9 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
-	"syscall"
 	"time"
 
 	"mcap-time/internal/server"
@@ -22,6 +20,14 @@ import (
 var webFS embed.FS
 
 func main() {
+	// Linux 图形文件管理器双击启动时，将程序重新启动到独立终端窗口。
+	// 已在终端运行或由终端重新启动的进程不会重复打开终端。
+	if launched, err := launchInTerminalIfNeeded(); err != nil {
+		log.Printf("打开独立终端窗口失败: %v", err)
+	} else if launched {
+		return
+	}
+
 	addr := flag.String("addr", "127.0.0.1:0", "HTTP 服务监听地址（默认由操作系统自动分配空闲随机端口；局域网/服务器访问可设为 0.0.0.0:端口）")
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
@@ -32,7 +38,6 @@ func main() {
 		DefaultRoot:    *defaultRoot,
 		DefaultWorkers: *workers,
 		WebFS:          webFS,
-		DesktopWindow:  runtime.GOOS == "linux",
 		RequestShutdown: func() {
 			select {
 			case shutdownRequested <- struct{}{}:
@@ -75,7 +80,7 @@ func main() {
 	go openBrowserWhenReady(browserURL)
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	registerShutdownSignals(sigCh)
 	select {
 	case sig := <-sigCh:
 		log.Printf("收到系统退出信号 %v，正在安全关闭 HTTP 服务...", sig)
@@ -142,7 +147,7 @@ func openBrowser(pageURL string) error {
 	case "darwin":
 		cmd = exec.Command("open", pageURL)
 	default:
-		return openLinuxAppWindow(pageURL)
+		cmd = exec.Command("xdg-open", pageURL)
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -150,64 +155,6 @@ func openBrowser(pageURL string) error {
 	go func() {
 		if err := cmd.Wait(); err != nil {
 			log.Printf("系统浏览器进程退出异常: %v", err)
-		}
-	}()
-	return nil
-}
-
-// openLinuxAppWindow 优先使用 Chromium 系浏览器的应用窗口模式，避免打开普通浏览器标签页。
-// 如果没有 Chromium 系浏览器，则尝试 Firefox 独立窗口，最后回退到系统默认浏览器。
-func openLinuxAppWindow(pageURL string) error {
-	appBrowsers := []string{
-		"google-chrome-stable",
-		"google-chrome",
-		"chromium",
-		"chromium-browser",
-		"microsoft-edge-stable",
-		"microsoft-edge",
-		"brave-browser",
-	}
-	for _, name := range appBrowsers {
-		browserPath, err := exec.LookPath(name)
-		if err != nil {
-			continue
-		}
-		cmd := exec.Command(browserPath,
-			"--app="+pageURL,
-			"--no-first-run",
-			"--no-default-browser-check",
-		)
-		if err := startBrowserCommand(cmd); err != nil {
-			return fmt.Errorf("启动 %s 应用窗口失败: %w", name, err)
-		}
-		log.Printf("已使用 %s 应用窗口打开 MCAP Time", name)
-		return nil
-	}
-
-	if firefoxPath, err := exec.LookPath("firefox"); err == nil {
-		cmd := exec.Command(firefoxPath, "--new-window", pageURL)
-		if err := startBrowserCommand(cmd); err != nil {
-			return fmt.Errorf("启动 Firefox 独立窗口失败: %w", err)
-		}
-		log.Print("已使用 Firefox 独立窗口打开 MCAP Time")
-		return nil
-	}
-
-	cmd := exec.Command("xdg-open", pageURL)
-	if err := startBrowserCommand(cmd); err != nil {
-		return fmt.Errorf("调用系统默认浏览器失败: %w", err)
-	}
-	log.Print("已调用系统默认浏览器打开 MCAP Time")
-	return nil
-}
-
-func startBrowserCommand(cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() {
-		if err := cmd.Wait(); err != nil {
-			log.Printf("浏览器进程退出异常: %v", err)
 		}
 	}()
 	return nil
