@@ -34,6 +34,9 @@
     scanResult: null,
     paths: [],
     filterMode: "all", // all | ok | error
+    detailStatusFilter: "", // "" | ok | missing_fin | multi_fin | invalid_mcap | no_video_topic
+    detailQcFilter: "", // "" | pass | fail | pending
+    detailUploadFilter: "", // "" | yes | no
     detailDurationSort: "", // "" | "ascending" | "descending"
     overviewDurationSort: "", // "" | "ascending" | "descending"
     durationMinSeconds: "",
@@ -86,6 +89,9 @@
     filterAllBtn: document.getElementById("filterAllBtn"),
     filterOkBtn: document.getElementById("filterOkBtn"),
     filterErrBtn: document.getElementById("filterErrBtn"),
+    detailStatusFilter: document.getElementById("detailStatusFilter"),
+    detailQcFilter: document.getElementById("detailQcFilter"),
+    detailUploadFilter: document.getElementById("detailUploadFilter"),
     countAll: document.getElementById("countAll"),
     countOk: document.getElementById("countOk"),
     countErr: document.getElementById("countErr"),
@@ -242,10 +248,10 @@
     });
 
     el.groupOverviewContainer.addEventListener("click", (evt) => {
-      const groupButton = evt.target.closest("[data-group-name]");
-      if (!groupButton) return;
-      const groupName = groupButton.dataset.groupName || "";
-      const operatorCode = groupButton.dataset.operatorCode || "未分配";
+      const targetRow = evt.target.closest("[data-group-name]");
+      if (!targetRow) return;
+      const groupName = targetRow.dataset.groupName || "";
+      const operatorCode = targetRow.dataset.operatorCode || "未分配";
       const isSelected = state.selectedGroupName === groupName
         && state.selectedGroupOperatorCode === operatorCode;
       state.selectedGroupName = isSelected ? null : groupName;
@@ -268,27 +274,42 @@
     }
 
     el.clearDurationFilterBtn.addEventListener("click", () => {
-      state.filterMode = "all";
-      state.detailDurationSort = "";
-      state.durationMinSeconds = "";
-      state.durationMaxSeconds = "";
-      el.minDurationInput.value = "";
-      el.maxDurationInput.value = "";
-      for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
-        b.classList.toggle("is-active", b.dataset.filter === "all");
-      }
+      resetDetailFilters();
       renderResults();
     });
 
     for (const btn of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
       btn.addEventListener("click", () => {
         state.filterMode = btn.dataset.filter;
-        for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
-          b.classList.toggle("is-active", b === btn);
-        }
+        state.detailStatusFilter = state.filterMode === "ok" ? "ok" : "";
+        el.detailStatusFilter.value = state.detailStatusFilter;
+        syncDetailFilterChips();
         renderResults();
       });
     }
+
+    el.detailStatusFilter.addEventListener("change", () => {
+      state.detailStatusFilter = el.detailStatusFilter.value;
+      if (state.detailStatusFilter === "") {
+        state.filterMode = "all";
+      } else if (state.detailStatusFilter === "ok") {
+        state.filterMode = "ok";
+      } else {
+        state.filterMode = "error";
+      }
+      syncDetailFilterChips();
+      renderResults();
+    });
+
+    el.detailQcFilter.addEventListener("change", () => {
+      state.detailQcFilter = el.detailQcFilter.value;
+      renderResults();
+    });
+
+    el.detailUploadFilter.addEventListener("change", () => {
+      state.detailUploadFilter = el.detailUploadFilter.value;
+      renderResults();
+    });
 
     el.clearPathsBtn.addEventListener("click", () => {
       state.paths = [];
@@ -458,19 +479,10 @@
 
       state.scanResult = data;
       state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
-      state.filterMode = "all";
-      state.detailDurationSort = "";
       state.overviewDurationSort = "";
-      state.durationMinSeconds = "";
-      state.durationMaxSeconds = "";
       state.selectedGroupName = null;
       state.selectedGroupOperatorCode = null;
-      el.minDurationInput.value = "";
-      el.maxDurationInput.value = "";
-
-      for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
-        b.classList.toggle("is-active", b.dataset.filter === "all");
-      }
+      resetDetailFilters();
 
       renderResults();
       renderScanScheduleWarnings(data.scheduleUncoveredCount || 0, data.scheduleWarnings || []);
@@ -519,6 +531,38 @@
       durationNs: matched.durationNs || 0,
       frameCount: matched.frameCount || 0
     };
+  }
+
+  // 获取单条明细的实际状态键（缺失所选 Topic 时统一按无视频 Topic 处理）
+  function getItemStatusKey(item, metric) {
+    if (item.status === "ok" && state.selectedTopic && !metric.hasTopic) {
+      return "no_video_topic";
+    }
+    return item.status;
+  }
+
+  // 同步明细状态快捷按钮高亮状态
+  function syncDetailFilterChips() {
+    for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
+      b.classList.toggle("is-active", b.dataset.filter === state.filterMode);
+    }
+  }
+
+  // 重置数据明细的所有过滤与排序条件
+  function resetDetailFilters() {
+    state.filterMode = "all";
+    state.detailStatusFilter = "";
+    state.detailQcFilter = "";
+    state.detailUploadFilter = "";
+    state.detailDurationSort = "";
+    state.durationMinSeconds = "";
+    state.durationMaxSeconds = "";
+    el.detailStatusFilter.value = "";
+    el.detailQcFilter.value = "";
+    el.detailUploadFilter.value = "";
+    el.minDurationInput.value = "";
+    el.maxDurationInput.value = "";
+    syncDetailFilterChips();
   }
 
   function isItemAnomaly(item, metric) {
@@ -673,8 +717,21 @@
     }
 
     const filteredEntries = allEntries.filter((entry) => {
-      if (state.filterMode === "ok" && entry.anomaly) return false;
-      if (state.filterMode === "error" && !entry.anomaly) return false;
+      if (state.detailStatusFilter === "ok") {
+        if (entry.anomaly) return false;
+      } else if (state.detailStatusFilter !== "") {
+        if (getItemStatusKey(entry.item, entry.metric) !== state.detailStatusFilter) return false;
+      } else {
+        if (state.filterMode === "ok" && entry.anomaly) return false;
+        if (state.filterMode === "error" && !entry.anomaly) return false;
+      }
+
+      const qcStatus = entry.item.qcInfo?.qcStatus || "pending";
+      if (state.detailQcFilter && qcStatus !== state.detailQcFilter) return false;
+
+      const uploaded = Boolean(entry.item.qcInfo?.uploaded);
+      if (state.detailUploadFilter === "yes" && !uploaded) return false;
+      if (state.detailUploadFilter === "no" && uploaded) return false;
 
       if (minSeconds !== null || maxSeconds !== null) {
         if (!entry.metric.hasTopic) return false;
@@ -684,6 +741,9 @@
       }
       return true;
     });
+    if (filteredEntries.length !== allEntries.length) {
+      el.detailHeadingText.textContent += `（筛选 ${filteredEntries.length} / ${allEntries.length} 条）`;
+    }
     const orderedEntries = sortByDuration(
       filteredEntries,
       (entry) => (entry.metric.hasTopic ? entry.metric.durationNs : -1),
@@ -832,40 +892,6 @@
     section.className = "group-overview";
     section.setAttribute("aria-label", "分组与采集员汇总");
 
-    const heading = document.createElement("div");
-    heading.className = "results-section-heading";
-    heading.textContent = "分组汇总";
-    section.appendChild(heading);
-
-    const wrapper = document.createElement("div");
-    wrapper.className = "table-wrapper result-table-wrapper overview-table-wrapper";
-    wrapper.tabIndex = 0;
-    wrapper.setAttribute("role", "region");
-    wrapper.setAttribute("aria-labelledby", "overviewCaption");
-
-    const table = document.createElement("table");
-    table.id = "overviewTable";
-    table.className = "result-table overview-table";
-
-    const caption = document.createElement("caption");
-    caption.id = "overviewCaption";
-    caption.className = "visually-hidden";
-    caption.textContent = "按分组和采集员汇总";
-    table.appendChild(caption);
-
-    const thead = document.createElement("thead");
-    const headRow = document.createElement("tr");
-    headRow.append(
-      createPlainHeaderCell("分组", "overview-name"),
-      createPlainHeaderCell("采集员", "overview-operator"),
-      createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", state.overviewDurationSort),
-      createPlainHeaderCell("总大小", "overview-size"),
-      createPlainHeaderCell("正常 / 总数", "overview-count"),
-      createPlainHeaderCell("异常", "overview-error")
-    );
-    thead.appendChild(headRow);
-    table.appendChild(thead);
-
     const summaries = new Map();
     for (const groupMetric of groupMetrics) {
       for (const operatorMetric of groupMetric.operatorMetrics) {
@@ -904,41 +930,88 @@
       (entry) => entry.durationNs,
       state.overviewDurationSort
     );
+
+    const headerBar = document.createElement("div");
+    headerBar.className = "overview-header";
+    const heading = document.createElement("div");
+    heading.className = "results-section-heading";
+    heading.textContent = `分组汇总（${orderedGroups.length} 组）`;
+    const hint = document.createElement("span");
+    hint.className = "overview-hint";
+    hint.textContent = "点击分组下钻明细 · 合格/不合格不含待质检";
+    headerBar.append(heading, hint);
+    section.appendChild(headerBar);
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-wrapper result-table-wrapper overview-table-wrapper";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-labelledby", "overviewCaption");
+
+    const table = document.createElement("table");
+    table.id = "overviewTable";
+    table.className = "result-table overview-table";
+
+    const caption = document.createElement("caption");
+    caption.id = "overviewCaption";
+    caption.className = "visually-hidden";
+    caption.textContent = "按分组和采集员汇总";
+    table.appendChild(caption);
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    headRow.append(
+      createPlainHeaderCell("分组", "overview-name"),
+      createPlainHeaderCell("采集员", "overview-operator"),
+      createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", state.overviewDurationSort),
+      createPlainHeaderCell("总大小", "overview-size"),
+      createPlainHeaderCell("正常 / 总数", "overview-count"),
+      createPlainHeaderCell("异常", "overview-error")
+    );
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
     const tbody = document.createElement("tbody");
     for (const entry of orderedGroups) {
       const row = document.createElement("tr");
       const isSelected = state.selectedGroupName === entry.groupName
         && state.selectedGroupOperatorCode === entry.operatorCode;
+      row.className = "overview-row";
+      row.dataset.groupName = entry.groupName;
+      row.dataset.operatorCode = entry.operatorCode;
+      row.classList.toggle("is-selected-group", isSelected);
 
       const nameCell = createTableCell(row, "分组", "mono single-line");
       const groupButton = document.createElement("button");
       groupButton.type = "button";
       groupButton.className = "group-select-btn";
-      groupButton.dataset.groupName = entry.groupName;
-      groupButton.dataset.operatorCode = entry.operatorCode;
       groupButton.setAttribute("aria-pressed", String(isSelected));
       groupButton.textContent = entry.groupName;
       groupButton.title = `点击查看 ${entry.groupName} · ${entry.operatorCode} 的明细`;
       nameCell.appendChild(groupButton);
 
       const operatorCell = createTableCell(row, "采集员", "mono single-line");
-      operatorCell.textContent = entry.operatorCode;
-      row.classList.toggle("is-selected-group", isSelected);
+      const operatorTag = document.createElement("span");
+      operatorTag.className = entry.operatorCode === "未分配"
+        ? "overview-operator-tag is-unassigned"
+        : "overview-operator-tag";
+      operatorTag.textContent = entry.operatorCode;
+      operatorCell.appendChild(operatorTag);
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell overview-breakdown-cell");
       durationCell.dataset.value = String(entry.durationNs);
       appendOverviewBreakdown(durationCell, [
-        ["合格", formatHMS(entry.passDurationNs)],
-        ["不合格", formatHMS(entry.failDurationNs)],
-        ["合计", formatHMS(entry.durationNs)]
+        { label: "合格", value: formatHMS(entry.passDurationNs), kind: "pass", isZero: entry.passDurationNs === 0 },
+        { label: "不合格", value: formatHMS(entry.failDurationNs), kind: "fail", isZero: entry.failDurationNs === 0 },
+        { label: "合计", value: formatHMS(entry.durationNs), kind: "total", isZero: entry.durationNs === 0 }
       ]);
       durationCell.title = "待质检数据不计入合格/不合格，计入合计";
 
       const sizeCell = createTableCell(row, "总大小", "tabular count-cell overview-breakdown-cell");
       appendOverviewBreakdown(sizeCell, [
-        ["合格", formatBytes(entry.passSize)],
-        ["不合格", formatBytes(entry.failSize)],
-        ["合计", formatBytes(entry.totalSize)]
+        { label: "合格", value: formatBytes(entry.passSize), kind: "pass", isZero: entry.passSize === 0 },
+        { label: "不合格", value: formatBytes(entry.failSize), kind: "fail", isZero: entry.failSize === 0 },
+        { label: "合计", value: formatBytes(entry.totalSize), kind: "total", isZero: entry.totalSize === 0 }
       ]);
       sizeCell.title = "待质检数据不计入合格/不合格，计入合计";
 
@@ -958,19 +1031,24 @@
     return section;
   }
 
-  // 将汇总指标拆成标签与数值两列，确保每项数值右对齐。
+  // 将汇总拆分项渲染为紧凑右对齐网格，区分合格、不合格与合计的视觉层级。
   function appendOverviewBreakdown(cell, lines) {
-    for (const [label, value] of lines) {
+    const list = document.createElement("div");
+    list.className = "overview-breakdown-list";
+    for (const item of lines) {
       const line = document.createElement("div");
-      line.className = "overview-breakdown-line";
+      line.className = `overview-breakdown-line is-${item.kind}`;
+      if (item.isZero) line.classList.add("is-zero");
       const labelNode = document.createElement("span");
-      labelNode.textContent = label;
+      labelNode.className = "overview-breakdown-label";
+      labelNode.textContent = item.label;
       const valueNode = document.createElement("span");
       valueNode.className = "overview-breakdown-value";
-      valueNode.textContent = value;
+      valueNode.textContent = item.value;
       line.append(labelNode, valueNode);
-      cell.appendChild(line);
+      list.appendChild(line);
     }
+    cell.appendChild(list);
   }
 
   function buildResultsTable(entries) {
@@ -996,6 +1074,7 @@
       createPlainHeaderCell("分组", "col-group"),
       createPlainHeaderCell("数据目录", "col-name"),
       createPlainHeaderCell("状态", "col-status"),
+      createPlainHeaderCell("质检与上传", "col-qc"),
       createSortableHeaderCell("时长", "col-dur", "detailTable", state.detailDurationSort),
       createPlainHeaderCell("帧数", "col-frames"),
       createPlainHeaderCell("大小", "col-size"),
@@ -1023,37 +1102,53 @@
       nameCell.appendChild(nameText);
 
       const statusCell = createTableCell(row, "状态");
+      const statusGroup = document.createElement("div");
+      statusGroup.className = "badge-group";
       const badge = document.createElement("span");
-      let statusKey = item.status;
-      let statusText = STATUS_LABELS[item.status] || item.status;
-      if (item.status === "ok" && state.selectedTopic && !metric.hasTopic) {
-        statusKey = "no_video_topic";
-        statusText = "缺失所选 Topic";
-      }
+      const statusKey = getItemStatusKey(item, metric);
+      const statusText = statusKey === "no_video_topic" && item.status === "ok"
+        ? "缺失所选 Topic"
+        : (STATUS_LABELS[statusKey] || statusKey);
       badge.className = `status-badge status-${statusKey}`;
       badge.textContent = statusText;
-      statusCell.appendChild(badge);
-      if (item.qcInfo && item.qcInfo.qcStatus) {
-        const qcSpan = document.createElement("span");
-        qcSpan.className = `qc-badge qc-${item.qcInfo.qcStatus}`;
-        qcSpan.style.marginInlineStart = "0.25rem";
-        qcSpan.textContent = QC_LABELS[item.qcInfo.qcStatus] || item.qcInfo.qcStatus;
-        statusCell.appendChild(qcSpan);
-      }
+      statusGroup.appendChild(badge);
       if (item.operatorCode) {
         const opTag = document.createElement("span");
         opTag.className = "source-tag";
         opTag.textContent = item.operatorCode;
         opTag.title = `归属来源: ${OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-"}`;
-        statusCell.appendChild(opTag);
+        statusGroup.appendChild(opTag);
       }
       if (item.scheduleUncovered) {
         const warnTag = document.createElement("span");
         warnTag.className = "warn-tag";
         warnTag.textContent = "超排班时段";
         warnTag.title = item.scheduleWarning || "操作时间未落入排班时间范围";
-        statusCell.appendChild(warnTag);
+        statusGroup.appendChild(warnTag);
       }
+      statusCell.appendChild(statusGroup);
+
+      const qcCell = createTableCell(row, "质检与上传");
+      const qcGroup = document.createElement("div");
+      qcGroup.className = "badge-group";
+      const qcStatus = item.qcInfo?.qcStatus || "pending";
+      const qcSpan = document.createElement("span");
+      qcSpan.className = `qc-badge qc-${qcStatus}`;
+      qcSpan.textContent = QC_LABELS[qcStatus] || qcStatus;
+      if (item.qcInfo?.qcStatusSource) {
+        qcSpan.title = `判定来源: ${item.qcInfo.qcStatusSource}`;
+      }
+      qcGroup.appendChild(qcSpan);
+      if (Boolean(item.qcInfo?.uploaded)) {
+        const upTag = document.createElement("span");
+        upTag.className = "upload-tag";
+        upTag.textContent = "已上传";
+        if (item.qcInfo?.uploadCompletedAt) {
+          upTag.title = `上传完成: ${item.qcInfo.uploadCompletedAt}`;
+        }
+        qcGroup.appendChild(upTag);
+      }
+      qcCell.appendChild(qcGroup);
 
       const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
       durationCell.dataset.value = String(metric.hasTopic ? metric.durationNs : -1);
