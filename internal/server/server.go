@@ -2,8 +2,8 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -15,29 +15,45 @@ import (
 
 	"mcap-time/internal/fsbrowse"
 	"mcap-time/internal/scanner"
+	"mcap-time/internal/schedule"
+	"mcap-time/internal/statsdb"
 )
 
 const maxScanReqBytes = 1 << 20 // 限制扫描请求 JSON 体为 1 MiB
 
 // Config 定义 HTTP 服务的启动配置
 type Config struct {
-	DefaultRoot     string   // 界面自动填充的默认目录路径
-	DefaultWorkers  int      // 扫描并发度（<=1 为单线程顺序扫描）
-	WebFS           fs.FS    // 嵌入的静态资源文件系统
-	RequestShutdown func()   // 收到本机安全退出请求时触发
+	DefaultRoot     string         // 界面自动填充的默认目录路径
+	DefaultWorkers  int            // 扫描并发度（<=1 为单线程顺序扫描）
+	WebFS           fs.FS          // 嵌入的静态资源文件系统
+	Store           *statsdb.Store // SQLite 统计存储（可为 nil）
+	DBPath          string         // 数据库文件路径展示文本
+	RequestShutdown func()         // 收到本机安全退出请求时触发
 }
 
 // configResponse 描述 /api/config 接口返回结构体
 type configResponse struct {
-	DefaultRoot    string `json:"defaultRoot"`    // 默认路径
-	OS             string `json:"os"`             // 运行操作系统（windows / linux 等）
-	DefaultWorkers int    `json:"defaultWorkers"` // 默认扫描协程数
-	CanShutdown    bool   `json:"canShutdown"`    // 当前连接是否允许安全关闭本机服务
+	DefaultRoot        string `json:"defaultRoot"`        // 默认路径
+	OS                 string `json:"os"`                 // 运行操作系统（windows / linux 等）
+	DefaultWorkers     int    `json:"defaultWorkers"`     // 默认扫描协程数
+	CanShutdown        bool   `json:"canShutdown"`        // 当前连接是否允许安全关闭本机服务
+	DBEnabled          bool   `json:"dbEnabled"`          // 是否启用 SQLite 统计入库
+	DBPath             string `json:"dbPath"`             // 数据库文件路径
+	TotalSavedEpisodes int    `json:"totalSavedEpisodes"` // 数据库已记录总条数
 }
 
 // scanRequest 描述 /api/scan 请求结构体
 type scanRequest struct {
-	Path string `json:"path"` // 待扫描的目录路径
+	Path            string `json:"path"`            // 待扫描的目录路径
+	SaveToDB        *bool  `json:"saveToDb"`        // 是否同步入库（nil 时只要配置了 Store 默认入库）
+	AutoIncludeFail *bool  `json:"autoIncludeFail"` // 选 data_original 时是否联动扫描同级 fail_data（默认 true）
+}
+
+// scanAPIResponse 兼容 ScanResult 字段并附加本次入库汇总与排班来源
+type scanAPIResponse struct {
+	scanner.ScanResult
+	IngestSummary *statsdb.IngestSummary `json:"ingestSummary,omitempty"` // 本次入库结果汇总
+	ScheduleInfo  string                 `json:"scheduleInfo,omitempty"`  // 本次使用的排班来源说明
 }
 
 // errorResponse 描述统一错误响应结构体
@@ -77,11 +93,20 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		savedCount := 0
+		if cfg.Store != nil {
+			if c, countErr := cfg.Store.CountEpisodes(); countErr == nil {
+				savedCount = c
+			}
+		}
 		writeJSON(w, http.StatusOK, configResponse{
-			DefaultRoot:    cfg.DefaultRoot,
-			OS:             runtime.GOOS,
-			DefaultWorkers: workers,
-			CanShutdown:    cfg.RequestShutdown != nil && isLoopbackClient(r),
+			DefaultRoot:        cfg.DefaultRoot,
+			OS:                 runtime.GOOS,
+			DefaultWorkers:     workers,
+			CanShutdown:        cfg.RequestShutdown != nil && isLoopbackClient(r),
+			DBEnabled:          cfg.Store != nil,
+			DBPath:             cfg.DBPath,
+			TotalSavedEpisodes: savedCount,
 		})
 	})
 
@@ -126,19 +151,126 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			return
 		}
 
-		combined := scanner.ScanResult{
-			RootPath: strings.Join(paths, "; "),
-			Level:    "multi",
-			Workers:  workers,
+		autoIncludeFail := true
+		if req.AutoIncludeFail != nil {
+			autoIncludeFail = *req.AutoIncludeFail
+		}
+		saveToDB := cfg.Store != nil
+		if req.SaveToDB != nil {
+			saveToDB = *req.SaveToDB && cfg.Store != nil
+		}
+
+		targets, err := scanner.DiscoverScanTargets(paths, autoIncludeFail)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if len(targets) == 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "未发现有效的数据目录"})
+			return
+		}
+
+		var dbRules []schedule.Rule
+		var cacheLookup func(scanner.McapCacheLookup) (scanner.McapCacheEntry, bool)
+		if cfg.Store != nil {
+			dbRules, _ = cfg.Store.ListSchedules()
+			cacheLookup = func(look scanner.McapCacheLookup) (scanner.McapCacheEntry, bool) {
+				cached, ok := cfg.Store.LookupMcapCache(statsdb.CacheLookupRequest{
+					EpisodeID:      look.EpisodeID,
+					PrimaryFinFile: look.PrimaryFinFile,
+					FinFileSize:    look.FinFileSize,
+					FinMtimeNS:     look.FinMtimeNS,
+				})
+				if !ok {
+					return scanner.McapCacheEntry{}, false
+				}
+				return scanner.McapCacheEntry{
+					GlobalStartNS:    cached.GlobalStartNS,
+					GlobalEndNS:      cached.GlobalEndNS,
+					GlobalDurationNS: cached.GlobalDurationNS,
+					TotalMessages:    cached.TotalMessages,
+					VideoTopics:      cached.VideoTopics,
+				}, true
+			}
+		}
+
+		combined := scanAPIResponse{
+			ScanResult: scanner.ScanResult{
+				RootPath: strings.Join(paths, "; "),
+				Level:    "multi",
+				Workers:  workers,
+			},
 		}
 		topicSet := make(map[string]struct{})
-		for _, path := range paths {
-			res, err := scanner.Scan(scanner.ScanOptions{Path: path, Workers: workers})
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("扫描路径 %s 失败: %v", path, err)})
+		scheduleSources := make([]string, 0, len(targets))
+		scheduleSeen := make(map[string]struct{})
+		var batch statsdb.SaveBatchRequest
+		if saveToDB {
+			relTargets := make([]string, 0, len(targets))
+			for _, t := range targets {
+				relTargets = append(relTargets, schedule.StripDriveToRelativePath(t.Path))
+			}
+			batch.ScanRelativePath = strings.Join(relTargets, "; ")
+		}
+
+		for _, target := range targets {
+			diskRules, diskSchedFile, _, foundDiskSched, schedErr := schedule.LoadDiskSchedule(target.Path)
+
+			schedLabel := "目录后缀/未分配"
+			dbSchedLabel := schedLabel
+			if foundDiskSched {
+				relSched := schedule.StripDriveToRelativePath(diskSchedFile)
+				if schedErr != nil {
+					schedLabel = fmt.Sprintf("磁盘排班解析异常(%s): %v", diskSchedFile, schedErr)
+					dbSchedLabel = fmt.Sprintf("磁盘排班解析异常(%s): %v", relSched, schedErr)
+				} else {
+					schedLabel = "磁盘排班: " + diskSchedFile
+					dbSchedLabel = "磁盘排班: " + relSched
+				}
+			} else if len(dbRules) > 0 {
+				schedLabel = fmt.Sprintf("库内排班(%d条)", len(dbRules))
+				dbSchedLabel = schedLabel
+			}
+			if _, ok := scheduleSeen[schedLabel]; !ok {
+				scheduleSeen[schedLabel] = struct{}{}
+				scheduleSources = append(scheduleSources, schedLabel)
+			}
+
+			res, scanErr := scanner.Scan(scanner.ScanOptions{
+				Path:         target.Path,
+				Workers:      workers,
+				SourceBucket: target.SourceBucket,
+				CacheLookup:  cacheLookup,
+			})
+			if scanErr != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("扫描路径 %s 失败: %v", target.Path, scanErr)})
 				return
 			}
+
 			combined.ElapsedMS += res.ElapsedMS
+			if saveToDB {
+				batch.ElapsedMS += res.ElapsedMS
+				if batch.ScheduleSource == "" {
+					batch.ScheduleSource = dbSchedLabel
+				} else if !strings.Contains(batch.ScheduleSource, dbSchedLabel) {
+					batch.ScheduleSource += "；" + dbSchedLabel
+				}
+			}
+			for gi := range res.Groups {
+				for ii := range res.Groups[gi].Items {
+					item := &res.Groups[gi].Items[ii]
+					match := assignOperatorForItem(*item, diskRules, dbRules)
+					item.OperatorCode = match.OperatorCode
+					item.OperatorSource = match.Source
+					item.MatchedScheduleRule = match.MatchedRule
+
+					if saveToDB {
+						relPath := schedule.StripDriveToRelativePath(item.Path)
+						batch.Episodes = append(batch.Episodes, toIngestRecord(*item, relPath))
+					}
+				}
+			}
+
 			combined.Groups = append(combined.Groups, res.Groups...)
 			for _, topic := range res.AvailableTopics {
 				topicSet[topic] = struct{}{}
@@ -147,17 +279,28 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				combined.DefaultTopic = res.DefaultTopic
 			}
 		}
+
 		combined.AvailableTopics = make([]string, 0, len(topicSet))
 		for topic := range topicSet {
 			combined.AvailableTopics = append(combined.AvailableTopics, topic)
 		}
 		sort.Strings(combined.AvailableTopics)
-		if len(paths) == 1 {
-			if len(combined.Groups) > 0 {
-				combined.Level = combined.Groups[0].Level
-			}
-			combined.RootPath = paths[0]
+		if len(targets) == 1 && len(combined.Groups) > 0 {
+			combined.Level = combined.Groups[0].Level
+			combined.RootPath = targets[0].Path
 		}
+		combined.ScheduleInfo = strings.Join(scheduleSources, "；")
+
+		if saveToDB && len(batch.Episodes) > 0 {
+			ingestSum, saveErr := cfg.Store.SaveScanBatch(batch)
+			if saveErr != nil {
+				writeJSON(w, http.StatusInternalServerError, errorResponse{Error: fmt.Sprintf("保存统计数据到 SQLite 失败: %v", saveErr)})
+				return
+			}
+			ingestSum.ScheduleSource = combined.ScheduleInfo
+			combined.IngestSummary = &ingestSum
+		}
+
 		writeJSON(w, http.StatusOK, combined)
 	})
 
@@ -193,6 +336,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	})
 
 	registerVideoPlayback(mux)
+	registerStatsRoutes(mux, cfg.Store)
 
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("GET /", fileServer)

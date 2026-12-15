@@ -1,0 +1,80 @@
+# AGENTS.md
+
+本文件为 `mcap-time` 仓库的工程规范与架构约定，供后续开发者与 AI 代理遵循。
+
+## 1. 项目概述与技术栈
+
+- **定位**：MCAP 采集数据视频时长统计与人员工时入库分析工具（本地单文件 Web 服务）。
+- **语言与运行时**：Go `1.26.0`（见 [go.mod](go.mod)），全量支持 `CGO_ENABLED=0` 静态打包。
+- **核心依赖**：
+  - `github.com/foxglove/mcap/go/mcap`：MCAP 底层协议支持。
+  - `modernc.org/sqlite`：纯 Go SQLite 驱动（驱动名 `"sqlite"`，严禁引入需要 CGO 的 `go-sqlite3`）。
+- **前端**：原生 HTML / CSS / JavaScript（位于 `web/`），通过 `//go:embed web/*` 嵌入可执行文件，无前端构建步骤。
+
+## 2. 目录结构与模块职责
+
+- `main.go`：CLI 参数解析（`-addr`、`-root`、`-workers`、`-db`）、SQLite 初始化、HTTP 服务启停与系统浏览器拉起。
+- `internal/mcap/`：基于 Footer / Summary / MessageIndex 的高速 MCAP 解析器，提取各视频 Topic 精确时长、帧数与全局起止时间。
+- `internal/scanner/`：
+  - `scanner.go`：多层级目录自动识别（`root` / `batch` / `item`）、顺序/并发扫描、MCAP 特征缓存复用及主视频 Topic 选择。
+  - `discover.go`：目录联动展开，识别父目录下的 `data_original` 与 `fail_data`（自动忽略 `yujian` 等无关目录），支持选 `data_original` 时自动联动同级 `fail_data`。
+- `internal/qcmeta/`：只读解析单条数据目录内的 `.qc_pass`、`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json`、`meta.before-qc.json`、`metadata.yaml`，提取操作时间与任务目录结构。
+- `internal/schedule/`：解析 `人员.txt`（支持默认时段、按日期排班与跨午夜时段），按优先规则匹配采集人员，提供 `StripDriveToRelativePath` 剥离盘符生成相对路径。
+- `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与 UTF-8 BOM CSV 导出。
+- `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
+- `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理及视频流/MP4 播放。
+- `web/`：`index.html`、`style.css`、`app.js`，提供「目录扫描」与「人员时长统计」双页签界面。
+
+## 3. 核心业务规则与防回归红线
+
+1. **目录联动与过滤**
+   - 选中父目录（如 `E:\rosbagdata`）时，仅展开存在的 `data_original` 与 `fail_data`，自动忽略 `yujian` 等无关子目录。
+   - 选中 `data_original` 或其下单个任务目录时，默认联动扫描对应的 `fail_data`（可通过界面开关或 `autoIncludeFail=false` 关闭）。
+
+2. **质检状态与元数据解析（对齐 MCAP Inspector）**
+   - 质检状态判定优先级：位于 `fail_data` 下或存在 `.qc_fail` -> `fail`；否则存在 `.qc_pass` -> `pass`；否则采用 `qc_record.json` 合法 `status`；否则 `pending`。
+   - 必须完整入库 `qc_record.json`（含 `inspector` 质检员、`collector`、起止时间等）、`meta.json` 与 `.qc_upload.json`（`status=="complete"` 且 `uploadId`/`prefix` 非空判定为 `uploaded=1`）。
+   - 统计与入库过程**严格保持只读**，禁止修改采集目录内任何文件。
+
+3. **采集人员归属优先级**
+   - 第一优先：优先读取扫描路径所在磁盘根目录的 `人员.txt`（如 `E:\人员.txt`），再顺次检查扫描目录及逐级父目录；若未找到磁盘文件则使用 SQLite 中的 `schedule_rules`（指定日期规则优先于默认规则），匹配该条数据的操作时间（优先取文件夹名前缀 `YYYYMMDD_HHMMSS[_mmm]`，无则回退 MCAP/qc_record）。
+   - 第二优先：未命中任何排班时段时，回退提取任务目录名后缀（如 `PRT-544_site_001_op02` -> `op02`）。
+   - 第三优先：仍无有效编号时记为 `未分配`。
+   - `qc_record.json` 中的 `inspector`（质检员账号）单独记录，不替代采集人员。
+
+4. **时长统计唯一口径**
+   - 数据库同时保存主视频 Topic 时长、所有视频 Topic 明细、MCAP 全局采集时长与 `qc_record.json` 时长；
+   - **人员统计看板、汇总接口与 CSV 汇总报表严格仅按 `primary_duration_ns`（主视频 Topic 精确时长）汇总，不提供口径切换**。
+
+5. **数据唯一性与多盘持续累加**
+   - 数据文件夹名（`episode_id`）具有全局唯一性，直接作为 `episodes` 表主键执行 Upsert。
+   - **不记录磁盘卷标识与变动盘符**：仅保存剥离盘符后的正斜杠相对路径 `relative_path`（及批次表 `scan_relative_path`）；同一块硬盘统计完格式化清空后，写入下一批数据直接继续扫描入库即可实现持续累加。
+   - 同条数据重扫时，若唯一 `*.FIN.mcap` 文件名、字节数、修改时间未变，直接复用数据库缓存的 MCAP 解析结果加速，但每次均会刷新质检标记、元数据与上传回执。
+
+6. **SQLite Schema 中文注释要求**
+   - [internal/statsdb/store.go](internal/statsdb/store.go) 中的 `schemaDDL` 必须为每张表及每一个字段保留 `-- 中文注释`，以便在数据库客户端或 `.schema` 中直接查看字段含义。
+
+## 4. 编码规范与验证命令
+
+- **注释规范**：所有新增函数、方法、结构体字段与复杂逻辑必须有简明简体中文注释；不要逐行加无意义注释。
+- **参数规范**：禁止在 Go 函数签名中使用 `map` 作为入参，参数必须定义为具名结构体或基础类型。
+- **格式与变更范围**：仅格式化修改的代码块，不自动格式化无关文件。
+- **常用验证命令**：
+  ```powershell
+  node --check web/app.js
+  go test -count=1 ./...
+  $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
+  $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time .
+  ```
+
+## 5. 持续改进记录
+
+后续每次重要架构调整、Bug 修复或功能迭代，请同步在本节与 [README.md](README.md) 中补充记录：
+
+- **2026-12-15**：
+  - 新增「人员时长统计与 SQLite 持续入库」完整链路：支持多目录/多硬盘格式化后持续新增统计（以 `episode_id` 唯一去重、保存不含盘符的正斜杠相对路径）、MCAP 缓存复用加速二次扫描、为 SQLite 全部 5 张表及字段补齐 DDL 中文注释。
+  - 新增 `data_original` / `fail_data` 自动联动扫描（自动忽略 `yujian` 等无关目录），解析 `.qc_pass`/`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json` 全量信息。
+  - 新增 `人员.txt` 排班解析与数据库排班管理（支持时间段匹配 -> 目录后缀回退 -> 未分配），前端新增双页签、人员下钻、单条全量详情弹窗及 UTF-8 BOM CSV 导出。
+- **2026-12-14**：
+  - 优化 MCAP 索引顺序读取与单遍 MP4 采样，支持请求取消感知与有界目录分批扫描以降低内存峰值。
+  - 完善浏览器多路径标签编辑器、安全退出按钮与 Ubuntu 独立终端窗口启动支持。

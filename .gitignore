@@ -1,0 +1,7 @@
+*.db
+*.db-shm
+*.db-wal
+dist/
+mcap-time
+mcap-time.exe
+*.syso

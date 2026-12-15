@@ -55,6 +55,8 @@ type TopicDuration struct {
 type FileResult struct {
 	FileName         string          `json:"fileName"`         // 文件名
 	FileSize         int64           `json:"fileSize"`         // 文件大小（字节）
+	GlobalStartNS    uint64          `json:"globalStartNs"`    // 全局消息最小时间戳（纳秒）
+	GlobalEndNS      uint64          `json:"globalEndNs"`      // 全局消息最大时间戳（纳秒）
 	GlobalDurationNS uint64          `json:"globalDurationNs"` // 全局消息时长（纳秒）
 	TotalMessages    uint64          `json:"totalMessages"`    // 总消息数
 	VideoTopics      []TopicDuration `json:"videoTopics"`      // 视频 topic 列表
@@ -239,9 +241,11 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 				state.channels[id] = ch
 			}
 		case opStatistics:
-			totalMsg, globalDur, ok := state.parseStatisticsRecord(body)
+			totalMsg, startNS, endNS, globalDur, ok := state.parseStatisticsRecord(body)
 			if ok {
 				res.TotalMessages = totalMsg
+				res.GlobalStartNS = startNS
+				res.GlobalEndNS = endNS
 				res.GlobalDurationNS = globalDur
 			}
 		case opChunkIndex:
@@ -533,10 +537,10 @@ func parseChannelRecord(body []byte) (uint16, channelInfo, bool) {
 	return id, channelInfo{topic: topic, schemaID: schemaID}, true
 }
 
-// parseStatisticsRecord 解析 Statistics 记录，读取总消息数、全局时长与每通道计数
-func (s *summaryState) parseStatisticsRecord(body []byte) (uint64, uint64, bool) {
+// parseStatisticsRecord 解析 Statistics 记录，读取总消息数、全局起止时间、全局时长与每通道计数
+func (s *summaryState) parseStatisticsRecord(body []byte) (uint64, uint64, uint64, uint64, bool) {
 	if len(body) < 46 {
-		return 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	msgCount := binary.LittleEndian.Uint64(body[0:8])
 	startNS := binary.LittleEndian.Uint64(body[26:34])
@@ -554,7 +558,7 @@ func (s *summaryState) parseStatisticsRecord(body []byte) (uint64, uint64, bool)
 	if endNS >= startNS {
 		durNS = endNS - startNS
 	}
-	return msgCount, durNS, true
+	return msgCount, startNS, endNS, durNS, true
 }
 
 // parseChunkIndexForVideos 仅提取属于视频通道的 ChunkIndex 索引偏移

@@ -16,7 +16,21 @@
     multi: "多路径"
   };
 
+  const QC_LABELS = {
+    pass: "合格",
+    fail: "不合格",
+    pending: "待质检"
+  };
+
+  const OP_SOURCE_LABELS = {
+    disk_schedule: "磁盘排班",
+    db_schedule: "库内排班",
+    dir_suffix: "目录后缀",
+    unassigned: "未分配"
+  };
+
   const state = {
+    activeTab: "scan", // scan | stats
     scanResult: null,
     paths: [],
     selectedTopic: "",
@@ -29,8 +43,25 @@
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
+    dirBrowsePurpose: "scan", // scan | stats_ingest
     pendingDelete: null,
-    shutdownInProgress: false
+    shutdownInProgress: false,
+    statsLoadedOnce: false,
+    statsFilter: {
+      dateFrom: "",
+      dateTo: "",
+      operatorCode: "",
+      taskCode: "",
+      qcStatus: "",
+      uploaded: "",
+      keyword: ""
+    },
+    statsPage: 1,
+    statsPageSize: 50,
+    statsSortBy: "operate_time",
+    statsSortOrder: "desc",
+    statsTotalEpisodes: 0,
+    scheduleRows: []
   };
 
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -96,7 +127,62 @@
     videoTitle: document.getElementById("videoTitle"),
     videoPlayer: document.getElementById("videoPlayer"),
     videoImage: document.getElementById("videoImage"),
-    videoStatus: document.getElementById("videoStatus")
+    videoStatus: document.getElementById("videoStatus"),
+    tabScanBtn: document.getElementById("tabScanBtn"),
+    tabStatsBtn: document.getElementById("tabStatsBtn"),
+    savedCountBadge: document.getElementById("savedCountBadge"),
+    scanPanel: document.getElementById("scanPanel"),
+    statsPanel: document.getElementById("statsPanel"),
+    autoFailToggle: document.getElementById("autoFailToggle"),
+    saveToDbToggle: document.getElementById("saveToDbToggle"),
+    statsIngestBtn: document.getElementById("statsIngestBtn"),
+    openScheduleBtn: document.getElementById("openScheduleBtn"),
+    refreshStatsBtn: document.getElementById("refreshStatsBtn"),
+    dbPathNote: document.getElementById("dbPathNote"),
+    exportOperatorsCsvBtn: document.getElementById("exportOperatorsCsvBtn"),
+    exportEpisodesCsvBtn: document.getElementById("exportEpisodesCsvBtn"),
+    statsFilterForm: document.getElementById("statsFilterForm"),
+    statsDateFrom: document.getElementById("statsDateFrom"),
+    statsDateTo: document.getElementById("statsDateTo"),
+    statsOperatorSelect: document.getElementById("statsOperatorSelect"),
+    statsTaskSelect: document.getElementById("statsTaskSelect"),
+    statsQcSelect: document.getElementById("statsQcSelect"),
+    statsUploadedSelect: document.getElementById("statsUploadedSelect"),
+    statsKeywordInput: document.getElementById("statsKeywordInput"),
+    statsResetFilterBtn: document.getElementById("statsResetFilterBtn"),
+    statsErrorBanner: document.getElementById("statsErrorBanner"),
+    statsNoticeBanner: document.getElementById("statsNoticeBanner"),
+    kpiTotalDuration: document.getElementById("kpiTotalDuration"),
+    kpiTotalSub: document.getElementById("kpiTotalSub"),
+    kpiPassDuration: document.getElementById("kpiPassDuration"),
+    kpiPassSub: document.getElementById("kpiPassSub"),
+    kpiFailDuration: document.getElementById("kpiFailDuration"),
+    kpiFailSub: document.getElementById("kpiFailSub"),
+    kpiPendingDuration: document.getElementById("kpiPendingDuration"),
+    kpiPendingSub: document.getElementById("kpiPendingSub"),
+    kpiUploadedDuration: document.getElementById("kpiUploadedDuration"),
+    kpiUploadedSub: document.getElementById("kpiUploadedSub"),
+    clearOperatorDrillBtn: document.getElementById("clearOperatorDrillBtn"),
+    operatorsSummaryContainer: document.getElementById("operatorsSummaryContainer"),
+    statsEpisodesHeading: document.getElementById("statsEpisodesHeading"),
+    statsSortSelect: document.getElementById("statsSortSelect"),
+    statsEpisodesContainer: document.getElementById("statsEpisodesContainer"),
+    episodesPagination: document.getElementById("episodesPagination"),
+    episodesPageInfo: document.getElementById("episodesPageInfo"),
+    epPrevPageBtn: document.getElementById("epPrevPageBtn"),
+    epNextPageBtn: document.getElementById("epNextPageBtn"),
+    episodeDetailDialog: document.getElementById("episodeDetailDialog"),
+    epDetailTitle: document.getElementById("epDetailTitle"),
+    epDetailBody: document.getElementById("epDetailBody"),
+    scheduleDialog: document.getElementById("scheduleDialog"),
+    scheduleFilePathInput: document.getElementById("scheduleFilePathInput"),
+    importScheduleFileBtn: document.getElementById("importScheduleFileBtn"),
+    scheduleTextInput: document.getElementById("scheduleTextInput"),
+    importScheduleTextBtn: document.getElementById("importScheduleTextBtn"),
+    addScheduleRowBtn: document.getElementById("addScheduleRowBtn"),
+    scheduleRowsBody: document.getElementById("scheduleRowsBody"),
+    scheduleError: document.getElementById("scheduleError"),
+    saveScheduleBtn: document.getElementById("saveScheduleBtn")
   };
 
   let noticeTimer = null;
@@ -106,6 +192,8 @@
   async function init() {
     bindEvents();
     setupDialogLightDismissFallback(el.dirDialog);
+    setupDialogLightDismissFallback(el.episodeDetailDialog);
+    setupDialogLightDismissFallback(el.scheduleDialog);
     try {
       const resp = await fetch("/api/config");
       if (resp.ok) {
@@ -113,6 +201,13 @@
         const modeText = cfg.defaultWorkers <= 1 ? "顺序扫描" : `并发 ${cfg.defaultWorkers}`;
         el.envBadge.textContent = `${cfg.os} · ${modeText}`;
         el.exitBtn.hidden = !cfg.canShutdown;
+        if (typeof cfg.totalSavedEpisodes === "number") {
+          el.savedCountBadge.textContent = String(cfg.totalSavedEpisodes);
+        }
+        if (cfg.dbPath) {
+          el.dbPathNote.textContent = `SQLite: ${cfg.dbPath}`;
+          el.dbPathNote.title = cfg.dbPath;
+        }
         if (cfg.defaultRoot) {
           state.paths = splitPaths(cfg.defaultRoot);
           renderPathTags();
@@ -207,6 +302,8 @@
     });
 
     el.browseBtn.addEventListener("click", async () => {
+      state.dirBrowsePurpose = "scan";
+      el.dirConfirmBtn.textContent = "选择当前目录并添加";
       el.dirDialog.showModal();
       const startPath = el.pathInput.value.trim() || state.paths[state.paths.length - 1] || "";
       await loadDirectory(startPath, true);
@@ -221,9 +318,16 @@
 
     el.dirConfirmBtn.addEventListener("click", async () => {
       if (!state.dirBrowseCurrent) return;
-      addPath(state.dirBrowseCurrent);
+      const picked = state.dirBrowseCurrent;
       el.dirDialog.close("confirm");
+      if (state.dirBrowsePurpose === "stats_ingest") {
+        await runDirectIngest(picked);
+        return;
+      }
+      addPath(picked);
     });
+
+    bindStatsEvents();
 
     el.deleteDialog.addEventListener("close", () => {
       el.deleteDialog.returnValue = "";
@@ -340,7 +444,11 @@
       const resp = await fetch("/api/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path })
+        body: JSON.stringify({
+          path,
+          saveToDb: Boolean(el.saveToDbToggle?.checked),
+          autoIncludeFail: Boolean(el.autoFailToggle?.checked)
+        })
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -364,6 +472,15 @@
 
       populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
+
+      if (data.ingestSummary) {
+        const s = data.ingestSummary;
+        showNotice(`已入库 ${s.totalScanned} 条（新增 ${s.insertedCount} / 更新 ${s.updatedCount} / 缓存命中 ${s.cacheHitCount}）· ${data.scheduleInfo || ""}`);
+        refreshSavedEpisodeCount();
+        if (state.statsLoadedOnce) {
+          loadStatsDashboard();
+        }
+      }
     } catch (err) {
       showError(err.message || "扫描失败");
     } finally {
@@ -810,6 +927,20 @@
       badge.className = `status-badge status-${statusKey}`;
       badge.textContent = statusText;
       statusCell.appendChild(badge);
+      if (item.qcInfo && item.qcInfo.qcStatus) {
+        const qcSpan = document.createElement("span");
+        qcSpan.className = `qc-badge qc-${item.qcInfo.qcStatus}`;
+        qcSpan.style.marginInlineStart = "0.25rem";
+        qcSpan.textContent = QC_LABELS[item.qcInfo.qcStatus] || item.qcInfo.qcStatus;
+        statusCell.appendChild(qcSpan);
+      }
+      if (item.operatorCode) {
+        const opTag = document.createElement("span");
+        opTag.className = "source-tag";
+        opTag.textContent = item.operatorCode;
+        opTag.title = `归属来源: ${OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-"}`;
+        statusCell.appendChild(opTag);
+      }
 
       const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
       durationCell.dataset.value = String(metric.hasTopic ? metric.durationNs : -1);
@@ -1212,6 +1343,690 @@
       idx++;
     }
     return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+  }
+
+  function bindStatsEvents() {
+    el.tabScanBtn.addEventListener("click", () => switchTab("scan"));
+    el.tabStatsBtn.addEventListener("click", () => switchTab("stats"));
+    for (const tabBtn of [el.tabScanBtn, el.tabStatsBtn]) {
+      tabBtn.addEventListener("keydown", (evt) => {
+        if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
+          evt.preventDefault();
+          const next = tabBtn === el.tabScanBtn ? el.tabStatsBtn : el.tabScanBtn;
+          next.focus();
+        }
+      });
+    }
+
+    el.statsIngestBtn.addEventListener("click", async () => {
+      state.dirBrowsePurpose = "stats_ingest";
+      el.dirConfirmBtn.textContent = "扫描此目录并入库";
+      el.dirDialog.showModal();
+      await loadDirectory(state.paths[state.paths.length - 1] || "", true);
+    });
+
+    el.refreshStatsBtn.addEventListener("click", () => loadStatsDashboard());
+    el.openScheduleBtn.addEventListener("click", openScheduleModal);
+
+    el.statsFilterForm.addEventListener("submit", (evt) => {
+      evt.preventDefault();
+      syncFilterFromInputs();
+      state.statsPage = 1;
+      loadStatsDashboard();
+    });
+
+    el.statsResetFilterBtn.addEventListener("click", () => {
+      state.statsFilter = {
+        dateFrom: "",
+        dateTo: "",
+        operatorCode: "",
+        taskCode: "",
+        qcStatus: "",
+        uploaded: "",
+        keyword: ""
+      };
+      syncInputsFromFilter();
+      state.statsPage = 1;
+      loadStatsDashboard();
+    });
+
+    el.clearOperatorDrillBtn.addEventListener("click", () => {
+      state.statsFilter.operatorCode = "";
+      el.statsOperatorSelect.value = "";
+      state.statsPage = 1;
+      loadStatsDashboard();
+    });
+
+    el.statsSortSelect.addEventListener("change", () => {
+      const [col, dir] = String(el.statsSortSelect.value || "operate_time:desc").split(":");
+      state.statsSortBy = col || "operate_time";
+      state.statsSortOrder = dir || "desc";
+      state.statsPage = 1;
+      loadEpisodesList();
+    });
+
+    el.epPrevPageBtn.addEventListener("click", () => {
+      if (state.statsPage > 1) {
+        state.statsPage -= 1;
+        loadEpisodesList();
+      }
+    });
+
+    el.epNextPageBtn.addEventListener("click", () => {
+      const maxPage = Math.max(1, Math.ceil(state.statsTotalEpisodes / state.statsPageSize));
+      if (state.statsPage < maxPage) {
+        state.statsPage += 1;
+        loadEpisodesList();
+      }
+    });
+
+    el.exportOperatorsCsvBtn.addEventListener("click", () => {
+      syncFilterFromInputs();
+      window.location.href = `/api/stats/export/operators.csv?${buildFilterQuery()}`;
+    });
+
+    el.exportEpisodesCsvBtn.addEventListener("click", () => {
+      syncFilterFromInputs();
+      window.location.href = `/api/stats/export/episodes.csv?${buildFilterQuery()}`;
+    });
+
+    el.importScheduleFileBtn.addEventListener("click", () => importSchedule({ filePath: el.scheduleFilePathInput.value.trim() }));
+    el.importScheduleTextBtn.addEventListener("click", () => importSchedule({ content: el.scheduleTextInput.value }));
+    el.addScheduleRowBtn.addEventListener("click", () => {
+      state.scheduleRows.push({ workDate: "", operatorCode: "", startText: "08:00", endText: "12:00", note: "" });
+      renderScheduleRows();
+    });
+    el.saveScheduleBtn.addEventListener("click", saveScheduleRows);
+  }
+
+  function switchTab(tab) {
+    state.activeTab = tab;
+    const isScan = tab === "scan";
+    el.tabScanBtn.setAttribute("aria-selected", String(isScan));
+    el.tabStatsBtn.setAttribute("aria-selected", String(!isScan));
+    el.scanPanel.hidden = !isScan;
+    el.statsPanel.hidden = isScan;
+    if (!isScan) {
+      loadStatsDashboard();
+    }
+  }
+
+  async function refreshSavedEpisodeCount() {
+    try {
+      const resp = await fetch("/api/config");
+      if (!resp.ok) return;
+      const cfg = await resp.json();
+      if (typeof cfg.totalSavedEpisodes === "number") {
+        el.savedCountBadge.textContent = String(cfg.totalSavedEpisodes);
+      }
+    } catch (_) {
+      // 忽略刷新徽标时的瞬时网络错误
+    }
+  }
+
+  async function runDirectIngest(targetPath) {
+    showStatsError("");
+    showStatsNotice(`正在扫描并入库：${targetPath} ...`);
+    el.statsIngestBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath, saveToDb: true, autoIncludeFail: true })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || `扫描入库失败 (${resp.status})`);
+      }
+      if (data.ingestSummary) {
+        const s = data.ingestSummary;
+        showStatsNotice(`入库完成：共 ${s.totalScanned} 条（新增 ${s.insertedCount} / 更新 ${s.updatedCount} / 缓存命中 ${s.cacheHitCount}）· ${data.scheduleInfo || ""}`);
+      } else {
+        showStatsNotice("扫描入库完成。");
+      }
+      await refreshSavedEpisodeCount();
+      await loadStatsDashboard();
+    } catch (err) {
+      showStatsError(err.message || "扫描入库失败");
+    } finally {
+      el.statsIngestBtn.disabled = false;
+    }
+  }
+
+  function showStatsError(msg) {
+    el.statsErrorBanner.textContent = msg;
+    el.statsErrorBanner.hidden = !msg;
+  }
+
+  function showStatsNotice(msg) {
+    el.statsNoticeBanner.textContent = msg;
+    el.statsNoticeBanner.hidden = !msg;
+  }
+
+  function syncFilterFromInputs() {
+    state.statsFilter.dateFrom = el.statsDateFrom.value;
+    state.statsFilter.dateTo = el.statsDateTo.value;
+    state.statsFilter.operatorCode = el.statsOperatorSelect.value;
+    state.statsFilter.taskCode = el.statsTaskSelect.value;
+    state.statsFilter.qcStatus = el.statsQcSelect.value;
+    state.statsFilter.uploaded = el.statsUploadedSelect.value;
+    state.statsFilter.keyword = el.statsKeywordInput.value.trim();
+  }
+
+  function syncInputsFromFilter() {
+    el.statsDateFrom.value = state.statsFilter.dateFrom;
+    el.statsDateTo.value = state.statsFilter.dateTo;
+    el.statsOperatorSelect.value = state.statsFilter.operatorCode;
+    el.statsTaskSelect.value = state.statsFilter.taskCode;
+    el.statsQcSelect.value = state.statsFilter.qcStatus;
+    el.statsUploadedSelect.value = state.statsFilter.uploaded;
+    el.statsKeywordInput.value = state.statsFilter.keyword;
+  }
+
+  function buildFilterQuery() {
+    const params = new URLSearchParams();
+    const f = state.statsFilter;
+    if (f.dateFrom) params.set("dateFrom", f.dateFrom);
+    if (f.dateTo) params.set("dateTo", f.dateTo);
+    if (f.operatorCode) params.set("operatorCode", f.operatorCode);
+    if (f.taskCode) params.set("taskCode", f.taskCode);
+    if (f.qcStatus) params.set("qcStatus", f.qcStatus);
+    if (f.uploaded) params.set("uploaded", f.uploaded);
+    if (f.keyword) params.set("keyword", f.keyword);
+    return params.toString();
+  }
+
+  async function loadStatsDashboard() {
+    state.statsLoadedOnce = true;
+    showStatsError("");
+    await Promise.all([loadStatsSummary(), loadEpisodesList()]);
+  }
+
+  async function loadStatsSummary() {
+    try {
+      const resp = await fetch(`/api/stats/summary?${buildFilterQuery()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || `查询汇总失败 (${resp.status})`);
+      }
+
+      const kpi = data.kpi || {};
+      el.kpiTotalDuration.textContent = formatHMS(kpi.totalDurationNs || 0);
+      el.kpiTotalSub.textContent = `${kpi.totalCount || 0} 条 · ${((kpi.totalDurationNs || 0) / 1e9).toFixed(1)} 秒`;
+      el.kpiPassDuration.textContent = formatHMS(kpi.passDurationNs || 0);
+      el.kpiPassSub.textContent = `${kpi.passCount || 0} 条 · 已质检合格率 ${Number(kpi.inspectedPassRate || 0).toFixed(1)}%`;
+      el.kpiFailDuration.textContent = formatHMS(kpi.failDurationNs || 0);
+      el.kpiFailSub.textContent = `${kpi.failCount || 0} 条`;
+      el.kpiPendingDuration.textContent = formatHMS(kpi.pendingDurationNs || 0);
+      el.kpiPendingSub.textContent = `${kpi.pendingCount || 0} 条`;
+      el.kpiUploadedDuration.textContent = formatHMS(kpi.uploadedDurationNs || 0);
+      el.kpiUploadedSub.textContent = `${kpi.uploadedCount || 0} 条`;
+
+      populateFilterSelects(data.options || {});
+      renderOperatorsTable(data.operators || []);
+      el.clearOperatorDrillBtn.hidden = !state.statsFilter.operatorCode;
+    } catch (err) {
+      showStatsError(err.message || "加载汇总数据失败");
+    }
+  }
+
+  function populateFilterSelects(options) {
+    const refill = (selectEl, defaultLabel, items, getValue, getLabel, currentVal) => {
+      selectEl.replaceChildren();
+      const first = document.createElement("option");
+      first.value = "";
+      first.textContent = defaultLabel;
+      selectEl.appendChild(first);
+      for (const item of items) {
+        const opt = document.createElement("option");
+        opt.value = getValue(item);
+        opt.textContent = getLabel(item);
+        opt.selected = opt.value === currentVal;
+        selectEl.appendChild(opt);
+      }
+    };
+
+    refill(el.statsOperatorSelect, "全部人员", options.operators || [], (x) => x, (x) => x, state.statsFilter.operatorCode);
+    refill(el.statsTaskSelect, "全部任务", options.tasks || [], (x) => x, (x) => x, state.statsFilter.taskCode);
+  }
+
+  function renderOperatorsTable(rows) {
+    el.operatorsSummaryContainer.replaceChildren();
+    if (!rows.length) {
+      const note = document.createElement("p");
+      note.className = "results-empty-note";
+      note.textContent = "暂无已入库统计数据，请先点击「扫描磁盘入库」或在「目录扫描」中开启「同步入库」。";
+      el.operatorsSummaryContainer.appendChild(note);
+      return;
+    }
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-wrapper result-table-wrapper";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-label", "按人员时长汇总表");
+
+    const table = document.createElement("table");
+    table.className = "result-table";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    hr.append(
+      createPlainHeaderCell("采集人员"),
+      createPlainHeaderCell("总时长"),
+      createPlainHeaderCell("总条数"),
+      createPlainHeaderCell("合格时长"),
+      createPlainHeaderCell("合格条数"),
+      createPlainHeaderCell("不合格时长"),
+      createPlainHeaderCell("不合格条数"),
+      createPlainHeaderCell("待质检时长"),
+      createPlainHeaderCell("已质检合格率"),
+      createPlainHeaderCell("已上传(条/时长)"),
+      createPlainHeaderCell("天数 / 任务数")
+    );
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      tr.className = "operator-row";
+      if (state.statsFilter.operatorCode === r.operatorCode) {
+        tr.classList.add("is-selected");
+      }
+      tr.addEventListener("click", () => {
+        state.statsFilter.operatorCode = state.statsFilter.operatorCode === r.operatorCode ? "" : r.operatorCode;
+        el.statsOperatorSelect.value = state.statsFilter.operatorCode;
+        state.statsPage = 1;
+        loadStatsDashboard();
+      });
+
+      const opCell = createTableCell(tr, "采集人员", "mono");
+      opCell.textContent = r.operatorCode || "未分配";
+      createTableCell(tr, "总时长", "tabular mono").textContent = formatHMS(r.totalDurationNs || 0);
+      createTableCell(tr, "总条数", "tabular").textContent = String(r.totalCount || 0);
+      createTableCell(tr, "合格时长", "tabular mono").textContent = formatHMS(r.passDurationNs || 0);
+      createTableCell(tr, "合格条数", "tabular").textContent = String(r.passCount || 0);
+      createTableCell(tr, "不合格时长", "tabular mono").textContent = formatHMS(r.failDurationNs || 0);
+      createTableCell(tr, "不合格条数", "tabular").textContent = String(r.failCount || 0);
+      createTableCell(tr, "待质检时长", "tabular mono").textContent = formatHMS(r.pendingDurationNs || 0);
+      createTableCell(tr, "已质检合格率", "tabular").textContent = `${Number(r.inspectedPassRate || 0).toFixed(1)}%`;
+      createTableCell(tr, "已上传", "tabular").textContent = `${r.uploadedCount || 0} / ${formatHMS(r.uploadedDurationNs || 0)}`;
+      createTableCell(tr, "天数/任务", "tabular").textContent = `${r.workDays || 0} 天 / ${r.taskCount || 0} 任务`;
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrapper.appendChild(table);
+    el.operatorsSummaryContainer.appendChild(wrapper);
+  }
+
+  async function loadEpisodesList() {
+    try {
+      const qs = buildFilterQuery();
+      const url = `/api/stats/episodes?${qs}&sortBy=${encodeURIComponent(state.statsSortBy)}&sortOrder=${encodeURIComponent(state.statsSortOrder)}&page=${state.statsPage}&pageSize=${state.statsPageSize}`;
+      const resp = await fetch(url);
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || `查询明细失败 (${resp.status})`);
+      }
+
+      state.statsTotalEpisodes = Number(data.total || 0);
+      const opLabel = state.statsFilter.operatorCode ? `（人员: ${state.statsFilter.operatorCode}）` : "";
+      el.statsEpisodesHeading.textContent = `单条数据明细${opLabel} · 共 ${state.statsTotalEpisodes} 条`;
+      renderEpisodesTable(data.items || []);
+
+      const totalPages = Math.max(1, Math.ceil(state.statsTotalEpisodes / state.statsPageSize));
+      el.episodesPagination.hidden = state.statsTotalEpisodes === 0;
+      el.episodesPageInfo.textContent = `第 ${state.statsPage} / ${totalPages} 页（每页 ${state.statsPageSize} 条）`;
+      el.epPrevPageBtn.disabled = state.statsPage <= 1;
+      el.epNextPageBtn.disabled = state.statsPage >= totalPages;
+    } catch (err) {
+      showStatsError(err.message || "加载单条明细失败");
+    }
+  }
+
+  function renderEpisodesTable(items) {
+    el.statsEpisodesContainer.replaceChildren();
+    if (!items.length) {
+      const note = document.createElement("p");
+      note.className = "results-empty-note";
+      note.textContent = "当前筛选条件下无匹配明细记录。";
+      el.statsEpisodesContainer.appendChild(note);
+      return;
+    }
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-wrapper result-table-wrapper";
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-label", "单条数据明细表");
+
+    const table = document.createElement("table");
+    table.className = "result-table";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    hr.append(
+      createPlainHeaderCell("数据文件夹名"),
+      createPlainHeaderCell("任务编号"),
+      createPlainHeaderCell("操作时间"),
+      createPlainHeaderCell("采集人员"),
+      createPlainHeaderCell("质检与上传"),
+      createPlainHeaderCell("主视频时长"),
+      createPlainHeaderCell("帧数"),
+      createPlainHeaderCell("质检员"),
+      createPlainHeaderCell("文件大小"),
+      createPlainHeaderCell("操作")
+    );
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const item of items) {
+      const tr = document.createElement("tr");
+
+      const idCell = createTableCell(tr, "数据文件夹名", "mono");
+      const idSpan = document.createElement("span");
+      idSpan.className = "single-line result-item-name";
+      idSpan.textContent = item.episodeId;
+      idSpan.title = item.relativePath || item.episodeId;
+      idCell.appendChild(idSpan);
+
+      const taskCell = createTableCell(tr, "任务编号", "mono");
+      taskCell.textContent = item.taskCode || item.taskDir || "-";
+      taskCell.title = item.taskName ? `${item.taskDir} (${item.taskName})` : item.taskDir;
+
+      createTableCell(tr, "操作时间", "tabular mono").textContent = item.operateTime || "-";
+
+      const opCell = createTableCell(tr, "采集人员", "mono");
+      opCell.textContent = item.operatorCode || "未分配";
+      const srcTag = document.createElement("span");
+      srcTag.className = "source-tag";
+      srcTag.textContent = OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-";
+      opCell.appendChild(srcTag);
+
+      const qcCell = createTableCell(tr, "质检与上传");
+      const qcBadge = document.createElement("span");
+      qcBadge.className = `qc-badge qc-${item.qcStatus || "pending"}`;
+      qcBadge.textContent = QC_LABELS[item.qcStatus] || item.qcStatus || "待质检";
+      qcCell.appendChild(qcBadge);
+      if (item.uploaded) {
+        const up = document.createElement("span");
+        up.className = "upload-tag";
+        up.textContent = "已上传";
+        qcCell.appendChild(up);
+      }
+
+      createTableCell(tr, "主视频时长", "tabular mono").textContent = item.primaryDurationNs > 0
+        ? `${formatHMS(item.primaryDurationNs)} (${(item.primaryDurationNs / 1e9).toFixed(1)}s)`
+        : "-";
+      createTableCell(tr, "帧数", "tabular").textContent = item.primaryFrameCount > 0 ? Number(item.primaryFrameCount).toLocaleString() : "-";
+      createTableCell(tr, "质检员", "mono").textContent = item.inspectorUsername || "-";
+      createTableCell(tr, "文件大小", "tabular").textContent = item.finFileSize > 0 ? formatBytes(item.finFileSize) : "-";
+
+      const actCell = createTableCell(tr, "操作");
+      const detailBtn = document.createElement("button");
+      detailBtn.type = "button";
+      detailBtn.className = "action-btn";
+      detailBtn.textContent = "详情";
+      detailBtn.addEventListener("click", () => openEpisodeDetail(item.episodeId));
+      actCell.appendChild(detailBtn);
+
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrapper.appendChild(table);
+    el.statsEpisodesContainer.appendChild(wrapper);
+  }
+
+  async function openEpisodeDetail(episodeID) {
+    el.epDetailTitle.textContent = `数据详情 · ${episodeID}`;
+    el.epDetailBody.replaceChildren();
+    const loading = document.createElement("p");
+    loading.textContent = "正在加载全量详情...";
+    el.epDetailBody.appendChild(loading);
+    el.episodeDetailDialog.showModal();
+
+    try {
+      const resp = await fetch(`/api/stats/episodes/${encodeURIComponent(episodeID)}`);
+      const d = await resp.json();
+      if (!resp.ok) {
+        throw new Error(dataError(d, resp.status));
+      }
+      renderEpisodeDetailBody(d);
+    } catch (err) {
+      el.epDetailBody.replaceChildren();
+      const errP = document.createElement("p");
+      errP.className = "error-banner";
+      errP.textContent = err.message || "加载详情失败";
+      el.epDetailBody.appendChild(errP);
+    }
+  }
+
+  function dataError(data, status) {
+    return (data && data.error) || `请求失败 (${status})`;
+  }
+
+  function renderEpisodeDetailBody(d) {
+    el.epDetailBody.replaceChildren();
+
+    const makeGroup = (title, pairs) => {
+      const card = document.createElement("section");
+      card.className = "detail-card-group";
+      const h3 = document.createElement("h3");
+      h3.textContent = title;
+      card.appendChild(h3);
+
+      const dl = document.createElement("dl");
+      dl.className = "detail-kv-grid";
+      for (const [k, v] of pairs) {
+        const wrap = document.createElement("div");
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = v === undefined || v === null || v === "" ? "-" : String(v);
+        wrap.append(dt, dd);
+        dl.appendChild(wrap);
+      }
+      card.appendChild(dl);
+      return card;
+    };
+
+    el.epDetailBody.appendChild(makeGroup("采集归属与存储位置", [
+      ["数据唯一 ID", d.episodeId],
+      ["采集人员", `${d.operatorCode || "未分配"} (${OP_SOURCE_LABELS[d.operatorSource] || d.operatorSource || "-"})`],
+      ["命中排班规则", d.matchedScheduleRule],
+      ["目录后缀人员", d.dirOperatorSuffix],
+      ["操作时间", `${d.operateTime || "-"} (${d.operateTimeSource || "-"})`],
+      ["任务目录 / 任务号", `${d.taskDir || "-"} / ${d.taskCode || "-"}`],
+      ["来源桶", d.sourceBucket],
+      ["相对路径（无盘符）", d.relativePath],
+      ["首次 / 最近入库", `${d.firstSeenAt || "-"} / ${d.lastSeenAt || "-"}`]
+    ]));
+
+    el.epDetailBody.appendChild(makeGroup("质检状态与 qc_record.json", [
+      ["质检状态", `${QC_LABELS[d.qcStatus] || d.qcStatus} (${d.qcStatusSource || "-"})`],
+      ["标记文件", `.qc_pass=${d.hasPassMarker ? "有" : "无"} / .qc_fail=${d.hasFailMarker ? "有" : "无"}${d.markerWarning ? ` (${d.markerWarning})` : ""}`],
+      ["质检员", `${d.inspectorUsername || "-"} (${d.inspectorSupplier || "-"})`],
+      ["质检起止时间", `${d.inspectionStartedAt || "-"} ~ ${d.inspectionEndedAt || "-"}`],
+      ["采集员账号", `${d.collectorUsername || "-"} (${d.collectorSupplier || "-"})`],
+      ["qc_record 采集秒数", d.qcDurationSeconds ? `${Number(d.qcDurationSeconds).toFixed(3)}s (${d.qcTimingSource || "-"})` : "-"],
+      ["主视频精确时长", d.primaryDurationNs > 0 ? `${formatHMS(d.primaryDurationNs)} (${(d.primaryDurationNs / 1e9).toFixed(3)}s, ${d.primaryFrameCount}帧)` : "-"],
+      ["MCAP 全局时长", d.globalDurationNs > 0 ? `${(d.globalDurationNs / 1e9).toFixed(3)}s (消息数 ${d.totalMessages || 0})` : "-"]
+    ]));
+
+    el.epDetailBody.appendChild(makeGroup("上传回执与设备元数据 (meta.json)", [
+      ["是否已上传", d.uploaded ? `是 (${d.uploadStatus})` : "否"],
+      ["Upload ID", d.uploadId],
+      ["OSS 前缀", d.uploadPrefix],
+      ["上传完成时间", d.uploadCompletedAt],
+      ["设备 SN / 机器人", `${d.deviceSn || "-"} / ${d.robotId || "-"} (${d.robotModel || "-"})`],
+      ["任务名称 / 场景", `${d.taskName || "-"} / ${d.sceneName || "-"}`],
+      ["环境 ID / 地区", `${d.environmentId || "-"} / ${d.city || ""} ${d.stateProvince || ""}`],
+      ["任务说明", d.taskInstruction],
+      ["目录辅助文件", `meta.json=${d.hasMetaJson ? "有" : "无"}, meta.before-qc=${d.hasMetaBeforeQc ? "有" : "无"}, metadata.yaml=${d.hasMetadataYaml ? "有" : "无"}`],
+      ["元数据解析异常", d.metadataParseError]
+    ]));
+
+    if (Array.isArray(d.videoTopics) && d.videoTopics.length > 0) {
+      const topicCard = document.createElement("section");
+      topicCard.className = "detail-card-group";
+      const h3 = document.createElement("h3");
+      h3.textContent = `全部视频 Topic 明细 (${d.videoTopics.length})`;
+      topicCard.appendChild(h3);
+
+      const tbl = document.createElement("table");
+      tbl.className = "result-table";
+      const th = document.createElement("thead");
+      const htr = document.createElement("tr");
+      htr.append(
+        createPlainHeaderCell("Topic"),
+        createPlainHeaderCell("主视频"),
+        createPlainHeaderCell("Schema"),
+        createPlainHeaderCell("时长"),
+        createPlainHeaderCell("帧数")
+      );
+      th.appendChild(htr);
+      tbl.appendChild(th);
+
+      const tb = document.createElement("tbody");
+      for (const vt of d.videoTopics) {
+        const r = document.createElement("tr");
+        createTableCell(r, "Topic", "mono").textContent = vt.topic;
+        createTableCell(r, "主视频").textContent = vt.isPrimary ? "是" : "";
+        createTableCell(r, "Schema", "mono").textContent = vt.schemaName || "-";
+        createTableCell(r, "时长", "tabular mono").textContent = `${(vt.durationNs / 1e9).toFixed(3)}s`;
+        createTableCell(r, "帧数", "tabular").textContent = String(vt.frameCount || 0);
+        tb.appendChild(r);
+      }
+      tbl.appendChild(tb);
+      topicCard.appendChild(tbl);
+      el.epDetailBody.appendChild(topicCard);
+    }
+
+    for (const [label, raw] of [["qc_record.json 原文", d.qcRecordRaw], ["meta.json 原文", d.metaJsonRaw], [".qc_upload.json 原文", d.uploadReceiptRaw]]) {
+      if (!raw) continue;
+      const det = document.createElement("details");
+      det.className = "detail-card-group";
+      const sum = document.createElement("summary");
+      sum.textContent = label;
+      const pre = document.createElement("pre");
+      pre.className = "raw-json-block mono";
+      pre.textContent = raw;
+      det.append(sum, pre);
+      el.epDetailBody.appendChild(det);
+    }
+  }
+
+  async function openScheduleModal() {
+    el.scheduleError.hidden = true;
+    el.scheduleError.textContent = "";
+    el.scheduleDialog.showModal();
+    try {
+      const resp = await fetch("/api/stats/schedules");
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(dataError(data, resp.status));
+      }
+      state.scheduleRows = (data.rules || []).map((r) => ({
+        workDate: r.workDate || "",
+        operatorCode: r.operatorCode || "",
+        startText: r.startText || "",
+        endText: r.endText || "",
+        note: r.note || ""
+      }));
+      renderScheduleRows();
+    } catch (err) {
+      el.scheduleError.textContent = err.message || "加载排班失败";
+      el.scheduleError.hidden = false;
+    }
+  }
+
+  function renderScheduleRows() {
+    el.scheduleRowsBody.replaceChildren();
+    state.scheduleRows.forEach((row, idx) => {
+      const tr = document.createElement("tr");
+
+      const makeInputCell = (field, placeholder) => {
+        const td = document.createElement("td");
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.value = row[field] || "";
+        inp.placeholder = placeholder;
+        inp.addEventListener("input", () => {
+          state.scheduleRows[idx][field] = inp.value;
+        });
+        td.appendChild(inp);
+        return td;
+      };
+
+      const actTd = document.createElement("td");
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "action-btn action-btn-danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", () => {
+        state.scheduleRows.splice(idx, 1);
+        renderScheduleRows();
+      });
+      actTd.appendChild(delBtn);
+
+      tr.append(
+        makeInputCell("workDate", "如 2026-12-09"),
+        makeInputCell("operatorCode", "如 op01"),
+        makeInputCell("startText", "08:00"),
+        makeInputCell("endText", "12:00"),
+        makeInputCell("note", "备注"),
+        actTd
+      );
+      el.scheduleRowsBody.appendChild(tr);
+    });
+  }
+
+  async function importSchedule(payload) {
+    el.scheduleError.hidden = true;
+    try {
+      const resp = await fetch("/api/stats/schedules/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(dataError(data, resp.status));
+      }
+      state.scheduleRows = (data.rules || []).map((r) => ({
+        workDate: r.workDate || "",
+        operatorCode: r.operatorCode || "",
+        startText: r.startText || "",
+        endText: r.endText || "",
+        note: r.note || ""
+      }));
+      renderScheduleRows();
+      const warnText = Array.isArray(data.warnings) && data.warnings.length ? `（告警: ${data.warnings.join("; ")}）` : "";
+      showStatsNotice(`已导入 ${state.scheduleRows.length} 条排班规则${warnText}`);
+    } catch (err) {
+      el.scheduleError.textContent = err.message || "导入排班失败";
+      el.scheduleError.hidden = false;
+    }
+  }
+
+  async function saveScheduleRows() {
+    el.scheduleError.hidden = true;
+    try {
+      const resp = await fetch("/api/stats/schedules", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rules: state.scheduleRows })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(dataError(data, resp.status));
+      }
+      el.scheduleDialog.close("saved");
+      showStatsNotice(`已保存 ${(data.rules || []).length} 条排班规则。`);
+    } catch (err) {
+      el.scheduleError.textContent = err.message || "保存排班失败";
+      el.scheduleError.hidden = false;
+    }
   }
 
   init();

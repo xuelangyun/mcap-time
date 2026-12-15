@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"mcap-time/internal/mcap"
 )
 
 // writeSyntheticMcap 在单元测试中构造带视频 topic 的合法 MCAP 文件
@@ -186,5 +188,72 @@ func TestScan_RootBatchItemLevelsAndAnomalies(t *testing.T) {
 	}
 	if resItem.Level != LevelItem || len(resItem.Groups) != 1 || resItem.Groups[0].Items[0].Status != StatusOK {
 		t.Fatalf("item 层级识别异常: %+v", resItem)
+	}
+}
+
+func TestDiscoverScanTargetsAndCacheLookup(t *testing.T) {
+	base := t.TempDir()
+	origTask := filepath.Join(base, "data_original", "PRT-544_site_001_op02", "20261209_095538_942_ep1")
+	failTask := filepath.Join(base, "fail_data", "PRT-544_site_001_op02", "20261209_095741_770_ep2")
+	yujianDir := filepath.Join(base, "yujian", "extra")
+	for _, p := range []string{origTask, failTask, yujianDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSyntheticMcap(t, filepath.Join(origTask, "R01.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 11_000_000_000, 300)
+	if err := os.WriteFile(filepath.Join(origTask, ".qc_pass"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSyntheticMcap(t, filepath.Join(failTask, "R02.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 6_000_000_000, 150)
+	if err := os.WriteFile(filepath.Join(failTask, ".qc_fail"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 父目录展开应包含 data_original 和 fail_data 并忽略 yujian
+	targets, err := DiscoverScanTargets([]string{base}, true)
+	if err != nil || len(targets) != 2 {
+		t.Fatalf("父目录展开失败: targets=%+v, err=%v", targets, err)
+	}
+	if targets[0].SourceBucket != BucketDataOriginal || targets[1].SourceBucket != BucketFailData {
+		t.Fatalf("来源桶顺序异常: %+v", targets)
+	}
+
+	// 仅选 data_original 时联动同级 fail_data
+	targetsLinked, err := DiscoverScanTargets([]string{filepath.Join(base, "data_original")}, true)
+	if err != nil || len(targetsLinked) != 2 {
+		t.Fatalf("联动 fail_data 失败: targets=%+v, err=%v", targetsLinked, err)
+	}
+
+	// 缓存命中测试
+	cachedCalled := false
+	res, err := Scan(ScanOptions{
+		Path:         targets[0].Path,
+		Workers:      1,
+		SourceBucket: targets[0].SourceBucket,
+		CacheLookup: func(req McapCacheLookup) (McapCacheEntry, bool) {
+			cachedCalled = true
+			return McapCacheEntry{
+				GlobalDurationNS: 10_000_000_000,
+				VideoTopics:      resVideoTopicsPlaceholder(),
+			}, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("带缓存扫描失败: %v", err)
+	}
+	if !cachedCalled {
+		t.Fatalf("应触发缓存查询回调")
+	}
+	item := res.Groups[0].Items[0]
+	if !item.CacheHit || item.PrimaryDurationNS != 10_000_000_000 || item.QCInfo == nil || item.QCInfo.QCStatus != "pass" {
+		t.Fatalf("缓存结果或 QCInfo 异常: %+v", item)
+	}
+}
+
+func resVideoTopicsPlaceholder() []mcap.TopicDuration {
+	return []mcap.TopicDuration{
+		{ChannelID: 1, Topic: "/cam_head_f/video", DurationNS: 10_000_000_000, FrameCount: 300},
 	}
 }

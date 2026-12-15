@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mcap-time/internal/mcap"
+	"mcap-time/internal/qcmeta"
 )
 
 const (
@@ -27,32 +28,73 @@ const (
 	StatusNoVideoTopic = "no_video_topic" // MCAP 有效但未找到视频 topic
 )
 
+// McapCacheLookup 描述单条数据查询已缓存 MCAP 解析结果的请求参数
+type McapCacheLookup struct {
+	EpisodeID      string // 单条数据文件夹名
+	PrimaryFinFile string // 主 FIN.mcap 文件名
+	FinFileSize    int64  // 主 FIN.mcap 文件大小（字节）
+	FinMtimeNS     int64  // 主 FIN.mcap 修改时间（Unix 纳秒）
+}
+
+// McapCacheEntry 描述命中缓存时返回的 MCAP 解析结果
+type McapCacheEntry struct {
+	GlobalStartNS    uint64               // 全局起始纳秒时间戳
+	GlobalEndNS      uint64               // 全局结束纳秒时间戳
+	GlobalDurationNS uint64               // 全局时长（纳秒）
+	TotalMessages    uint64               // 总消息数
+	VideoTopics      []mcap.TopicDuration // 视频 topic 列表
+}
+
 // ScanOptions 定义扫描请求参数
 type ScanOptions struct {
-	Path    string // 目标根目录路径
-	Workers int    // 解析工作协程数（<=1 时采用单线程顺序扫描）
+	Path         string                                        // 目标根目录路径
+	Workers      int                                           // 解析工作协程数（<=1 时采用单线程顺序扫描）
+	SourceBucket string                                        // 来源桶（data_original/fail_data/custom）
+	CacheLookup  func(req McapCacheLookup) (McapCacheEntry, bool) // 可选 MCAP 解析结果缓存查询回调
 }
 
 // ItemResult 描述单条数据目录的扫描结果
 type ItemResult struct {
-	Name             string               `json:"name"`             // 目录名
-	Path             string               `json:"path"`             // 目录完整路径
-	Status           string               `json:"status"`           // 状态码
-	ErrorMessage     string               `json:"errorMessage"`     // 异常或提示说明
-	FinFiles         []string             `json:"finFiles"`         // 匹配到的 FIN.mcap 文件名列表
-	FileSize         int64                `json:"fileSize"`         // FIN.mcap 总大小（字节）
-	GlobalDurationNS uint64               `json:"globalDurationNs"` // 全局消息时长（纳秒）
-	VideoTopics      []mcap.TopicDuration `json:"videoTopics"`      // 所有视频 topic 的精确时长
+	Name                string                `json:"name"`                          // 目录名
+	Path                string                `json:"path"`                          // 目录完整路径
+	Status              string                `json:"status"`                        // 状态码
+	ErrorMessage        string                `json:"errorMessage"`                  // 异常或提示说明
+	FinFiles            []string              `json:"finFiles"`                      // 匹配到的 FIN.mcap 文件名列表
+	FileSize            int64                 `json:"fileSize"`                      // FIN.mcap 总大小（字节）
+	FinMtimeNS          int64                 `json:"finMtimeNs,omitempty"`          // 主 FIN.mcap 修改时间（Unix 纳秒）
+	GlobalStartNS       uint64                `json:"globalStartNs,omitempty"`       // MCAP 全局开始纳秒时间戳
+	GlobalEndNS         uint64                `json:"globalEndNs,omitempty"`         // MCAP 全局结束纳秒时间戳
+	GlobalDurationNS    uint64                `json:"globalDurationNs"`              // 全局消息时长（纳秒）
+	TotalMessages       uint64                `json:"totalMessages,omitempty"`       // MCAP 总消息数
+	VideoTopics         []mcap.TopicDuration  `json:"videoTopics"`                   // 所有视频 topic 的精确时长
+	PrimaryTopic        string                `json:"primaryTopic,omitempty"`        // 本条数据选定的主视频 topic
+	PrimaryDurationNS   uint64                `json:"primaryDurationNs,omitempty"`   // 主视频 topic 精确时长（纳秒）
+	PrimaryFrameCount   uint64                `json:"primaryFrameCount,omitempty"`   // 主视频 topic 帧数
+	CacheHit            bool                  `json:"cacheHit,omitempty"`            // 是否命中数据库缓存
+	SourceBucket        string                `json:"sourceBucket,omitempty"`        // 来源桶（data_original/fail_data/custom）
+	TaskDir             string                `json:"taskDir,omitempty"`             // 所属任务目录名
+	TaskCode            string                `json:"taskCode,omitempty"`            // 提取的标准任务号
+	SiteCode            string                `json:"siteCode,omitempty"`            // 提取的站点编号
+	DirOperatorSuffix   string                `json:"dirOperatorSuffix,omitempty"`   // 任务目录名末尾人员编号
+	OperateTime         string                `json:"operateTime,omitempty"`         // 操作时间（本地时间字符串）
+	OperateUnixNS       int64                 `json:"operateUnixNs,omitempty"`       // 操作时间 Unix 纳秒
+	OperateDate         string                `json:"operateDate,omitempty"`         // 操作日期（YYYY-MM-DD）
+	OperateTimeSource   string                `json:"operateTimeSource,omitempty"`   // 操作时间来源
+	OperatorCode        string                `json:"operatorCode,omitempty"`        // 归属采集人员编号
+	OperatorSource      string                `json:"operatorSource,omitempty"`      // 归属来源
+	MatchedScheduleRule string                `json:"matchedScheduleRule,omitempty"` // 命中的排班规则快照
+	QCInfo              *qcmeta.EpisodeQCInfo `json:"qcInfo,omitempty"`              // 质检状态、元数据与上传回执
 }
 
 // GroupResult 描述任务分组层级的聚合结构
 type GroupResult struct {
-	Name     string       `json:"name"`     // 分组目录名
-	Path     string       `json:"path"`     // 分组完整路径
-	RootPath string       `json:"rootPath"` // 该分组所属扫描根目录
-	Level    string       `json:"level"`    // 该分组所属扫描层级
-	IsEmpty  bool         `json:"isEmpty"`  // 是否为空分组（无子数据目录）
-	Items    []ItemResult `json:"items"`    // 该分组下的单条数据明细
+	Name         string       `json:"name"`                   // 分组目录名
+	Path         string       `json:"path"`                   // 分组完整路径
+	RootPath     string       `json:"rootPath"`               // 该分组所属扫描根目录
+	Level        string       `json:"level"`                  // 该分组所属扫描层级
+	SourceBucket string       `json:"sourceBucket,omitempty"` // 来源桶（data_original/fail_data/custom）
+	IsEmpty      bool         `json:"isEmpty"`                // 是否为空分组（无子数据目录）
+	Items        []ItemResult `json:"items"`                  // 该分组下的单条数据明细
 }
 
 // ScanResult 描述整次目录扫描的完整返回值
@@ -98,6 +140,11 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		workers = 1
 	}
 
+	sourceBucket := strings.TrimSpace(opts.SourceBucket)
+	if sourceBucket == "" {
+		sourceBucket = inferBucketFromPath(cleanPath)
+	}
+
 	level, groups, tasks, err := buildScanPlan(cleanPath, workers > 1)
 	if err != nil {
 		return ScanResult{}, err
@@ -105,6 +152,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	for i := range groups {
 		groups[i].RootPath = cleanPath
 		groups[i].Level = level
+		groups[i].SourceBucket = sourceBucket
 	}
 
 	if workers == 1 {
@@ -114,11 +162,11 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		for gi := range groups {
 			for ii := range groups[gi].Items {
 				item := groups[gi].Items[ii]
-				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path)
+				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path, sourceBucket, opts.CacheLookup)
 			}
 		}
 	} else if len(tasks) > 0 {
-		runWorkerPool(workers, tasks, groups)
+		runWorkerPool(workers, tasks, groups, sourceBucket, opts.CacheLookup)
 	}
 
 	// 汇总所有出现过的视频 topic 并挑选默认主视频 topic
@@ -148,7 +196,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 }
 
 // runWorkerPool 启动固定数量协程并行处理扫描任务，每个协程独占一个 Parser
-func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult) {
+func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) {
 	if workers > len(tasks) {
 		workers = len(tasks)
 	}
@@ -171,7 +219,7 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult) {
 			parser := mcap.NewParser()
 			for task := range taskCh {
 				item := groups[task.groupIdx].Items[task.itemIdx]
-				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path)
+				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path, sourceBucket, cacheLookup)
 			}
 		}()
 	}
@@ -349,8 +397,8 @@ func readDirBatches(dirPath string, visit func(os.DirEntry)) error {
 	}
 }
 
-// scanItemDir 解析单条数据目录下的 *.FIN.mcap 文件
-func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult {
+// scanItemDir 解析单条数据目录下的 *.FIN.mcap 文件及质检元数据
+func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) ItemResult {
 	finFiles := make([]string, 0, 2)
 	otherMcap := make([]string, 0, 2)
 	fileCount := 0
@@ -368,12 +416,12 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult
 		}
 	})
 	if err != nil {
-		return ItemResult{
+		return enrichItemResult(ItemResult{
 			Name:         dirName,
 			Path:         dirPath,
 			Status:       StatusInvalidMcap,
 			ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
-		}
+		}, sourceBucket)
 	}
 	sort.Strings(finFiles)
 	sort.Strings(otherMcap)
@@ -385,50 +433,145 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string) ItemResult
 		} else if len(otherMcap) > 0 {
 			msg = fmt.Sprintf("缺失 *.FIN.mcap（仅存在: %s）", strings.Join(otherMcap, ", "))
 		}
-		return ItemResult{
+		return enrichItemResult(ItemResult{
 			Name:         dirName,
 			Path:         dirPath,
 			Status:       StatusMissingFin,
 			ErrorMessage: msg,
-		}
+		}, sourceBucket)
 	}
 
 	if len(finFiles) == 1 {
 		fullPath := filepath.Join(dirPath, finFiles[0])
-		parsed, err := parser.ParseVideoDurations(fullPath)
-		if err != nil {
-			return ItemResult{
-				Name:         dirName,
-				Path:         dirPath,
-				Status:       StatusInvalidMcap,
-				ErrorMessage: err.Error(),
-				FinFiles:     finFiles,
+		var finSize int64
+		var finMtimeNS int64
+		if statInfo, statErr := os.Stat(fullPath); statErr == nil {
+			finSize = statInfo.Size()
+			finMtimeNS = statInfo.ModTime().UnixNano()
+		}
+
+		var parsed mcap.FileResult
+		var cacheHit bool
+		if cacheLookup != nil && finSize > 0 {
+			if cached, ok := cacheLookup(McapCacheLookup{
+				EpisodeID:      dirName,
+				PrimaryFinFile: finFiles[0],
+				FinFileSize:    finSize,
+				FinMtimeNS:     finMtimeNS,
+			}); ok {
+				cacheHit = true
+				parsed = mcap.FileResult{
+					FileName:         finFiles[0],
+					FileSize:         finSize,
+					GlobalStartNS:    cached.GlobalStartNS,
+					GlobalEndNS:      cached.GlobalEndNS,
+					GlobalDurationNS: cached.GlobalDurationNS,
+					TotalMessages:    cached.TotalMessages,
+					VideoTopics:      cached.VideoTopics,
+				}
 			}
 		}
+		if !cacheHit {
+			parsed, err = parser.ParseVideoDurations(fullPath)
+			if err != nil {
+				return enrichItemResult(ItemResult{
+					Name:         dirName,
+					Path:         dirPath,
+					Status:       StatusInvalidMcap,
+					ErrorMessage: err.Error(),
+					FinFiles:     finFiles,
+					FileSize:     finSize,
+					FinMtimeNS:   finMtimeNS,
+				}, sourceBucket)
+			}
+		}
+
 		if len(parsed.VideoTopics) == 0 {
-			return ItemResult{
+			return enrichItemResult(ItemResult{
 				Name:             dirName,
 				Path:             dirPath,
 				Status:           StatusNoVideoTopic,
 				ErrorMessage:     "MCAP 中未识别到视频 topic",
 				FinFiles:         finFiles,
 				FileSize:         parsed.FileSize,
+				FinMtimeNS:       finMtimeNS,
+				GlobalStartNS:    parsed.GlobalStartNS,
+				GlobalEndNS:      parsed.GlobalEndNS,
 				GlobalDurationNS: parsed.GlobalDurationNS,
-			}
+				TotalMessages:    parsed.TotalMessages,
+				CacheHit:         cacheHit,
+			}, sourceBucket)
 		}
-		return ItemResult{
+		return enrichItemResult(ItemResult{
 			Name:             dirName,
 			Path:             dirPath,
 			Status:           StatusOK,
 			FinFiles:         finFiles,
 			FileSize:         parsed.FileSize,
+			FinMtimeNS:       finMtimeNS,
+			GlobalStartNS:    parsed.GlobalStartNS,
+			GlobalEndNS:      parsed.GlobalEndNS,
 			GlobalDurationNS: parsed.GlobalDurationNS,
+			TotalMessages:    parsed.TotalMessages,
 			VideoTopics:      parsed.VideoTopics,
-		}
+			CacheHit:         cacheHit,
+		}, sourceBucket)
 	}
 
 	// 多个 FIN.mcap：顺序解析并按 topic 累加时长和帧数，同时标注 multi_fin 告警
-	return scanMultipleFinFiles(parser, dirName, dirPath, finFiles)
+	return enrichItemResult(scanMultipleFinFiles(parser, dirName, dirPath, finFiles), sourceBucket)
+}
+
+// enrichItemResult 补充单条数据的质检标记、元数据、主视频 Topic 时长与操作时间
+func enrichItemResult(item ItemResult, sourceBucket string) ItemResult {
+	bucket := strings.TrimSpace(sourceBucket)
+	if bucket == "" {
+		bucket = inferBucketFromPath(item.Path)
+	}
+	isInFailDir := bucket == BucketFailData || inferBucketFromPath(item.Path) == BucketFailData
+	item.SourceBucket = bucket
+
+	taskDir := filepath.Base(filepath.Dir(item.Path))
+	if taskDir == "." || taskDir == string(filepath.Separator) {
+		taskDir = ""
+	}
+	taskInfo := qcmeta.ParseTaskDir(taskDir)
+	item.TaskDir = taskDir
+	item.TaskCode = taskInfo.TaskCode
+	item.SiteCode = taskInfo.SiteCode
+	item.DirOperatorSuffix = taskInfo.OperatorSuffix
+
+	// 为该条目挑选唯一主视频 Topic 并记录精确时长与帧数
+	var primaryFirstFrameNS uint64
+	if len(item.VideoTopics) > 0 {
+		topicNames := make([]string, len(item.VideoTopics))
+		for i, vt := range item.VideoTopics {
+			topicNames[i] = vt.Topic
+		}
+		primaryTopic := pickDefaultTopic(topicNames)
+		item.PrimaryTopic = primaryTopic
+		for _, vt := range item.VideoTopics {
+			if vt.Topic == primaryTopic {
+				item.PrimaryDurationNS = vt.DurationNS
+				item.PrimaryFrameCount = vt.FrameCount
+				primaryFirstFrameNS = vt.FirstFrameNS
+				break
+			}
+		}
+	}
+
+	qcInfo := qcmeta.InspectEpisodeDir(item.Path, isInFailDir)
+	if item.TaskCode == "" && qcInfo.TaskID != "" {
+		item.TaskCode = qcInfo.TaskID
+	}
+	item.QCInfo = &qcInfo
+
+	opTime := qcmeta.ParseOperateTime(item.Name, primaryFirstFrameNS, item.GlobalStartNS, qcInfo.QCStartTimeNS)
+	item.OperateTime = opTime.OperateTime
+	item.OperateUnixNS = opTime.OperateUnixNS
+	item.OperateDate = opTime.OperateDate
+	item.OperateTimeSource = opTime.TimeSource
+	return item
 }
 
 // scanMultipleFinFiles 处理同一目录下存在多个 *.FIN.mcap 的情况

@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"mcap-time/internal/server"
+	"mcap-time/internal/statsdb"
 )
 
 //go:embed web/*
@@ -31,13 +34,27 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:0", "HTTP 服务监听地址（默认由操作系统自动分配空闲随机端口；局域网/服务器访问可设为 0.0.0.0:端口）")
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
+	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
 	flag.Parse()
+
+	dbPath := resolveDefaultDBPath(*dbFlag)
+	store, err := statsdb.Open(dbPath)
+	if err != nil {
+		log.Fatalf("初始化统计数据库失败（%s）: %v", dbPath, err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			log.Printf("关闭统计数据库失败: %v", closeErr)
+		}
+	}()
 
 	shutdownRequested := make(chan struct{}, 1)
 	handler, err := server.NewHandler(server.Config{
 		DefaultRoot:    *defaultRoot,
 		DefaultWorkers: *workers,
 		WebFS:          webFS,
+		Store:          store,
+		DBPath:         dbPath,
 		RequestShutdown: func() {
 			select {
 			case shutdownRequested <- struct{}{}:
@@ -100,6 +117,24 @@ func main() {
 	}
 }
 
+
+// resolveDefaultDBPath 解析默认 SQLite 数据库路径，优先放在可执行文件同目录
+func resolveDefaultDBPath(custom string) string {
+	if trimmed := strings.TrimSpace(custom); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	exePath, err := os.Executable()
+	if err == nil && exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		lowerDir := strings.ToLower(exeDir)
+		tempDir := strings.ToLower(filepath.Clean(os.TempDir()))
+		// 通过 go run 运行时可执行文件位于临时构建目录，此时落盘到当前工作目录
+		if !strings.HasPrefix(lowerDir, tempDir) && !strings.Contains(lowerDir, "go-build") {
+			return filepath.Join(exeDir, "mcap-time.db")
+		}
+	}
+	return "mcap-time.db"
+}
 
 // makeBrowserURL 将监听地址转换为本机浏览器可访问的 URL。
 func makeBrowserURL(listenAddr string) (string, error) {
