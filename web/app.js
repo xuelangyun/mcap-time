@@ -52,6 +52,7 @@
       operatorCode: "",
       taskCode: "",
       qcStatus: "",
+      scanStatus: "",
       uploaded: "",
       keyword: "",
       onlyUncovered: false
@@ -144,6 +145,7 @@
     statsOperatorSelect: document.getElementById("statsOperatorSelect"),
     statsTaskSelect: document.getElementById("statsTaskSelect"),
     statsQcSelect: document.getElementById("statsQcSelect"),
+    statsScanStatusSelect: document.getElementById("statsScanStatusSelect"),
     statsUploadedSelect: document.getElementById("statsUploadedSelect"),
     statsKeywordInput: document.getElementById("statsKeywordInput"),
     statsResetFilterBtn: document.getElementById("statsResetFilterBtn"),
@@ -537,6 +539,10 @@
     const groups = res.groups || [];
     const groupMetrics = groups.map((group, groupIndex) => {
       let durationNs = 0;
+      let passDurationNs = 0;
+      let failDurationNs = 0;
+      let passSize = 0;
+      let failSize = 0;
       let frames = 0;
       let okCount = 0;
       let errCount = 0;
@@ -545,10 +551,18 @@
         const anomaly = isItemAnomaly(item, metric);
         if (metric.hasTopic) {
           durationNs += metric.durationNs;
+          if (anomaly) failDurationNs += metric.durationNs;
+          else passDurationNs += metric.durationNs;
           frames += metric.frameCount;
         }
-        if (anomaly) errCount++;
-        else okCount++;
+        const fileSize = Number(item.fileSize) || 0;
+        if (anomaly) {
+          errCount++;
+          failSize += fileSize;
+        } else {
+          okCount++;
+          passSize += fileSize;
+        }
         return { item, metric, anomaly, groupIndex, groupName: group.name };
       });
 
@@ -562,6 +576,10 @@
         groupIndex,
         group,
         durationNs,
+        passDurationNs,
+        failDurationNs,
+        passSize,
+        failSize,
         frames,
         okCount,
         errCount,
@@ -816,11 +834,11 @@
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
       durationCell.dataset.value = String(entry.durationNs);
-      durationCell.textContent = formatHMS(entry.durationNs);
+      durationCell.textContent = `合格 ${formatHMS(entry.passDurationNs)} / 不合格 ${formatHMS(entry.failDurationNs)} / 合计 ${formatHMS(entry.durationNs)}`;
 
       const sizeCell = createTableCell(row, "总大小", "tabular count-cell");
-      const totalSize = (entry.group.items || []).reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0);
-      sizeCell.textContent = totalSize > 0 ? formatBytes(totalSize) : "-";
+      const totalSize = entry.passSize + entry.failSize;
+      sizeCell.textContent = `合格 ${formatBytes(entry.passSize)} / 不合格 ${formatBytes(entry.failSize)} / 合计 ${formatBytes(totalSize)}`;
 
       const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
       countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
@@ -1360,6 +1378,7 @@
         operatorCode: "",
         taskCode: "",
         qcStatus: "",
+        scanStatus: "",
         uploaded: "",
         keyword: "",
         onlyUncovered: false
@@ -1483,6 +1502,7 @@
     state.statsFilter.operatorCode = el.statsOperatorSelect.value;
     state.statsFilter.taskCode = el.statsTaskSelect.value;
     state.statsFilter.qcStatus = el.statsQcSelect.value;
+    state.statsFilter.scanStatus = el.statsScanStatusSelect.value;
     state.statsFilter.uploaded = el.statsUploadedSelect.value;
     state.statsFilter.keyword = el.statsKeywordInput.value.trim();
   }
@@ -1493,6 +1513,7 @@
     el.statsOperatorSelect.value = state.statsFilter.operatorCode;
     el.statsTaskSelect.value = state.statsFilter.taskCode;
     el.statsQcSelect.value = state.statsFilter.qcStatus;
+    el.statsScanStatusSelect.value = state.statsFilter.scanStatus;
     el.statsUploadedSelect.value = state.statsFilter.uploaded;
     el.statsKeywordInput.value = state.statsFilter.keyword;
   }
@@ -1505,6 +1526,7 @@
     if (f.operatorCode) params.set("operatorCode", f.operatorCode);
     if (f.taskCode) params.set("taskCode", f.taskCode);
     if (f.qcStatus) params.set("qcStatus", f.qcStatus);
+    if (f.scanStatus) params.set("scanStatus", f.scanStatus);
     if (f.uploaded) params.set("uploaded", f.uploaded);
     if (f.keyword) params.set("keyword", f.keyword);
     if (f.onlyUncovered) params.set("onlyUncovered", "1");
