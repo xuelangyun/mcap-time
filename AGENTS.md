@@ -24,7 +24,7 @@
 - `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
 - `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理及视频流/MP4 播放。
-- `web/`：`index.html`、`style.css`、`app.js` 及 `js/` 原生 ES Modules；`app.js` 负责应用启动、扫描请求、目录/视频交互与模块编排；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
+- `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
 
 ## 3. 核心业务规则与防回归红线
 
@@ -80,6 +80,7 @@
 - **2026-12-15**：修复扫描结果重复渲染时分组计数引用块级作用域变量导致的 `groups is not defined`，改为使用已缓存的 `groupMetrics.length`。
 - **2026-12-15**：修复目录扫描「分组汇总」列宽不稳定：改为固定表格布局并显式分配七列比例，分组名称在单元格内省略，避免时长/大小拆分项按内容挤压其他列。
 - **2026-12-15**：修复「按人员时长汇总」列宽不稳定：11 列改为固定比例布局，取消数值列的 `1%` 宽度竞争，增加表格最小宽度并在采集人员名称过长时省略显示。
+- **2026-12-15**：继续精简 `app.js`：共享状态与 DOM 引用移至 `js/app/context.js`，目录浏览移至独立控制器；目录请求采用 `AbortController` 取消过期响应，目录列表改为事件委托和 `DocumentFragment` 批量渲染；修正配置接口失败时路径区域未初始化的问题。
 - **2026-12-15**：前端切换为原生 ES Modules，人员统计模块延迟加载；扫描结果计算、分组汇总、明细筛选和表格渲染移至 `js/scan.js`；视频播放令牌、H.265 回退和媒体资源释放移至 `js/video.js`；共享 DOM 构建函数移至 `js/core/dom.js`；app.js 使用原生模块作用域，不再套用冗余 IIFE/严格模式声明；扫描指标按结果缓存并合并高频时长输入事件；人员统计筛选及视频探测请求在被新请求替代或弹窗关闭时主动取消。未引入前端框架或运行时依赖。
 
 后续每次重要架构调整、Bug 修复或功能迭代，请同步在本节与 [README.md](README.md) 中补充记录：
