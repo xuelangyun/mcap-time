@@ -1156,21 +1156,101 @@ tbody td.tabular {
   background: #f7f9fc;
 }
 
-.result-table .col-group { width: 13%; }
-.result-table .col-name { width: 18%; }
-.result-table .col-status { width: 11%; }
-.result-table .col-qc { width: 10%; }
-.result-table .col-dur { width: 7%; text-align: right; }
-.result-table .col-frames { width: 7%; text-align: right; }
-.result-table .col-size { width: 7%; text-align: right; }
-.result-table .col-note { width: 19%; }
-.result-table .col-actions { width: 8%; }
+.result-table .col-group {
+  min-width: 110px;
+  max-width: 210px;
+}
+
+.result-table .col-name {
+  min-width: 180px;
+  max-width: clamp(200px, 24vw, 340px);
+}
+
+.result-table .col-status,
+.result-table .col-qc,
+.result-table .col-actions {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.result-table .col-dur,
+.result-table .col-frames,
+.result-table .col-size {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.result-table .col-note {
+  min-width: 220px;
+  max-width: clamp(240px, 28vw, 480px);
+}
+
+.detail-table {
+  table-layout: auto;
+  min-width: 980px;
+}
+
+.operators-table,
+.episodes-table {
+  table-layout: auto;
+  min-width: 980px;
+}
+
+.operators-table .num-col {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.episodes-table .ep-col-id {
+  min-width: 200px;
+  max-width: clamp(220px, 26vw, 380px);
+}
+
+.episodes-table .ep-col-task {
+  max-width: 180px;
+  white-space: nowrap;
+}
+
+.episodes-table .ep-col-time,
+.episodes-table .ep-col-op,
+.episodes-table .ep-col-qc {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.episodes-table .ep-col-dur,
+.episodes-table .ep-col-frames,
+.episodes-table .ep-col-size {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.episodes-table .ep-col-inspector {
+  max-width: 150px;
+  white-space: nowrap;
+}
+
+.episodes-table .ep-col-actions {
+  width: 1%;
+  white-space: nowrap;
+  text-align: center;
+}
 
 .badge-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.24rem;
+}
+
+.detail-table .badge-group,
+.episodes-table .badge-group {
+  flex-wrap: nowrap;
 }
 
 .badge-group .source-tag,
@@ -1204,7 +1284,6 @@ tbody td.tabular {
 }
 
 .result-table .operate-time-cell {
-  width: 160px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -1259,15 +1338,69 @@ tbody td.tabular {
 }
 
 .overview-table {
-  min-width: 860px;
+  table-layout: auto;
+  min-width: 780px;
 }
 
-.overview-table .overview-name { width: 30%; }
-.overview-table .overview-operator { width: 12%; text-align: left; }
-.overview-table .overview-duration { width: 20%; text-align: right; }
-.overview-table .overview-size { width: 20%; text-align: right; }
-.overview-table .overview-count { width: 10%; text-align: right; }
-.overview-table .overview-error { width: 8%; text-align: right; }
+.overview-table .overview-name {
+  min-width: 170px;
+}
+
+.overview-table .overview-name .group-select-btn {
+  max-width: clamp(170px, 28vw, 440px);
+}
+
+.overview-table .overview-operator {
+  width: 1%;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.overview-table .overview-pass-rate,
+.overview-table .overview-duration,
+.overview-table .overview-size,
+.overview-table .overview-count,
+.overview-table .overview-error {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.overview-rate-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.08rem;
+}
+
+.overview-rate-value {
+  font-size: 0.84rem;
+  font-weight: 750;
+  line-height: 1.2;
+}
+
+.overview-rate-value.is-high {
+  color: var(--ok-text);
+}
+
+.overview-rate-value.is-mid {
+  color: var(--warn-text);
+}
+
+.overview-rate-value.is-low {
+  color: var(--err-text);
+}
+
+.overview-rate-value.is-empty {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.overview-rate-sub {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
 
 .overview-table tbody tr.overview-row {
   cursor: pointer;
@@ -1390,10 +1523,6 @@ tbody td.tabular {
 @media (max-width: 820px) {
   .result-table-wrapper {
     max-block-size: 72vh;
-  }
-
-  .result-table {
-    min-width: 1120px;
   }
 }
 
@@ -1601,6 +1730,7 @@ tbody td.tabular {
 }
 
 .col-dur .sort-btn,
+.overview-pass-rate .sort-btn,
 .overview-duration .sort-btn {
   justify-content: flex-end;
 }

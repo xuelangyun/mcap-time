@@ -38,7 +38,7 @@
     detailQcFilter: "", // "" | pass | fail | pending
     detailUploadFilter: "", // "" | yes | no
     detailDurationSort: "", // "" | "ascending" | "descending"
-    overviewDurationSort: "", // "" | "ascending" | "descending"
+    overviewSort: { key: "", direction: "" }, // key: "" | "passRate" | "duration"
     durationMinSeconds: "",
     durationMaxSeconds: "",
     selectedGroupName: null,
@@ -479,7 +479,7 @@
 
       state.scanResult = data;
       state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
-      state.overviewDurationSort = "";
+      state.overviewSort = { key: "", direction: "" };
       state.selectedGroupName = null;
       state.selectedGroupOperatorCode = null;
       resetDetailFilters();
@@ -613,6 +613,9 @@
             totalSize: 0,
             passSize: 0,
             failSize: 0,
+            passCount: 0,
+            failCount: 0,
+            pendingCount: 0,
             okCount: 0,
             errCount: 0,
             itemCount: 0
@@ -629,9 +632,13 @@
         if (qcStatus === "pass") {
           operatorMetric.passDurationNs += itemDuration;
           operatorMetric.passSize += fileSize;
+          operatorMetric.passCount++;
         } else if (qcStatus === "fail") {
           operatorMetric.failDurationNs += itemDuration;
           operatorMetric.failSize += fileSize;
+          operatorMetric.failCount++;
+        } else {
+          operatorMetric.pendingCount++;
         }
 
         if (anomaly) {
@@ -654,6 +661,9 @@
           totalSize: 0,
           passSize: 0,
           failSize: 0,
+          passCount: 0,
+          failCount: 0,
+          pendingCount: 0,
           okCount: 0,
           errCount: 0,
           itemCount: 0
@@ -796,11 +806,12 @@
     return th;
   }
 
-  function createSortableHeaderCell(label, className, tableId, sortDirection) {
+  function createSortableHeaderCell(label, className, tableId, sortDirection, sortKey = "") {
     const th = document.createElement("th");
     th.scope = "col";
     if (className) th.className = className;
     th.dataset.type = "number";
+    if (sortKey) th.dataset.sortKey = sortKey;
     if (sortDirection === "ascending" || sortDirection === "descending") {
       th.setAttribute("aria-sort", sortDirection);
     }
@@ -842,7 +853,11 @@
     if (!th || !tbody) return;
 
     const direction = th.getAttribute("aria-sort") === "ascending" ? "descending" : "ascending";
-    state[sortStateKey] = direction;
+    if (typeof state[sortStateKey] === "object" && state[sortStateKey] !== null) {
+      state[sortStateKey] = { key: th.dataset.sortKey || "", direction };
+    } else {
+      state[sortStateKey] = direction;
+    }
 
     for (const header of table.tHead.rows[0].cells) {
       header.removeAttribute("aria-sort");
@@ -907,6 +922,9 @@
             totalSize: 0,
             passSize: 0,
             failSize: 0,
+            passCount: 0,
+            failCount: 0,
+            pendingCount: 0,
             okCount: 0,
             errCount: 0,
             itemCount: 0
@@ -919,16 +937,25 @@
         summary.totalSize += operatorMetric.totalSize;
         summary.passSize += operatorMetric.passSize;
         summary.failSize += operatorMetric.failSize;
+        summary.passCount += operatorMetric.passCount;
+        summary.failCount += operatorMetric.failCount;
+        summary.pendingCount += operatorMetric.pendingCount;
         summary.okCount += operatorMetric.okCount;
         summary.errCount += operatorMetric.errCount;
         summary.itemCount += operatorMetric.itemCount;
       }
     }
 
+    const overviewSortKey = state.overviewSort?.key || "";
+    const overviewSortDir = state.overviewSort?.direction || "";
+    const calcGroupPassRate = (entry) => {
+      const inspected = entry.passCount + entry.failCount;
+      return inspected > 0 ? (entry.passCount * 100) / inspected : -1;
+    };
     const orderedGroups = sortByDuration(
       [...summaries.values()],
-      (entry) => entry.durationNs,
-      state.overviewDurationSort
+      overviewSortKey === "passRate" ? calcGroupPassRate : (entry) => entry.durationNs,
+      overviewSortDir
     );
 
     const headerBar = document.createElement("div");
@@ -938,7 +965,7 @@
     heading.textContent = `分组汇总（${orderedGroups.length} 组）`;
     const hint = document.createElement("span");
     hint.className = "overview-hint";
-    hint.textContent = "点击分组下钻明细 · 合格/不合格不含待质检";
+    hint.textContent = "点击分组下钻明细 · 合格率按已质检条数计算（不含待质检）";
     headerBar.append(heading, hint);
     section.appendChild(headerBar);
 
@@ -963,7 +990,8 @@
     headRow.append(
       createPlainHeaderCell("分组", "overview-name"),
       createPlainHeaderCell("采集员", "overview-operator"),
-      createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", state.overviewDurationSort),
+      createSortableHeaderCell("合格率", "overview-pass-rate", "overviewTable", overviewSortKey === "passRate" ? overviewSortDir : "", "passRate"),
+      createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", overviewSortKey === "duration" ? overviewSortDir : "", "duration"),
       createPlainHeaderCell("总大小", "overview-size"),
       createPlainHeaderCell("正常 / 总数", "overview-count"),
       createPlainHeaderCell("异常", "overview-error")
@@ -981,7 +1009,7 @@
       row.dataset.operatorCode = entry.operatorCode;
       row.classList.toggle("is-selected-group", isSelected);
 
-      const nameCell = createTableCell(row, "分组", "mono single-line");
+      const nameCell = createTableCell(row, "分组", "mono single-line overview-name");
       const groupButton = document.createElement("button");
       groupButton.type = "button";
       groupButton.className = "group-select-btn";
@@ -990,7 +1018,7 @@
       groupButton.title = `点击查看 ${entry.groupName} · ${entry.operatorCode} 的明细`;
       nameCell.appendChild(groupButton);
 
-      const operatorCell = createTableCell(row, "采集员", "mono single-line");
+      const operatorCell = createTableCell(row, "采集员", "mono single-line overview-operator");
       const operatorTag = document.createElement("span");
       operatorTag.className = entry.operatorCode === "未分配"
         ? "overview-operator-tag is-unassigned"
@@ -998,7 +1026,41 @@
       operatorTag.textContent = entry.operatorCode;
       operatorCell.appendChild(operatorTag);
 
-      const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell overview-breakdown-cell");
+      const inspectedCount = entry.passCount + entry.failCount;
+      const passRate = inspectedCount > 0 ? (entry.passCount * 100) / inspectedCount : null;
+      const inspectedDur = entry.passDurationNs + entry.failDurationNs;
+      const durRateText = inspectedDur > 0 ? `${((entry.passDurationNs * 100) / inspectedDur).toFixed(1)}%` : "-";
+      const rateCell = createTableCell(row, "合格率", "tabular overview-pass-rate overview-rate-cell");
+      rateCell.dataset.value = passRate === null ? "-1" : passRate.toFixed(4);
+      const rateWrap = document.createElement("div");
+      rateWrap.className = "overview-rate-wrap";
+      const rateMain = document.createElement("strong");
+      rateMain.className = "overview-rate-value";
+      if (passRate === null) {
+        rateMain.classList.add("is-empty");
+        rateMain.textContent = "-";
+      } else {
+        if (passRate >= 90) rateMain.classList.add("is-high");
+        else if (passRate >= 60) rateMain.classList.add("is-mid");
+        else rateMain.classList.add("is-low");
+        rateMain.textContent = `${passRate.toFixed(1)}%`;
+      }
+      const rateSub = document.createElement("span");
+      rateSub.className = "overview-rate-sub";
+      if (inspectedCount > 0) {
+        rateSub.textContent = entry.pendingCount > 0
+          ? `合${entry.passCount} / 错${entry.failCount} · 待${entry.pendingCount}`
+          : `合${entry.passCount} / 错${entry.failCount}`;
+      } else {
+        rateSub.textContent = entry.pendingCount > 0 ? `待检 ${entry.pendingCount}` : "无数据";
+      }
+      rateWrap.append(rateMain, rateSub);
+      rateCell.appendChild(rateWrap);
+      rateCell.title = passRate === null
+        ? `暂无已质检数据（待质检 ${entry.pendingCount} 条）`
+        : `已质检合格率（按条数）: ${entry.passCount} / ${inspectedCount} = ${passRate.toFixed(1)}%（待质检 ${entry.pendingCount} 条不计入；按主视频时长合格率: ${durRateText}）`;
+
+      const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell overview-duration overview-breakdown-cell");
       durationCell.dataset.value = String(entry.durationNs);
       appendOverviewBreakdown(durationCell, [
         { label: "合格", value: formatHMS(entry.passDurationNs), kind: "pass", isZero: entry.passDurationNs === 0 },
@@ -1007,7 +1069,7 @@
       ]);
       durationCell.title = "待质检数据不计入合格/不合格，计入合计";
 
-      const sizeCell = createTableCell(row, "总大小", "tabular count-cell overview-breakdown-cell");
+      const sizeCell = createTableCell(row, "总大小", "tabular count-cell overview-size overview-breakdown-cell");
       appendOverviewBreakdown(sizeCell, [
         { label: "合格", value: formatBytes(entry.passSize), kind: "pass", isZero: entry.passSize === 0 },
         { label: "不合格", value: formatBytes(entry.failSize), kind: "fail", isZero: entry.failSize === 0 },
@@ -1015,17 +1077,17 @@
       ]);
       sizeCell.title = "待质检数据不计入合格/不合格，计入合计";
 
-      const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
+      const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell overview-count");
       countCell.textContent = `${entry.okCount} / ${entry.itemCount}`;
 
-      const errorCell = createTableCell(row, "异常", "tabular count-cell");
+      const errorCell = createTableCell(row, "异常", "tabular count-cell overview-error");
       errorCell.textContent = String(entry.errCount);
       if (entry.errCount > 0) errorCell.classList.add("text-error");
 
       tbody.appendChild(row);
     }
     table.appendChild(tbody);
-    attachTableSortBehavior(table, "overviewDurationSort");
+    attachTableSortBehavior(table, "overviewSort");
     wrapper.appendChild(table);
     section.appendChild(wrapper);
     return section;
@@ -1090,18 +1152,21 @@
       const row = document.createElement("tr");
       row.className = "result-row";
 
-      const groupCell = createTableCell(row, "分组", "mono single-line");
-      groupCell.textContent = groupName || "-";
-      groupCell.title = groupName || "";
+      const groupCell = createTableCell(row, "分组", "mono col-group");
+      const groupSpan = document.createElement("span");
+      groupSpan.className = "single-line";
+      groupSpan.textContent = groupName || "-";
+      groupSpan.title = groupName || "";
+      groupCell.appendChild(groupSpan);
 
-      const nameCell = createTableCell(row, "数据目录", "mono");
+      const nameCell = createTableCell(row, "数据目录", "mono col-name");
       const nameText = document.createElement("span");
       nameText.className = "single-line result-item-name";
       nameText.textContent = item.name;
       nameText.title = item.path;
       nameCell.appendChild(nameText);
 
-      const statusCell = createTableCell(row, "状态");
+      const statusCell = createTableCell(row, "状态", "col-status");
       const statusGroup = document.createElement("div");
       statusGroup.className = "badge-group";
       const badge = document.createElement("span");
@@ -1128,7 +1193,7 @@
       }
       statusCell.appendChild(statusGroup);
 
-      const qcCell = createTableCell(row, "质检与上传");
+      const qcCell = createTableCell(row, "质检与上传", "col-qc");
       const qcGroup = document.createElement("div");
       qcGroup.className = "badge-group";
       const qcStatus = item.qcInfo?.qcStatus || "pending";
@@ -1150,17 +1215,17 @@
       }
       qcCell.appendChild(qcGroup);
 
-      const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
+      const durationCell = createTableCell(row, "时长", "tabular mono duration-cell col-dur");
       durationCell.dataset.value = String(metric.hasTopic ? metric.durationNs : -1);
       durationCell.textContent = metric.hasTopic ? `${(metric.durationNs / 1e9).toFixed(1)}s` : "-";
 
-      const framesCell = createTableCell(row, "帧数", "tabular count-cell");
+      const framesCell = createTableCell(row, "帧数", "tabular count-cell col-frames");
       framesCell.textContent = metric.hasTopic ? metric.frameCount.toLocaleString() : "-";
 
-      const sizeCell = createTableCell(row, "大小", "tabular count-cell");
+      const sizeCell = createTableCell(row, "大小", "tabular count-cell col-size");
       sizeCell.textContent = item.fileSize > 0 ? formatBytes(item.fileSize) : "-";
 
-      const noteCell = createTableCell(row, "Topic / 文件说明", "topic-note-cell");
+      const noteCell = createTableCell(row, "Topic / 文件说明", "topic-note-cell col-note");
       const topics = item.videoTopics || [];
       const topicSummary = topics.map((topic) => {
         const seconds = (topic.durationNs || 0) / 1e9;
@@ -1194,7 +1259,7 @@
       fileLine.title = noteText;
       noteCell.appendChild(fileLine);
 
-      const actionsCell = createTableCell(row, "操作");
+      const actionsCell = createTableCell(row, "操作", "col-actions");
       const actions = document.createElement("div");
       actions.className = "row-actions";
 
@@ -1877,21 +1942,21 @@
     wrapper.setAttribute("aria-label", "按人员时长汇总表");
 
     const table = document.createElement("table");
-    table.className = "result-table";
+    table.className = "result-table operators-table";
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     hr.append(
       createPlainHeaderCell("采集人员"),
-      createPlainHeaderCell("总时长"),
-      createPlainHeaderCell("总条数"),
-      createPlainHeaderCell("合格时长"),
-      createPlainHeaderCell("合格条数"),
-      createPlainHeaderCell("不合格时长"),
-      createPlainHeaderCell("不合格条数"),
-      createPlainHeaderCell("待质检时长"),
-      createPlainHeaderCell("已质检合格率"),
-      createPlainHeaderCell("已上传(条/时长)"),
-      createPlainHeaderCell("天数 / 任务数")
+      createPlainHeaderCell("总时长", "num-col"),
+      createPlainHeaderCell("总条数", "num-col"),
+      createPlainHeaderCell("合格时长", "num-col"),
+      createPlainHeaderCell("合格条数", "num-col"),
+      createPlainHeaderCell("不合格时长", "num-col"),
+      createPlainHeaderCell("不合格条数", "num-col"),
+      createPlainHeaderCell("待质检时长", "num-col"),
+      createPlainHeaderCell("已质检合格率", "num-col"),
+      createPlainHeaderCell("已上传(条/时长)", "num-col"),
+      createPlainHeaderCell("天数 / 任务数", "num-col")
     );
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -1912,16 +1977,16 @@
 
       const opCell = createTableCell(tr, "采集人员", "mono");
       opCell.textContent = r.operatorCode || "未分配";
-      createTableCell(tr, "总时长", "tabular mono").textContent = formatHMS(r.totalDurationNs || 0);
-      createTableCell(tr, "总条数", "tabular").textContent = String(r.totalCount || 0);
-      createTableCell(tr, "合格时长", "tabular mono").textContent = formatHMS(r.passDurationNs || 0);
-      createTableCell(tr, "合格条数", "tabular").textContent = String(r.passCount || 0);
-      createTableCell(tr, "不合格时长", "tabular mono").textContent = formatHMS(r.failDurationNs || 0);
-      createTableCell(tr, "不合格条数", "tabular").textContent = String(r.failCount || 0);
-      createTableCell(tr, "待质检时长", "tabular mono").textContent = formatHMS(r.pendingDurationNs || 0);
-      createTableCell(tr, "已质检合格率", "tabular").textContent = `${Number(r.inspectedPassRate || 0).toFixed(1)}%`;
-      createTableCell(tr, "已上传", "tabular").textContent = `${r.uploadedCount || 0} / ${formatHMS(r.uploadedDurationNs || 0)}`;
-      createTableCell(tr, "天数/任务", "tabular").textContent = `${r.workDays || 0} 天 / ${r.taskCount || 0} 任务`;
+      createTableCell(tr, "总时长", "tabular mono num-col").textContent = formatHMS(r.totalDurationNs || 0);
+      createTableCell(tr, "总条数", "tabular num-col").textContent = String(r.totalCount || 0);
+      createTableCell(tr, "合格时长", "tabular mono num-col").textContent = formatHMS(r.passDurationNs || 0);
+      createTableCell(tr, "合格条数", "tabular num-col").textContent = String(r.passCount || 0);
+      createTableCell(tr, "不合格时长", "tabular mono num-col").textContent = formatHMS(r.failDurationNs || 0);
+      createTableCell(tr, "不合格条数", "tabular num-col").textContent = String(r.failCount || 0);
+      createTableCell(tr, "待质检时长", "tabular mono num-col").textContent = formatHMS(r.pendingDurationNs || 0);
+      createTableCell(tr, "已质检合格率", "tabular num-col").textContent = `${Number(r.inspectedPassRate || 0).toFixed(1)}%`;
+      createTableCell(tr, "已上传", "tabular num-col").textContent = `${r.uploadedCount || 0} / ${formatHMS(r.uploadedDurationNs || 0)}`;
+      createTableCell(tr, "天数/任务", "tabular num-col").textContent = `${r.workDays || 0} 天 / ${r.taskCount || 0} 任务`;
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
@@ -1980,16 +2045,16 @@
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     hr.append(
-      createPlainHeaderCell("数据文件夹名"),
-      createPlainHeaderCell("任务编号"),
-      createPlainHeaderCell("操作时间"),
-      createPlainHeaderCell("采集人员"),
-      createPlainHeaderCell("质检与上传"),
-      createPlainHeaderCell("主视频时长"),
-      createPlainHeaderCell("帧数"),
-      createPlainHeaderCell("质检员"),
-      createPlainHeaderCell("文件大小"),
-      createPlainHeaderCell("操作")
+      createPlainHeaderCell("数据文件夹名", "ep-col-id"),
+      createPlainHeaderCell("任务编号", "ep-col-task"),
+      createPlainHeaderCell("操作时间", "ep-col-time"),
+      createPlainHeaderCell("采集人员", "ep-col-op"),
+      createPlainHeaderCell("质检与上传", "ep-col-qc"),
+      createPlainHeaderCell("主视频时长", "ep-col-dur"),
+      createPlainHeaderCell("帧数", "ep-col-frames"),
+      createPlainHeaderCell("质检员", "ep-col-inspector"),
+      createPlainHeaderCell("文件大小", "ep-col-size"),
+      createPlainHeaderCell("操作", "ep-col-actions")
     );
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -1998,54 +2063,72 @@
     for (const item of items) {
       const tr = document.createElement("tr");
 
-      const idCell = createTableCell(tr, "数据文件夹名", "mono");
+      const idCell = createTableCell(tr, "数据文件夹名", "mono ep-col-id");
       const idSpan = document.createElement("span");
       idSpan.className = "single-line result-item-name";
       idSpan.textContent = item.episodeId;
       idSpan.title = item.relativePath || item.episodeId;
       idCell.appendChild(idSpan);
 
-      const taskCell = createTableCell(tr, "任务编号", "mono");
-      taskCell.textContent = item.taskCode || item.taskDir || "-";
-      taskCell.title = item.taskName ? `${item.taskDir} (${item.taskName})` : item.taskDir;
+      const taskCell = createTableCell(tr, "任务编号", "mono ep-col-task");
+      const taskSpan = document.createElement("span");
+      taskSpan.className = "single-line";
+      taskSpan.textContent = item.taskCode || item.taskDir || "-";
+      taskSpan.title = item.taskName ? `${item.taskDir} (${item.taskName})` : item.taskDir;
+      taskCell.appendChild(taskSpan);
 
-      const operateTimeCell = createTableCell(tr, "操作时间", "tabular mono operate-time-cell");
+      const operateTimeCell = createTableCell(tr, "操作时间", "tabular mono operate-time-cell ep-col-time");
       operateTimeCell.textContent = formatOperateTimeSeconds(item.operateTime);
 
-      const opCell = createTableCell(tr, "采集人员", "mono");
-      opCell.textContent = item.operatorCode || "未分配";
+      const opCell = createTableCell(tr, "采集人员", "mono ep-col-op");
+      const opGroup = document.createElement("div");
+      opGroup.className = "badge-group";
+      const opName = document.createElement("span");
+      opName.textContent = item.operatorCode || "未分配";
+      opGroup.appendChild(opName);
       const srcTag = document.createElement("span");
       srcTag.className = "source-tag";
       srcTag.textContent = OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-";
-      opCell.appendChild(srcTag);
+      opGroup.appendChild(srcTag);
       if (item.scheduleWarning) {
         const warnTag = document.createElement("span");
         warnTag.className = "warn-tag";
         warnTag.textContent = "超排班";
         warnTag.title = item.scheduleWarning;
-        opCell.appendChild(warnTag);
+        opGroup.appendChild(warnTag);
       }
+      opCell.appendChild(opGroup);
 
-      const qcCell = createTableCell(tr, "质检与上传");
+      const qcCell = createTableCell(tr, "质检与上传", "ep-col-qc");
+      const qcGroup = document.createElement("div");
+      qcGroup.className = "badge-group";
       const qcBadge = document.createElement("span");
       qcBadge.className = `qc-badge qc-${item.qcStatus || "pending"}`;
       qcBadge.textContent = QC_LABELS[item.qcStatus] || item.qcStatus || "待质检";
-      qcCell.appendChild(qcBadge);
+      qcGroup.appendChild(qcBadge);
       if (item.uploaded) {
         const up = document.createElement("span");
         up.className = "upload-tag";
         up.textContent = "已上传";
-        qcCell.appendChild(up);
+        qcGroup.appendChild(up);
       }
+      qcCell.appendChild(qcGroup);
 
-      createTableCell(tr, "主视频时长", "tabular mono").textContent = item.primaryDurationNs > 0
+      createTableCell(tr, "主视频时长", "tabular mono ep-col-dur").textContent = item.primaryDurationNs > 0
         ? `${formatHMS(item.primaryDurationNs)} (${(item.primaryDurationNs / 1e9).toFixed(1)}s)`
         : "-";
-      createTableCell(tr, "帧数", "tabular").textContent = item.primaryFrameCount > 0 ? Number(item.primaryFrameCount).toLocaleString() : "-";
-      createTableCell(tr, "质检员", "mono").textContent = item.inspectorUsername || "-";
-      createTableCell(tr, "文件大小", "tabular").textContent = item.finFileSize > 0 ? formatBytes(item.finFileSize) : "-";
+      createTableCell(tr, "帧数", "tabular ep-col-frames").textContent = item.primaryFrameCount > 0 ? Number(item.primaryFrameCount).toLocaleString() : "-";
 
-      const actCell = createTableCell(tr, "操作");
+      const inspectorCell = createTableCell(tr, "质检员", "mono ep-col-inspector");
+      const inspectorSpan = document.createElement("span");
+      inspectorSpan.className = "single-line";
+      inspectorSpan.textContent = item.inspectorUsername || "-";
+      inspectorSpan.title = item.inspectorUsername || "";
+      inspectorCell.appendChild(inspectorSpan);
+
+      createTableCell(tr, "文件大小", "tabular ep-col-size").textContent = item.finFileSize > 0 ? formatBytes(item.finFileSize) : "-";
+
+      const actCell = createTableCell(tr, "操作", "ep-col-actions");
       const detailBtn = document.createElement("button");
       detailBtn.type = "button";
       detailBtn.className = "action-btn";
