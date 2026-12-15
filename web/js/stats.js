@@ -363,13 +363,24 @@ export function createStatsController({
     }
 
     const wrapper = document.createElement("div");
-    wrapper.className = "table-wrapper result-table-wrapper";
+    wrapper.className = "table-wrapper result-table-wrapper episodes-table-wrapper";
     wrapper.tabIndex = 0;
     wrapper.setAttribute("role", "region");
     wrapper.setAttribute("aria-label", "单条数据明细表");
 
     const table = document.createElement("table");
     table.className = "result-table episodes-table";
+
+    // 明确分配十列宽度，总和为 100%，让各列按信息量而不是内容长度争抢宽度。
+    const columnWidths = ["16%", "10%", "13%", "12%", "10%", "13%", "7%", "7%", "6%", "6%"];
+    const colgroup = document.createElement("colgroup");
+    for (const width of columnWidths) {
+      const col = document.createElement("col");
+      col.style.width = width;
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     hr.append(

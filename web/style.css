@@ -1191,10 +1191,16 @@ tbody td.tabular {
   min-width: 980px;
 }
 
-.operators-table,
-.episodes-table {
+.operators-table {
   table-layout: auto;
   min-width: 980px;
+}
+
+/* 单条数据明细使用固定比例列宽，避免短列挤压、长列过度占用剩余空间。 */
+.episodes-table {
+  width: 100%;
+  min-width: 1280px;
+  table-layout: fixed;
 }
 
 .operators-table .num-col {
@@ -1204,41 +1210,51 @@ tbody td.tabular {
   font-variant-numeric: tabular-nums;
 }
 
-.episodes-table .ep-col-id {
-  min-width: 200px;
-  max-width: clamp(220px, 26vw, 380px);
-}
-
-.episodes-table .ep-col-task {
-  max-width: 180px;
+.episodes-table th,
+.episodes-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.episodes-table .ep-col-time,
+.episodes-table .ep-col-id,
+.episodes-table .ep-col-task,
 .episodes-table .ep-col-op,
-.episodes-table .ep-col-qc {
-  width: 1%;
+.episodes-table .ep-col-qc,
+.episodes-table .ep-col-inspector {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.episodes-table .ep-col-time {
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .episodes-table .ep-col-dur,
 .episodes-table .ep-col-frames,
 .episodes-table .ep-col-size {
-  width: 1%;
   white-space: nowrap;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-.episodes-table .ep-col-inspector {
-  max-width: 150px;
-  white-space: nowrap;
-}
-
 .episodes-table .ep-col-actions {
-  width: 1%;
   white-space: nowrap;
   text-align: center;
+}
+
+.episodes-table .ep-col-op .badge-group,
+.episodes-table .ep-col-qc .badge-group {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.episodes-table .ep-col-op .badge-group > span,
+.episodes-table .ep-col-qc .badge-group > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .badge-group {
