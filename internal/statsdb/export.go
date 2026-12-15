@@ -217,8 +217,7 @@ func writeOperatorsSheet(f *excelize.File, st excelStyles, rows []OperatorSummar
 		}
 		for _, col := range []int{3, 6, 9, 12, 17} {
 			_ = f.SetCellStyle(sheetOperators, cellRef(col, r), cellRef(col, r), st.duration)
-		}
-		for _, col := range []int{4, 7, 10, 13} {
+		}		for _, col := range []int{4, 7, 10, 13} {
 			_ = f.SetCellStyle(sheetOperators, cellRef(col, r), cellRef(col, r), st.seconds)
 		}
 		_ = f.SetCellStyle(sheetOperators, cellRef(14, r), cellRef(15, r), st.percent)
@@ -233,7 +232,7 @@ func writeDailySheet(f *excelize.File, st excelStyles, rows []DailyOperatorRow) 
 	headers := []string{
 		"采集人员", "操作日期", "人员-日期",
 		"合格时长", "不合格时长", "待质检时长", "总时长",
-		"合格时长(分钟)", "不合格时长(分钟)",
+		"合格时长(小时)", "不合格时长(小时)",
 		"合格条数", "不合格条数", "待质检条数", "总条数", "已质检合格率",
 	}
 	if err := writeHeaderRow(f, sheetDaily, st.header, headers); err != nil {
@@ -262,8 +261,8 @@ func writeDailySheet(f *excelize.File, st excelStyles, rows []DailyOperatorRow) 
 		_ = f.SetCellValue(sheetDaily, cellRef(5, r), nsToExcelDuration(row.FailDurationNS))
 		_ = f.SetCellValue(sheetDaily, cellRef(6, r), nsToExcelDuration(row.PendingDurationNS))
 		_ = f.SetCellValue(sheetDaily, cellRef(7, r), nsToExcelDuration(row.TotalDurationNS))
-		_ = f.SetCellValue(sheetDaily, cellRef(8, r), float64(row.PassDurationNS)/float64(time.Minute))
-		_ = f.SetCellValue(sheetDaily, cellRef(9, r), float64(row.FailDurationNS)/float64(time.Minute))
+		_ = f.SetCellValue(sheetDaily, cellRef(8, r), float64(row.PassDurationNS)/float64(time.Hour))
+		_ = f.SetCellValue(sheetDaily, cellRef(9, r), float64(row.FailDurationNS)/float64(time.Hour))
 		_ = f.SetCellValue(sheetDaily, cellRef(10, r), row.PassCount)
 		_ = f.SetCellValue(sheetDaily, cellRef(11, r), row.FailCount)
 		_ = f.SetCellValue(sheetDaily, cellRef(12, r), row.PendingCount)
@@ -296,21 +295,21 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 	}
 
 	lastRow := totalDailyRows + 1
-	// 1. 总览柱状图：所有采集人员每日合格与不合格时长对比
+	// 1. 总览堆积柱状图：每人每天一根柱，直观看合格与不合格时长构成
 	if err := addDurationBarChart(
 		f,
 		"B2",
 		fmt.Sprintf("'%s'!$C$2:$C$%d", sheetDaily, lastRow),
 		fmt.Sprintf("'%s'!$H$2:$H$%d", sheetDaily, lastRow),
 		fmt.Sprintf("'%s'!$I$2:$I$%d", sheetDaily, lastRow),
-		"各采集人员每日合格时长 vs 不合格时长（分钟）",
+		"各采集人员每日合格 / 不合格时长（小时，堆积）",
 		960,
 		380,
 	); err != nil {
 		return err
 	}
 
-	// 2. 分人员独立柱状图：每位采集人员一张每日合格/不合格时长柱状图
+	// 2. 分人员独立堆积柱状图：按日期展示合格与不合格时长构成
 	anchorRow := 23
 	for _, sp := range spans {
 		anchor := fmt.Sprintf("B%d", anchorRow)
@@ -320,7 +319,7 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 			fmt.Sprintf("'%s'!$B$%d:$B$%d", sheetDaily, sp.startRow, sp.endRow),
 			fmt.Sprintf("'%s'!$H$%d:$H$%d", sheetDaily, sp.startRow, sp.endRow),
 			fmt.Sprintf("'%s'!$I$%d:$I$%d", sheetDaily, sp.startRow, sp.endRow),
-			fmt.Sprintf("%s 每日合格时长 vs 不合格时长（分钟）", sp.operator),
+			fmt.Sprintf("%s 每日合格 / 不合格时长（小时，堆积）", sp.operator),
 			860,
 			320,
 		); err != nil {
@@ -333,7 +332,7 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 
 func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef string, passRef string, failRef string, title string, width uint, height uint) error {
 	return f.AddChart(sheetCharts, anchorCell, &excelize.Chart{
-		Type: excelize.Col,
+		Type: excelize.ColStacked,
 		Series: []excelize.ChartSeries{
 			{
 				Name:       fmt.Sprintf("'%s'!$H$1", sheetDaily),
@@ -363,7 +362,7 @@ func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef stri
 		},
 		YAxis: excelize.ChartAxis{
 			Title: excelize.ChartTitle{
-				Paragraph: []excelize.RichTextRun{{Text: "时长（分钟）"}},
+				Paragraph: []excelize.RichTextRun{{Text: "时长（小时）"}},
 			},
 		},
 	})
@@ -437,8 +436,7 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 			&inspectorUser, &inspectorSupplier,
 			&insStart, &insEnd,
 			&uploadID, &uploadPrefix, &uploadCompletedAt,
-			&deviceSN, &robotID, &sceneName,
-			&firstSeen, &lastSeen,
+			&deviceSN, &robotID, &sceneName,			&firstSeen, &lastSeen,
 		); err != nil {
 			return err
 		}
