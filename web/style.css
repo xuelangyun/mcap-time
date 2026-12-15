@@ -2232,3 +2232,28 @@ th[aria-sort="descending"] .sort-indicator::after {
   max-height: 260px;
   overflow: auto;
 }
+
+/* 单条明细按浏览器高度自适应分页，行高收紧并保留横向滚动 */
+.episodes-table-wrapper {
+  max-block-size: min(68vh, 860px);
+  overflow: auto;
+}
+
+.episodes-table th,
+.episodes-table td {
+  white-space: nowrap;
+}
+
+.episodes-table tbody td {
+  padding-block: 0.22rem;
+  line-height: 1.3;
+}
+
+#episodesPagination {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  padding: 0.45rem 0.2rem 0.1rem;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
