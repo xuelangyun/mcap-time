@@ -1943,9 +1943,9 @@
       window.innerHeight || document.documentElement.clientHeight || 768,
       480
     );
-    const tableHeight = Math.min(Math.floor(viewportHeight * 0.68), 860);
+    const tableHeight = Math.min(Math.floor(viewportHeight * 0.64), 860);
     const reservedHeight = 40; // 表头与边框
-    const estimatedRowHeight = 30;
+    const estimatedRowHeight = 26;
     return Math.max(8, Math.min(500, Math.floor((tableHeight - reservedHeight) / estimatedRowHeight)));
   }
 
