@@ -551,18 +551,19 @@
         const anomaly = isItemAnomaly(item, metric);
         if (metric.hasTopic) {
           durationNs += metric.durationNs;
-          if (anomaly) failDurationNs += metric.durationNs;
-          else passDurationNs += metric.durationNs;
           frames += metric.frameCount;
         }
+        const qcStatus = item.qcInfo?.qcStatus || "pending";
         const fileSize = Number(item.fileSize) || 0;
-        if (anomaly) {
-          errCount++;
-          failSize += fileSize;
-        } else {
-          okCount++;
+        if (qcStatus === "pass") {
+          passDurationNs += metric.hasTopic ? metric.durationNs : 0;
           passSize += fileSize;
+        } else if (qcStatus === "fail") {
+          failDurationNs += metric.hasTopic ? metric.durationNs : 0;
+          failSize += fileSize;
         }
+        if (anomaly) errCount++;
+        else okCount++;
         return { item, metric, anomaly, groupIndex, groupName: group.name };
       });
 
@@ -834,11 +835,15 @@
 
       const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
       durationCell.dataset.value = String(entry.durationNs);
-      durationCell.textContent = `合格 ${formatHMS(entry.passDurationNs)} / 不合格 ${formatHMS(entry.failDurationNs)} / 合计 ${formatHMS(entry.durationNs)}`;
+      durationCell.classList.add("overview-breakdown-cell");
+      durationCell.textContent = `合格  ${formatHMS(entry.passDurationNs)}\n不合格  ${formatHMS(entry.failDurationNs)}\n合计  ${formatHMS(entry.durationNs)}`;
+      durationCell.title = "待质检数据不计入合格/不合格，计入合计";
 
       const sizeCell = createTableCell(row, "总大小", "tabular count-cell");
-      const totalSize = entry.passSize + entry.failSize;
-      sizeCell.textContent = `合格 ${formatBytes(entry.passSize)} / 不合格 ${formatBytes(entry.failSize)} / 合计 ${formatBytes(totalSize)}`;
+      const totalSize = (entry.group.items || []).reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0);
+      sizeCell.classList.add("overview-breakdown-cell");
+      sizeCell.textContent = `合格  ${formatBytes(entry.passSize)}\n不合格  ${formatBytes(entry.failSize)}\n合计  ${formatBytes(totalSize)}`;
+      sizeCell.title = "待质检数据不计入合格/不合格，计入合计";
 
       const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
       countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
