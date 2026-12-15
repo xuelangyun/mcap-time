@@ -3,7 +3,7 @@
  * 统一使用 textContent 写入文本，避免将接口数据解释为 HTML。
  */
 
-function createTableCell(row, label, className = "") {
+export function createTableCell(row, label, className = "") {
   const cell = document.createElement("td");
   cell.dataset.label = label;
   if (className) cell.className = className;
@@ -11,7 +11,7 @@ function createTableCell(row, label, className = "") {
   return cell;
 }
 
-function createPlainHeaderCell(label, className = "") {
+export function createPlainHeaderCell(label, className = "") {
   const th = document.createElement("th");
   th.scope = "col";
   if (className) th.className = className;
