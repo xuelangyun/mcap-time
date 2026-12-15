@@ -2235,7 +2235,7 @@ th[aria-sort="descending"] .sort-indicator::after {
 
 /* 单条明细按浏览器高度自适应分页，行高收紧并保留横向滚动 */
 .episodes-table-wrapper {
-  max-block-size: min(68vh, 860px);
+  max-block-size: min(64vh, 860px);
   overflow: auto;
 }
 
