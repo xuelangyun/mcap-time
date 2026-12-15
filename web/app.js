@@ -194,6 +194,7 @@
 
   let noticeTimer = null;
   let videoPlayToken = 0;
+  let episodesResizeTimer = null;
 
   // 初始化事件与默认配置
   async function init() {
@@ -1053,7 +1054,7 @@
 
   function buildResultsTable(entries) {
     const wrapper = document.createElement("div");
-    wrapper.className = "table-wrapper result-table-wrapper";
+    wrapper.className = "table-wrapper result-table-wrapper episodes-table-wrapper";
     wrapper.tabIndex = 0;
     wrapper.setAttribute("role", "region");
     wrapper.setAttribute("aria-labelledby", "detailCaption");
@@ -1630,6 +1631,15 @@
       }
     });
 
+    window.addEventListener("resize", () => {
+      if (episodesResizeTimer) clearTimeout(episodesResizeTimer);
+      episodesResizeTimer = setTimeout(() => {
+        if (syncEpisodesPageSize() && state.activeTab === "stats" && state.statsLoadedOnce) {
+          loadEpisodesList();
+        }
+      }, 160);
+    });
+
     el.exportExcelBtn.addEventListener("click", () => {
       syncFilterFromInputs();
       window.location.href = `/api/stats/export/report.xlsx?${buildFilterQuery()}`;
@@ -1927,7 +1937,27 @@
     el.operatorsSummaryContainer.appendChild(wrapper);
   }
 
+  // 根据浏览器可视高度计算单页条数，避免明细表本身出现纵向滚动。
+  function calculateEpisodesPageSize() {
+    const viewportHeight = Math.max(
+      window.innerHeight || document.documentElement.clientHeight || 768,
+      480
+    );
+    const tableHeight = Math.min(Math.floor(viewportHeight * 0.68), 860);
+    const reservedHeight = 40; // 表头与边框
+    const estimatedRowHeight = 30;
+    return Math.max(8, Math.min(500, Math.floor((tableHeight - reservedHeight) / estimatedRowHeight)));
+  }
+
+  function syncEpisodesPageSize() {
+    const nextPageSize = calculateEpisodesPageSize();
+    if (nextPageSize === state.statsPageSize) return false;
+    state.statsPageSize = nextPageSize;
+    state.statsPage = 1;
+    return true;
+  }
   async function loadEpisodesList() {
+    syncEpisodesPageSize();
     try {
       const qs = buildFilterQuery();
       const url = `/api/stats/episodes?${qs}&sortBy=${encodeURIComponent(state.statsSortBy)}&sortOrder=${encodeURIComponent(state.statsSortOrder)}&page=${state.statsPage}&pageSize=${state.statsPageSize}`;
@@ -1944,7 +1974,7 @@
 
       const totalPages = Math.max(1, Math.ceil(state.statsTotalEpisodes / state.statsPageSize));
       el.episodesPagination.hidden = state.statsTotalEpisodes === 0;
-      el.episodesPageInfo.textContent = `第 ${state.statsPage} / ${totalPages} 页（每页 ${state.statsPageSize} 条）`;
+      el.episodesPageInfo.textContent = `第 ${state.statsPage} / ${totalPages} 页（每页 ${state.statsPageSize} 条，按窗口高度自适应）`;
       el.epPrevPageBtn.disabled = state.statsPage <= 1;
       el.epNextPageBtn.disabled = state.statsPage >= totalPages;
     } catch (err) {
@@ -1974,7 +2004,7 @@
     wrapper.setAttribute("aria-label", "单条数据明细表");
 
     const table = document.createElement("table");
-    table.className = "result-table";
+    table.className = "result-table episodes-table";
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     hr.append(
