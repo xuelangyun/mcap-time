@@ -525,6 +525,16 @@ export function createScanResultsController({
     caption.textContent = "按分组和采集员汇总";
     table.appendChild(caption);
 
+    // 明确分配七列宽度，避免内容驱动布局导致数值列相互挤压。
+    const columnWidths = ["22%", "10%", "16%", "18%", "18%", "10%", "6%"];
+    const colgroup = document.createElement("colgroup");
+    for (const width of columnWidths) {
+      const col = document.createElement("col");
+      col.style.width = width;
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
     headRow.append(
