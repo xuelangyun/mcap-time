@@ -33,7 +33,6 @@
     activeTab: "scan", // scan | stats
     scanResult: null,
     paths: [],
-    selectedTopic: "",
     filterMode: "all", // all | ok | error
     detailDurationSort: "", // "" | "ascending" | "descending"
     overviewDurationSort: "", // "" | "ascending" | "descending"
@@ -79,8 +78,6 @@
     clearPathsBtn: document.getElementById("clearPathsBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
-    controlsRow: document.getElementById("controlsRow"),
-    topicSelect: document.getElementById("topicSelect"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
     clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
@@ -251,11 +248,6 @@
 
     el.clearGroupBtn.addEventListener("click", () => {
       state.selectedGroupIndex = null;
-      renderResults();
-    });
-
-    el.topicSelect.addEventListener("change", () => {
-      state.selectedTopic = el.topicSelect.value;
       renderResults();
     });
 
@@ -471,7 +463,6 @@
         b.classList.toggle("is-active", b.dataset.filter === "all");
       }
 
-      populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
       renderScanScheduleWarnings(data.scheduleUncoveredCount || 0, data.scheduleWarnings || []);
 
@@ -489,27 +480,6 @@
       el.scanBtn.disabled = false;
       el.scanBtn.textContent = "开始统计";
       el.browseBtn.disabled = false;
-    }
-  }
-
-  function populateTopicSelect(topics, selected) {
-    el.topicSelect.replaceChildren();
-    if (topics.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "未发现视频 Topic";
-      el.topicSelect.appendChild(opt);
-      el.topicSelect.disabled = true;
-      return;
-    }
-
-    el.topicSelect.disabled = false;
-    for (const topic of topics) {
-      const opt = document.createElement("option");
-      opt.value = topic;
-      opt.textContent = topic;
-      opt.selected = topic === selected;
-      el.topicSelect.appendChild(opt);
     }
   }
 
@@ -552,7 +522,6 @@
     const res = state.scanResult;
     if (!res) return;
 
-    el.controlsRow.hidden = false;
     el.summarySection.hidden = false;
     el.emptyState.hidden = true;
     el.groupOverviewContainer.replaceChildren();
