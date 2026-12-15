@@ -217,7 +217,8 @@ func writeOperatorsSheet(f *excelize.File, st excelStyles, rows []OperatorSummar
 		}
 		for _, col := range []int{3, 6, 9, 12, 17} {
 			_ = f.SetCellStyle(sheetOperators, cellRef(col, r), cellRef(col, r), st.duration)
-		}		for _, col := range []int{4, 7, 10, 13} {
+		}
+		for _, col := range []int{4, 7, 10, 13} {
 			_ = f.SetCellStyle(sheetOperators, cellRef(col, r), cellRef(col, r), st.seconds)
 		}
 		_ = f.SetCellStyle(sheetOperators, cellRef(14, r), cellRef(15, r), st.percent)
