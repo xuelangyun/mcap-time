@@ -1857,6 +1857,11 @@
     }
   }
 
+  function formatOperateTimeSeconds(value) {
+    if (!value) return "-";
+    return String(value).replace(/(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?/, "$1");
+  }
+
   function renderEpisodesTable(items) {
     el.statsEpisodesContainer.replaceChildren();
     if (!items.length) {
@@ -1907,7 +1912,8 @@
       taskCell.textContent = item.taskCode || item.taskDir || "-";
       taskCell.title = item.taskName ? `${item.taskDir} (${item.taskName})` : item.taskDir;
 
-      createTableCell(tr, "操作时间", "tabular mono").textContent = item.operateTime || "-";
+      const operateTimeCell = createTableCell(tr, "操作时间", "tabular mono operate-time-cell");
+      operateTimeCell.textContent = formatOperateTimeSeconds(item.operateTime);
 
       const opCell = createTableCell(tr, "采集人员", "mono");
       opCell.textContent = item.operatorCode || "未分配";
