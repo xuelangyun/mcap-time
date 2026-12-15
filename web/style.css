@@ -1191,9 +1191,11 @@ tbody td.tabular {
   min-width: 980px;
 }
 
+/* 人员时长汇总固定列宽，确保时长、数量与复合字段各占稳定空间。 */
 .operators-table {
-  table-layout: auto;
-  min-width: 980px;
+  width: 100%;
+  min-width: 1400px;
+  table-layout: fixed;
 }
 
 /* 单条数据明细使用固定比例列宽，避免短列挤压、长列过度占用剩余空间。 */
@@ -1204,10 +1206,15 @@ tbody td.tabular {
 }
 
 .operators-table .num-col {
-  width: 1%;
   white-space: nowrap;
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.operators-table tbody td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .episodes-table th,
