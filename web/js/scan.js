@@ -119,6 +119,7 @@ export function createScanResultsController({
       let totalFrames = 0;
 
       const groups = res.groups || [];
+      const allEntries = [];
       const groupMetrics = groups.map((group, groupIndex) => {
         let durationNs = 0;
         let frames = 0;
@@ -179,7 +180,9 @@ export function createScanResultsController({
             okCount++;
             operatorMetric.okCount++;
           }
-          return { item, metric, anomaly, groupIndex, groupName: group.name };
+          const entry = { item, metric, anomaly, groupIndex, groupName: group.name };
+          allEntries.push(entry);
+          return entry;
         });
 
         // 空分组仍显示一行，采集员标记为未分配。
@@ -219,7 +222,6 @@ export function createScanResultsController({
         };
       });
 
-      const allEntries = groupMetrics.flatMap((groupMetric) => groupMetric.evaluated);
       const entriesByGroupOperator = new Map();
       for (const entry of allEntries) {
         const key = JSON.stringify([entry.groupName, entry.item.operatorCode || "未分配"]);
@@ -280,7 +282,46 @@ export function createScanResultsController({
         state.selectedGroupOperatorCode || "未分配"
       ])) || [];
 
-    const detailOkCount = allEntries.filter((entry) => !entry.anomaly).length;
+    let detailOkCount = 0;
+    const filteredEntries = [];
+    const statusFilter = state.detailStatusFilter;
+    const filterMode = state.filterMode;
+    const qcFilter = state.detailQcFilter;
+    const uploadFilter = state.detailUploadFilter;
+    const hasDurationBound = minSeconds !== null || maxSeconds !== null;
+
+    // 一次遍历同时完成未筛选状态计数与明细过滤，避免扫描两遍同一数组。
+    for (const entry of allEntries) {
+      if (!entry.anomaly) detailOkCount++;
+
+      if (statusFilter === "ok") {
+        if (entry.anomaly) continue;
+      } else if (statusFilter !== "") {
+        if (getItemStatusKey(entry.item, entry.metric) !== statusFilter) continue;
+      } else if (
+        (filterMode === "ok" && entry.anomaly)
+        || (filterMode === "error" && !entry.anomaly)
+      ) {
+        continue;
+      }
+
+      const qcStatus = entry.item.qcInfo?.qcStatus || "pending";
+      if (qcFilter && qcStatus !== qcFilter) continue;
+
+      const uploaded = Boolean(entry.item.qcInfo?.uploaded);
+      if (uploadFilter === "yes" && !uploaded) continue;
+      if (uploadFilter === "no" && uploaded) continue;
+
+      if (hasDurationBound) {
+        if (!entry.metric.hasTopic) continue;
+        const seconds = entry.metric.durationNs / 1e9;
+        if (minSeconds !== null && seconds < minSeconds) continue;
+        if (maxSeconds !== null && seconds > maxSeconds) continue;
+      }
+
+      filteredEntries.push(entry);
+    }
+
     const detailErrCount = allEntries.length - detailOkCount;
     el.countAll.textContent = String(allEntries.length);
     el.countOk.textContent = String(detailOkCount);
@@ -293,32 +334,6 @@ export function createScanResultsController({
       el.detailHeadingText.textContent = "数据明细";
       el.clearGroupBtn.hidden = true;
     }
-
-    const filteredEntries = allEntries.filter((entry) => {
-      if (state.detailStatusFilter === "ok") {
-        if (entry.anomaly) return false;
-      } else if (state.detailStatusFilter !== "") {
-        if (getItemStatusKey(entry.item, entry.metric) !== state.detailStatusFilter) return false;
-      } else {
-        if (state.filterMode === "ok" && entry.anomaly) return false;
-        if (state.filterMode === "error" && !entry.anomaly) return false;
-      }
-
-      const qcStatus = entry.item.qcInfo?.qcStatus || "pending";
-      if (state.detailQcFilter && qcStatus !== state.detailQcFilter) return false;
-
-      const uploaded = Boolean(entry.item.qcInfo?.uploaded);
-      if (state.detailUploadFilter === "yes" && !uploaded) return false;
-      if (state.detailUploadFilter === "no" && uploaded) return false;
-
-      if (minSeconds !== null || maxSeconds !== null) {
-        if (!entry.metric.hasTopic) return false;
-        const seconds = entry.metric.durationNs / 1e9;
-        if (minSeconds !== null && seconds < minSeconds) return false;
-        if (maxSeconds !== null && seconds > maxSeconds) return false;
-      }
-      return true;
-    });
     if (filteredEntries.length !== allEntries.length) {
       el.detailHeadingText.textContent += `（筛选 ${filteredEntries.length} / ${allEntries.length} 条）`;
     }
@@ -350,13 +365,15 @@ export function createScanResultsController({
   function sortByDuration(entries, getDuration, direction) {
     if (direction !== "ascending" && direction !== "descending") return entries;
     const factor = direction === "ascending" ? 1 : -1;
-    return [...entries].sort((left, right) => {
+    // 调用方传入的是本次渲染新建的数组，可原地排序以省去一次大数组复制。
+    entries.sort((left, right) => {
       const leftDuration = getDuration(left);
       const rightDuration = getDuration(right);
       if (leftDuration === rightDuration) return 0;
       const comparison = leftDuration > rightDuration ? 1 : -1;
       return factor * comparison;
     });
+    return entries;
   }
 
   function parseDurationBound(value) {
