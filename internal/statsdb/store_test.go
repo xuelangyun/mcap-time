@@ -185,7 +185,7 @@ func TestStoreIngestCacheQueryAndExport(t *testing.T) {
 		t.Fatalf("读取数据明细 Sheet 失败: len=%d, err=%v", len(detailRows), err)
 	}
 	headerLine := strings.Join(detailRows[0], "|")
-	for _, forbidden := range []string{"相对路径", "来源桶", "时间来源"} {
+	for _, forbidden := range []string{"相对路径", "来源桶", "时间来源", "归属来源"} {
 		if strings.Contains(headerLine, forbidden) {
 			t.Fatalf("导出表头不应包含 %q: %s", forbidden, headerLine)
 		}
@@ -203,7 +203,7 @@ func TestStoreIngestCacheQueryAndExport(t *testing.T) {
 	if err != nil || opDateVal != "2026-12-09" {
 		t.Fatalf("操作日期 Excel 原生显示异常: got=%q, err=%v", opDateVal, err)
 	}
-	durVal, err := xf.GetCellValue(sheetEpisodes, "Q2")
+	durVal, err := xf.GetCellValue(sheetEpisodes, "P2")
 	if err != nil || durVal != "0:00:30" {
 		t.Fatalf("主视频时长 Excel 原生格式异常: got=%q, err=%v", durVal, err)
 	}
