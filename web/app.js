@@ -1956,7 +1956,7 @@
 
   function formatOperateTimeSeconds(value) {
     if (!value) return "-";
-    return String(value).replace(/(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?/, "$1");
+    return String(value).replace(/(\d{2}:\d{2}:\d{2})\.\d+/, "$1");
   }
 
   function renderEpisodesTable(items) {
