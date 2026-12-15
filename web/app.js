@@ -1570,6 +1570,7 @@ import { formatHMS, formatBytes } from "./js/core/format.js";
           group.isEmpty = true;
         }
       }
+      state.scanMetricsCache = null;
       el.deleteDialog.close("deleted");
       renderResults();
       showNotice(`已从磁盘永久删除：${name}`);
