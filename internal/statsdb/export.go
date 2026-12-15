@@ -22,7 +22,7 @@ type excelStyles struct {
 	text     int // 普通文本样式
 	integer  int // 整数样式
 	duration int // 时长样式（[h]:mm:ss）
-	minutes  int // 分钟小数样式（0.00）
+	hours    int // 小时小数样式（0.0）
 	seconds  int // 秒数小数样式（0.000）
 	percent  int // 百分比样式（0.00%）
 	date     int // 日期样式（yyyy-mm-dd）
@@ -123,9 +123,9 @@ func createExcelStyles(f *excelize.File) (excelStyles, error) {
 		return st, err
 	}
 
-	minFmt := "0.00"
-	st.minutes, err = f.NewStyle(&excelize.Style{
-		CustomNumFmt: &minFmt,
+	hourFmt := "0.0"
+	st.hours, err = f.NewStyle(&excelize.Style{
+		CustomNumFmt: &hourFmt,
 		Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "center"},
 	})
 	if err != nil {
@@ -276,7 +276,7 @@ func writeDailySheet(f *excelize.File, st excelStyles, rows []DailyOperatorRow) 
 			_ = f.SetCellStyle(sheetDaily, cellRef(col, r), cellRef(col, r), st.duration)
 		}
 		for _, col := range []int{8, 9} {
-			_ = f.SetCellStyle(sheetDaily, cellRef(col, r), cellRef(col, r), st.minutes)
+			_ = f.SetCellStyle(sheetDaily, cellRef(col, r), cellRef(col, r), st.hours)
 		}
 		for _, col := range []int{10, 11, 12, 13} {
 			_ = f.SetCellStyle(sheetDaily, cellRef(col, r), cellRef(col, r), st.integer)
@@ -360,12 +360,15 @@ func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef stri
 		},
 		PlotArea: excelize.ChartPlotArea{
 			ShowVal: true,
+			NumFmt: excelize.ChartNumFmt{CustomNumFmt: "0.0", SourceLinked: false},
 		},
 		YAxis: excelize.ChartAxis{
+			NumFmt: excelize.ChartNumFmt{CustomNumFmt: "0.0", SourceLinked: false},
 			Title: excelize.ChartTitle{
 				Paragraph: []excelize.RichTextRun{{Text: "时长（小时）"}},
 			},
 		},
+
 	})
 }
 
