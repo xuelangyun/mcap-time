@@ -374,6 +374,12 @@ func buildFilterWhere(filter StatsFilter) (string, []any) {
 		conds = append(conds, "qc_status = ?")
 		args = append(args, v)
 	}
+	switch strings.TrimSpace(filter.ScanStatus) {
+	case "ok":
+		conds = append(conds, "scan_status = 'ok'")
+	case "error":
+		conds = append(conds, "scan_status <> 'ok'")
+	}
 	switch strings.TrimSpace(filter.Uploaded) {
 	case "yes":
 		conds = append(conds, "uploaded = 1")
