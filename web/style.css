@@ -112,6 +112,22 @@ code,
 
 .scan-form {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.45rem;
+}
+
+.scan-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.8rem;
+}
+
+.scan-toolbar-left,
+.scan-toolbar-right {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
@@ -1542,20 +1558,21 @@ th[aria-sort="descending"] .sort-indicator::after {
 }
 
 
-/* 多路径标签编辑器 */
-.path-editor {
-  display: flex;
-  flex: 1 1 520px;
-  min-width: 0;
-  flex-direction: column;
-  gap: 0.35rem;
-}
+/* 多路径标签栏（与按钮行分离，避免长路径错位） */
 .path-tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.35rem;
   min-width: 0;
+  padding: 0.36rem 0.5rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+.path-tags-empty {
+  font-size: 0.78rem;
+  color: var(--text-muted);
 }
 .path-tag {
   display: inline-flex;
@@ -1565,7 +1582,7 @@ th[aria-sort="descending"] .sort-indicator::after {
   padding: 0.16rem 0.3rem 0.16rem 0.5rem;
   border: 1px solid var(--border);
   border-radius: 5px;
-  background: var(--surface-subtle);
+  background: var(--surface);
   font-size: 0.76rem;
 }
 .path-tag-label {
@@ -1591,15 +1608,51 @@ th[aria-sort="descending"] .sort-indicator::after {
   background: var(--err-bg);
   color: var(--err-text);
 }
-.path-add-row {
+
+.warning-banner {
+  margin: 0;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid #f0cfa0;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.warning-banner[hidden] {
+  display: none;
+}
+
+.warning-banner-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-weight: 600;
 }
-.path-add-row input {
-  flex: 1 1 240px;
-  min-width: 120px;
+
+.warning-banner-list {
+  margin: 0.15rem 0 0;
+  padding-inline-start: 1.15rem;
+  font-size: 0.78rem;
+  max-height: 150px;
+  overflow: auto;
+}
+
+.warn-tag {
+  display: inline-block;
+  margin-inline-start: 0.25rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid #f0cfa0;
+  font-size: 0.72rem;
+  font-weight: 600;
 }
 
 /* 顶栏主导航页签 */

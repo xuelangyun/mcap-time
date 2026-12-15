@@ -9,6 +9,7 @@
 - **核心依赖**：
   - `github.com/foxglove/mcap/go/mcap`：MCAP 底层协议支持。
   - `modernc.org/sqlite`：纯 Go SQLite 驱动（驱动名 `"sqlite"`，严禁引入需要 CGO 的 `go-sqlite3`）。
+  - `github.com/xuri/excelize/v2`：纯 Go Excel `.xlsx` 导出与图表生成。
 - **前端**：原生 HTML / CSS / JavaScript（位于 `web/`），通过 `//go:embed web/*` 嵌入可执行文件，无前端构建步骤。
 
 ## 2. 目录结构与模块职责
@@ -20,7 +21,7 @@
   - `discover.go`：目录联动展开，识别父目录下的 `data_original` 与 `fail_data`（自动忽略 `yujian` 等无关目录），支持选 `data_original` 时自动联动同级 `fail_data`。
 - `internal/qcmeta/`：只读解析单条数据目录内的 `.qc_pass`、`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json`、`meta.before-qc.json`、`metadata.yaml`，提取操作时间与任务目录结构。
 - `internal/schedule/`：解析 `人员.txt`（支持默认时段、按日期排班与跨午夜时段），按优先规则匹配采集人员，提供 `StripDriveToRelativePath` 剥离盘符生成相对路径。
-- `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与 UTF-8 BOM CSV 导出。
+- `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
 - `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理及视频流/MP4 播放。
 - `web/`：`index.html`、`style.css`、`app.js`，提供「目录扫描」与「人员时长统计」双页签界面。
@@ -40,11 +41,13 @@
    - 第一优先：优先读取扫描路径所在磁盘根目录的 `人员.txt`（如 `E:\人员.txt`），再顺次检查扫描目录及逐级父目录；若未找到磁盘文件则使用 SQLite 中的 `schedule_rules`（指定日期规则优先于默认规则），匹配该条数据的操作时间（优先取文件夹名前缀 `YYYYMMDD_HHMMSS[_mmm]`，无则回退 MCAP/qc_record）。
    - 第二优先：未命中任何排班时段时，回退提取任务目录名后缀（如 `PRT-544_site_001_op02` -> `op02`）。
    - 第三优先：仍无有效编号时记为 `未分配`。
+   - **排班未覆盖提示**：当已配置排班规则但数据操作时间未落入任何排班时间段（或无法解析操作时间）时，记录 `schedule_warning` 并在扫描页、统计页、明细表及导出 Excel 中提示。
    - `qc_record.json` 中的 `inspector`（质检员账号）单独记录，不替代采集人员。
 
-4. **时长统计唯一口径**
+4. **时长统计唯一口径与 Excel 导出约定**
    - 数据库同时保存主视频 Topic 时长、所有视频 Topic 明细、MCAP 全局采集时长与 `qc_record.json` 时长；
-   - **人员统计看板、汇总接口与 CSV 汇总报表严格仅按 `primary_duration_ns`（主视频 Topic 精确时长）汇总，不提供口径切换**。
+   - **人员统计看板、汇总接口与 Excel 报表严格仅按 `primary_duration_ns`（主视频 Topic 精确时长）汇总，不提供口径切换**。
+   - **Excel 导出规范**（[internal/statsdb/export.go](internal/statsdb/export.go)）：仅导出 `.xlsx`（不导出 CSV），包含「人员汇总」「每日人员统计」「每日时长柱状图」「数据明细」4 个 Sheet；所有日期/时间/时长列必须使用 Excel 原生日期时间与 `[h]:mm:ss` 时长格式；「数据明细」**严禁**包含「相对路径」「来源桶」「时间来源」三列，且「每日时长柱状图」必须保留按采集人员每日合格/不合格时长的柱状图。
 
 5. **数据唯一性与多盘持续累加**
    - 数据文件夹名（`episode_id`）具有全局唯一性，直接作为 `episodes` 表主键执行 Upsert。
@@ -72,9 +75,10 @@
 后续每次重要架构调整、Bug 修复或功能迭代，请同步在本节与 [README.md](README.md) 中补充记录：
 
 - **2026-12-15**：
+  - 升级统计导出与排班提示：移除 CSV 导出，改用 `excelize` 导出 4-Sheet `.xlsx` 报表（支持 Excel 原生日期/时间/`[h]:mm:ss` 时长类型、裁剪「相对路径/来源桶/时间来源」三列，并单独 Sheet 绘制各采集人员每日合格/不合格时长柱状图）；新增排班时段未覆盖检测与前后端告警；移除扫描栏手动输入框并重构多路径标签对齐布局。
   - 新增「人员时长统计与 SQLite 持续入库」完整链路：支持多目录/多硬盘格式化后持续新增统计（以 `episode_id` 唯一去重、保存不含盘符的正斜杠相对路径）、MCAP 缓存复用加速二次扫描、为 SQLite 全部 5 张表及字段补齐 DDL 中文注释。
   - 新增 `data_original` / `fail_data` 自动联动扫描（自动忽略 `yujian` 等无关目录），解析 `.qc_pass`/`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json` 全量信息。
-  - 新增 `人员.txt` 排班解析与数据库排班管理（支持时间段匹配 -> 目录后缀回退 -> 未分配），前端新增双页签、人员下钻、单条全量详情弹窗及 UTF-8 BOM CSV 导出。
+  - 新增 `人员.txt` 排班解析与数据库排班管理（支持时间段匹配 -> 目录后缀回退 -> 未分配），前端新增双页签、人员下钻、单条全量详情弹窗。
 - **2026-12-14**：
   - 优化 MCAP 索引顺序读取与单遍 MP4 采样，支持请求取消感知与有界目录分批扫描以降低内存峰值。
   - 完善浏览器多路径标签编辑器、安全退出按钮与 Ubuntu 独立终端窗口启动支持。

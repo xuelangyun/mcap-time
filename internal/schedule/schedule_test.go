@@ -33,7 +33,7 @@ func TestParseTextAndAssign(t *testing.T) {
 		t.Fatalf("期望归属 op01 (disk_schedule)，实际: %+v", res1)
 	}
 
-	// 验证未命中任何排班时段时回退目录后缀
+	// 验证未命中任何排班时段时回退目录后缀并给出未覆盖提示
 	res2 := AssignOperator(AssignRequest{
 		OperateDate:        "2026-12-09",
 		OperateSecondOfDay: 12*3600 + 30*60,
@@ -41,8 +41,13 @@ func TestParseTextAndAssign(t *testing.T) {
 		DirSuffix:          "op02",
 		DiskRules:          rules,
 	})
-	if res2.OperatorCode != "op02" || res2.Source != SourceDirSuffix {
-		t.Fatalf("期望回退 op02 (dir_suffix)，实际: %+v", res2)
+	if res2.OperatorCode != "op02" || res2.Source != SourceDirSuffix || !res2.Uncovered || !strings.Contains(res2.Warning, "12:30:00") {
+		t.Fatalf("期望回退 op02 并触发未覆盖提示，实际: %+v", res2)
+	}
+
+	// 验证命中排班时段时 Uncovered 为 false
+	if res1.Uncovered || res1.Warning != "" {
+		t.Fatalf("命中排班时段不应产生未覆盖告警: %+v", res1)
 	}
 
 	// 验证指定日期规则优先级高于默认规则

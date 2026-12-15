@@ -24,7 +24,8 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 			COALESCE(SUM(CASE WHEN uploaded = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN uploaded = 1 THEN primary_duration_ns ELSE 0 END), 0),
 			COUNT(DISTINCT CASE WHEN operator_code <> '' THEN operator_code END),
-			COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(task_code, ''), task_dir) <> '' THEN COALESCE(NULLIF(task_code, ''), task_dir) END)
+			COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(task_code, ''), task_dir) <> '' THEN COALESCE(NULLIF(task_code, ''), task_dir) END),
+			COALESCE(SUM(CASE WHEN schedule_warning <> '' THEN 1 ELSE 0 END), 0)
 		FROM episodes
 	` + whereClause
 
@@ -41,6 +42,7 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 		&resp.KPI.UploadedDurationNS,
 		&resp.KPI.OperatorCount,
 		&resp.KPI.TaskCount,
+		&resp.KPI.ScheduleUncoveredCount,
 	); err != nil {
 		return resp, err
 	}
@@ -145,7 +147,7 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 		SELECT
 			episode_id, relative_path, source_bucket, task_dir, task_code, task_name,
 			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded,
-			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, last_seen_at
+			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at
 		FROM episodes
 	`+whereClause+` ORDER BY `+orderExpr+` LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -159,7 +161,7 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 		if err := rows.Scan(
 			&item.EpisodeID, &item.RelativePath, &item.SourceBucket, &item.TaskDir, &item.TaskCode, &item.TaskName,
 			&item.OperateTime, &item.OperateDate, &item.OperatorCode, &item.OperatorSource, &item.ScanStatus, &item.QCStatus, &uploadedInt,
-			&item.PrimaryTopic, &item.PrimaryDurationNS, &item.PrimaryFrameCount, &item.FinFileSize, &item.InspectorUsername, &item.LastSeenAt,
+			&item.PrimaryTopic, &item.PrimaryDurationNS, &item.PrimaryFrameCount, &item.FinFileSize, &item.InspectorUsername, &item.ScheduleWarning, &item.LastSeenAt,
 		); err != nil {
 			return resp, err
 		}
@@ -178,7 +180,7 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 		SELECT
 			episode_id, relative_path, source_bucket, task_dir, task_code, task_name,
 			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded,
-			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, last_seen_at,
+			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at,
 			site_code, dir_operator_suffix, operate_unix_ns, operate_time_source, matched_schedule_rule,
 			scan_error, fin_files_json, primary_fin_file, fin_mtime_ns,
 			global_start_ns, global_end_ns, global_duration_ns, total_messages, video_topic_count,
@@ -199,7 +201,7 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 	`, episodeID).Scan(
 		&d.EpisodeID, &d.RelativePath, &d.SourceBucket, &d.TaskDir, &d.TaskCode, &d.TaskName,
 		&d.OperateTime, &d.OperateDate, &d.OperatorCode, &d.OperatorSource, &d.ScanStatus, &d.QCStatus, &uploadedInt,
-		&d.PrimaryTopic, &d.PrimaryDurationNS, &d.PrimaryFrameCount, &d.FinFileSize, &d.InspectorUsername, &d.LastSeenAt,
+		&d.PrimaryTopic, &d.PrimaryDurationNS, &d.PrimaryFrameCount, &d.FinFileSize, &d.InspectorUsername, &d.ScheduleWarning, &d.LastSeenAt,
 		&d.SiteCode, &d.DirOperatorSuffix, &d.OperateUnixNS, &d.OperateTimeSource, &d.MatchedScheduleRule,
 		&d.ScanError, &d.FinFilesJSON, &d.PrimaryFinFile, &d.FinMtimeNS,
 		&d.GlobalStartNS, &d.GlobalEndNS, &d.GlobalDurationNS, &d.TotalMessages, &d.VideoTopicCount,
@@ -257,6 +259,54 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 		d.VideoTopics = append(d.VideoTopics, vt)
 	}
 	return d, rows.Err()
+}
+
+// QueryDailyOperatorSummary 按采集人员与操作日期二维聚合每天的合格/不合格时长（严格按主视频 Topic 精确时长）
+func (s *Store) QueryDailyOperatorSummary(filter StatsFilter) ([]DailyOperatorRow, error) {
+	whereClause, args := buildFilterWhere(filter)
+	rows, err := s.db.Query(`
+		SELECT
+			operator_code,
+			CASE WHEN operate_date <> '' THEN operate_date ELSE '未知日期' END AS op_date,
+			COUNT(1),
+			COALESCE(SUM(primary_duration_ns), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'pass' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'pass' THEN primary_duration_ns ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'fail' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'fail' THEN primary_duration_ns ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'pending' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN qc_status = 'pending' THEN primary_duration_ns ELSE 0 END), 0)
+		FROM episodes
+	`+whereClause+`
+		GROUP BY operator_code, op_date
+		ORDER BY operator_code ASC, op_date ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make([]DailyOperatorRow, 0, 32)
+	for rows.Next() {
+		var r DailyOperatorRow
+		if err := rows.Scan(
+			&r.OperatorCode,
+			&r.OperateDate,
+			&r.TotalCount,
+			&r.TotalDurationNS,
+			&r.PassCount,
+			&r.PassDurationNS,
+			&r.FailCount,
+			&r.FailDurationNS,
+			&r.PendingCount,
+			&r.PendingDurationNS,
+		); err != nil {
+			return nil, err
+		}
+		r.InspectedPassRate, _ = calcRates(r.PassCount, r.FailCount, r.TotalCount)
+		result = append(result, r)
+	}
+	return result, rows.Err()
 }
 
 func (s *Store) queryFilterOptions() (FilterOptions, error) {
@@ -329,6 +379,9 @@ func buildFilterWhere(filter StatsFilter) (string, []any) {
 		conds = append(conds, "uploaded = 1")
 	case "no":
 		conds = append(conds, "uploaded = 0")
+	}
+	if filter.OnlyUncovered {
+		conds = append(conds, "schedule_warning <> ''")
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + kw + "%"

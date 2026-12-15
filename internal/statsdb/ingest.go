@@ -128,7 +128,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 		INSERT INTO episodes (
 			episode_id, relative_path, source_bucket, task_dir, task_code, site_code, dir_operator_suffix,
 			operate_time, operate_unix_ns, operate_date, operate_time_source,
-			operator_code, operator_source, matched_schedule_rule,
+			operator_code, operator_source, matched_schedule_rule, schedule_warning,
 			scan_status, scan_error, fin_files_json, primary_fin_file, fin_file_size, fin_mtime_ns,
 			primary_topic, primary_duration_ns, primary_frame_count,
 			global_start_ns, global_end_ns, global_duration_ns, total_messages, video_topic_count,
@@ -148,7 +148,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 		) VALUES (
 			?, ?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?,
+			?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?,
 			?, ?, ?, ?, ?,
@@ -180,6 +180,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			operator_code = excluded.operator_code,
 			operator_source = excluded.operator_source,
 			matched_schedule_rule = excluded.matched_schedule_rule,
+			schedule_warning = excluded.schedule_warning,
 			scan_status = excluded.scan_status,
 			scan_error = excluded.scan_error,
 			fin_files_json = excluded.fin_files_json,
@@ -318,7 +319,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 		if _, err := upsertEpisodeStmt.Exec(
 			ep.EpisodeID, ep.RelativePath, ep.SourceBucket, ep.TaskDir, ep.TaskCode, ep.SiteCode, ep.DirOperatorSuffix,
 			ep.OperateTime, ep.OperateUnixNS, ep.OperateDate, ep.OperateTimeSource,
-			ep.OperatorCode, ep.OperatorSource, ep.MatchedScheduleRule,
+			ep.OperatorCode, ep.OperatorSource, ep.MatchedScheduleRule, ep.ScheduleWarning,
 			ep.ScanStatus, ep.ScanError, string(finJSONBytes), ep.PrimaryFinFile, ep.FinFileSize, ep.FinMtimeNS,
 			ep.PrimaryTopic, int64(ep.PrimaryDurationNS), int64(ep.PrimaryFrameCount),
 			int64(ep.GlobalStartNS), int64(ep.GlobalEndNS), int64(ep.GlobalDurationNS), int64(ep.TotalMessages), len(ep.VideoTopics),

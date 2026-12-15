@@ -52,6 +52,8 @@ type MatchResult struct {
 	OperatorCode string // 最终归属人员编号
 	Source       string // 匹配来源（disk_schedule/db_schedule/dir_suffix/unassigned）
 	MatchedRule  string // 命中的排班规则描述快照
+	Uncovered    bool   // 存在排班规则但该条数据的操作时间未落入任何排班时间段
+	Warning      string // 排班时间范围未覆盖提示
 }
 
 // ParseText 解析 人员.txt 文本为结构化排班规则列表，同时返回非致命格式告警
@@ -196,37 +198,83 @@ func LoadDiskSchedule(scanPath string) ([]Rule, string, []string, bool, error) {
 
 // AssignOperator 严格按 排班时段 -> 目录后缀 -> 未分配 的优先级判定采集人员归属
 func AssignOperator(req AssignRequest) MatchResult {
-	if req.HasOperateTime {
-		if len(req.DiskRules) > 0 {
-			if matched, ok := matchRuleSet(req.DiskRules, req.OperateDate, req.OperateSecondOfDay); ok {
-				return MatchResult{
-					OperatorCode: matched.OperatorCode,
-					Source:       SourceDiskSchedule,
-					MatchedRule:  formatMatchedRule(matched),
-				}
-			}
-		} else if len(req.DBRules) > 0 {
-			if matched, ok := matchRuleSet(req.DBRules, req.OperateDate, req.OperateSecondOfDay); ok {
-				return MatchResult{
-					OperatorCode: matched.OperatorCode,
-					Source:       SourceDBSchedule,
-					MatchedRule:  formatMatchedRule(matched),
-				}
+	activeRules := req.DiskRules
+	activeSource := SourceDiskSchedule
+	if len(activeRules) == 0 {
+		activeRules = req.DBRules
+		activeSource = SourceDBSchedule
+	}
+
+	if req.HasOperateTime && len(activeRules) > 0 {
+		if matched, ok := matchRuleSet(activeRules, req.OperateDate, req.OperateSecondOfDay); ok {
+			return MatchResult{
+				OperatorCode: matched.OperatorCode,
+				Source:       activeSource,
+				MatchedRule:  formatMatchedRule(matched),
 			}
 		}
 	}
 
-	if suffix := strings.TrimSpace(req.DirSuffix); suffix != "" {
-		return MatchResult{
+	suffix := strings.TrimSpace(req.DirSuffix)
+	var out MatchResult
+	if suffix != "" {
+		out = MatchResult{
 			OperatorCode: suffix,
 			Source:       SourceDirSuffix,
 		}
+	} else {
+		out = MatchResult{
+			OperatorCode: UnassignedOperator,
+			Source:       SourceUnassigned,
+		}
 	}
 
-	return MatchResult{
-		OperatorCode: UnassignedOperator,
-		Source:       SourceUnassigned,
+	if len(activeRules) > 0 {
+		out.Uncovered = true
+		out.Warning = buildUncoveredWarning(req, activeRules, out)
 	}
+	return out
+}
+
+func buildUncoveredWarning(req AssignRequest, activeRules []Rule, fallback MatchResult) string {
+	fallbackText := "已归属「未分配」"
+	if fallback.Source == SourceDirSuffix {
+		fallbackText = fmt.Sprintf("已回退目录后缀「%s」", fallback.OperatorCode)
+	}
+	if !req.HasOperateTime {
+		return fmt.Sprintf("无法解析文件夹操作时间，未能匹配排班时段；%s", fallbackText)
+	}
+
+	clockText := fmt.Sprintf("%02d:%02d:%02d", req.OperateSecondOfDay/3600, (req.OperateSecondOfDay%3600)/60, req.OperateSecondOfDay%60)
+	dateLabel := req.OperateDate
+	if dateLabel == "" {
+		dateLabel = "未知日期"
+	}
+	summary := summarizeEffectiveRules(activeRules, req.OperateDate)
+	return fmt.Sprintf("操作时间 %s %s 未落入排班范围（%s）；%s", dateLabel, clockText, summary, fallbackText)
+}
+
+func summarizeEffectiveRules(rules []Rule, operateDate string) string {
+	var dateList []string
+	var defaultList []string
+	for _, r := range rules {
+		item := fmt.Sprintf("%s %s-%s", r.OperatorCode, r.StartText, r.EndText)
+		if r.WorkDate != "" {
+			if r.WorkDate == operateDate {
+				dateList = append(dateList, item)
+			}
+			continue
+		}
+		defaultList = append(defaultList, item)
+	}
+	chosen := append(dateList, defaultList...)
+	if len(chosen) > 6 {
+		return strings.Join(chosen[:6], "、") + fmt.Sprintf(" 等共 %d 条", len(chosen))
+	}
+	if len(chosen) == 0 {
+		return "当日无适用时段"
+	}
+	return strings.Join(chosen, "、")
 }
 
 // matchRuleSet 先按具体日期排班匹配，未命中日期排班时再匹配默认排班

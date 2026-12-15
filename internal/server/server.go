@@ -49,11 +49,21 @@ type scanRequest struct {
 	AutoIncludeFail *bool  `json:"autoIncludeFail"` // 选 data_original 时是否联动扫描同级 fail_data（默认 true）
 }
 
+// scheduleWarningItem 描述操作时间未落入排班范围的单条提醒摘要
+type scheduleWarningItem struct {
+	EpisodeID    string `json:"episodeId"`    // 文件夹名
+	OperateTime  string `json:"operateTime"`  // 解析到的操作时间
+	OperatorCode string `json:"operatorCode"` // 回退或最终归属人员
+	Warning      string `json:"warning"`      // 具体未覆盖原因与提示
+}
+
 // scanAPIResponse 兼容 ScanResult 字段并附加本次入库汇总与排班来源
 type scanAPIResponse struct {
 	scanner.ScanResult
-	IngestSummary *statsdb.IngestSummary `json:"ingestSummary,omitempty"` // 本次入库结果汇总
-	ScheduleInfo  string                 `json:"scheduleInfo,omitempty"`  // 本次使用的排班来源说明
+	IngestSummary          *statsdb.IngestSummary `json:"ingestSummary,omitempty"`          // 本次入库结果汇总
+	ScheduleInfo           string                 `json:"scheduleInfo,omitempty"`           // 本次使用的排班来源说明
+	ScheduleUncoveredCount int                    `json:"scheduleUncoveredCount,omitempty"` // 未落入排班时间范围的条数
+	ScheduleWarnings       []scheduleWarningItem  `json:"scheduleWarnings,omitempty"`       // 未落入排班范围的明细摘要（最多 50 条）
 }
 
 // errorResponse 描述统一错误响应结构体
@@ -263,6 +273,19 @@ func NewHandler(cfg Config) (http.Handler, error) {
 					item.OperatorCode = match.OperatorCode
 					item.OperatorSource = match.Source
 					item.MatchedScheduleRule = match.MatchedRule
+					item.ScheduleUncovered = match.Uncovered
+					item.ScheduleWarning = match.Warning
+					if match.Uncovered {
+						combined.ScheduleUncoveredCount++
+						if len(combined.ScheduleWarnings) < 50 {
+							combined.ScheduleWarnings = append(combined.ScheduleWarnings, scheduleWarningItem{
+								EpisodeID:    item.Name,
+								OperateTime:  item.OperateTime,
+								OperatorCode: item.OperatorCode,
+								Warning:      match.Warning,
+							})
+						}
+					}
 
 					if saveToDB {
 						relPath := schedule.StripDriveToRelativePath(item.Path)

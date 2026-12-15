@@ -83,6 +83,8 @@ type ItemResult struct {
 	OperatorCode        string                `json:"operatorCode,omitempty"`        // 归属采集人员编号
 	OperatorSource      string                `json:"operatorSource,omitempty"`      // 归属来源
 	MatchedScheduleRule string                `json:"matchedScheduleRule,omitempty"` // 命中的排班规则快照
+	ScheduleUncovered   bool                  `json:"scheduleUncovered,omitempty"`   // 排班时段未覆盖标记
+	ScheduleWarning     string                `json:"scheduleWarning,omitempty"`     // 排班时段未覆盖提示
 	QCInfo              *qcmeta.EpisodeQCInfo `json:"qcInfo,omitempty"`              // 质检状态、元数据与上传回执
 }
 

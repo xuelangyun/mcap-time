@@ -29,32 +29,26 @@
     <section class="toolbar-card" aria-label="扫描与筛选控制">
       <search>
         <form id="scanForm" class="scan-form">
-          <label for="pathInput" class="inline-label">目录路径</label>
-          <div class="path-editor">
-            <div id="pathTags" class="path-tags" aria-label="已添加的目录路径"></div>
-            <div class="path-add-row">
-              <input
-                id="pathInput"
-                name="path"
-                type="text"
-                placeholder="输入目录路径，或点击浏览目录添加"
-                autocomplete="off"
-                spellcheck="false"
-              >
-              <button type="button" id="addPathBtn" class="btn btn-secondary">添加</button>
-              <button type="button" id="browseBtn" class="btn btn-secondary">浏览目录</button>
+          <div class="scan-toolbar-row">
+            <div class="scan-toolbar-left">
+              <span class="inline-label">目录路径</span>
+              <button type="button" id="browseBtn" class="btn btn-secondary">选择目录</button>
+              <button type="button" id="clearPathsBtn" class="btn btn-ghost btn-sm" hidden>清空</button>
+            </div>
+            <div class="scan-toolbar-right">
+              <label class="scan-option" title="选中 data_original 或其下任务目录时，自动联动扫描同级 fail_data">
+                <input type="checkbox" id="autoFailToggle" checked>
+                <span>联动 fail_data</span>
+              </label>
+              <label class="scan-option" title="扫描完成后自动将明细及质检状态增量写入 SQLite 数据库">
+                <input type="checkbox" id="saveToDbToggle" checked>
+                <span>同步入库</span>
+              </label>
+              <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
+              <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
             </div>
           </div>
-          <label class="scan-option" title="选中 data_original 或其下任务目录时，自动联动扫描同级 fail_data">
-            <input type="checkbox" id="autoFailToggle" checked>
-            <span>联动 fail_data</span>
-          </label>
-          <label class="scan-option" title="扫描完成后自动将明细及质检状态增量写入 SQLite 数据库">
-            <input type="checkbox" id="saveToDbToggle" checked>
-            <span>同步入库</span>
-          </label>
-          <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
-          <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
+          <div id="pathTags" class="path-tags" aria-label="已选择的目录路径"></div>
         </form>
       </search>
 
@@ -67,6 +61,7 @@
 
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
       <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>
+      <div class="warning-banner" id="scheduleWarningBanner" role="status" hidden></div>
     </section>
 
     <section class="summary-bar" id="summarySection" aria-label="汇总统计指标" hidden>
@@ -134,8 +129,7 @@
           </div>
           <div class="stats-actions-right">
             <span class="db-path-note mono" id="dbPathNote" title="SQLite 存储路径"></span>
-            <button type="button" id="exportOperatorsCsvBtn" class="btn btn-secondary btn-sm">导出人员 CSV</button>
-            <button type="button" id="exportEpisodesCsvBtn" class="btn btn-secondary btn-sm">导出明细 CSV</button>
+            <button type="button" id="exportExcelBtn" class="btn btn-primary btn-sm">导出 Excel</button>
           </div>
         </div>
 
@@ -188,6 +182,7 @@
         </form>
         <p class="error-banner" id="statsErrorBanner" role="alert" hidden></p>
         <p class="status-notice" id="statsNoticeBanner" aria-live="polite" hidden></p>
+        <div class="warning-banner" id="statsScheduleWarnBanner" role="status" hidden></div>
       </section>
 
       <section class="stats-kpi-grid" aria-label="人员汇总指标（按主视频 Topic 精确时长）">

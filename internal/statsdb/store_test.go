@@ -1,10 +1,13 @@
 package statsdb
 
 import (
+	"archive/zip"
 	"bytes"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xuri/excelize/v2"
 
 	"mcap-time/internal/mcap"
 	"mcap-time/internal/qcmeta"
@@ -44,7 +47,8 @@ func TestStoreIngestCacheQueryAndExport(t *testing.T) {
 		OperateDate:       "2026-12-09",
 		OperateTimeSource: "folder_name",
 		OperatorCode:      "op01",
-		OperatorSource:    "disk_schedule",
+		OperatorSource:    "dir_suffix",
+		ScheduleWarning:   "操作时间 2026-12-09 09:57:41 未落入排班范围",
 		ScanStatus:        "ok",
 		FinFiles:          []string{"a.FIN.mcap"},
 		PrimaryFinFile:    "a.FIN.mcap",
@@ -82,7 +86,8 @@ func TestStoreIngestCacheQueryAndExport(t *testing.T) {
 		OperateDate:       "2026-12-09",
 		OperateTimeSource: "folder_name",
 		OperatorCode:      "op01",
-		OperatorSource:    "disk_schedule",
+		OperatorSource:    "dir_suffix",
+		ScheduleWarning:   "操作时间 2026-12-09 09:57:41 未落入排班范围",
 		ScanStatus:        "ok",
 		FinFiles:          []string{"b.FIN.mcap"},
 		PrimaryFinFile:    "b.FIN.mcap",
@@ -158,21 +163,62 @@ func TestStoreIngestCacheQueryAndExport(t *testing.T) {
 		t.Fatalf("详情查询失败: %+v, err=%v", detail, err)
 	}
 
-	// 7. CSV 导出校验 BOM 与关键文本
-	var buf bytes.Buffer
-	if err := store.WriteOperatorsCSV(&buf, StatsFilter{}); err != nil {
-		t.Fatalf("导出人员 CSV 失败: %v", err)
+	// 7. Excel 导出校验 4 个 Sheet、原生时间/时长类型、字段裁剪与柱状图
+	var xlsxBuf bytes.Buffer
+	if err := store.WriteStatsExcel(&xlsxBuf, StatsFilter{}); err != nil {
+		t.Fatalf("导出 Excel 失败: %v", err)
 	}
-	if !bytes.HasPrefix(buf.Bytes(), utf8BOM) || !strings.Contains(buf.String(), "op01") || !strings.Contains(buf.String(), "60.000") {
-		t.Fatalf("人员 CSV 内容异常: %q", buf.String())
+	rawXlsx := xlsxBuf.Bytes()
+	xf, err := excelize.OpenReader(bytes.NewReader(rawXlsx))
+	if err != nil {
+		t.Fatalf("解析导出的 Excel 失败: %v", err)
+	}
+	defer func() { _ = xf.Close() }()
+
+	sheets := xf.GetSheetList()
+	if len(sheets) != 4 || sheets[0] != sheetOperators || sheets[1] != sheetDaily || sheets[2] != sheetCharts || sheets[3] != sheetEpisodes {
+		t.Fatalf("Excel Sheet 列表异常: %v", sheets)
 	}
 
-	var epBuf bytes.Buffer
-	if err := store.WriteEpisodesCSV(&epBuf, StatsFilter{}); err != nil {
-		t.Fatalf("导出明细 CSV 失败: %v", err)
+	detailRows, err := xf.GetRows(sheetEpisodes)
+	if err != nil || len(detailRows) < 3 {
+		t.Fatalf("读取数据明细 Sheet 失败: len=%d, err=%v", len(detailRows), err)
 	}
-	if !bytes.HasPrefix(epBuf.Bytes(), utf8BOM) || !strings.Contains(epBuf.String(), ep1.EpisodeID) {
-		t.Fatalf("明细 CSV 内容异常")
+	headerLine := strings.Join(detailRows[0], "|")
+	for _, forbidden := range []string{"相对路径", "来源桶", "时间来源"} {
+		if strings.Contains(headerLine, forbidden) {
+			t.Fatalf("导出表头不应包含 %q: %s", forbidden, headerLine)
+		}
+	}
+	if !strings.Contains(headerLine, "排班提醒") {
+		t.Fatalf("导出表头应包含排班提醒: %s", headerLine)
+	}
+
+	// 验证原生日期与时间显示无时区偏移
+	opTimeVal, err := xf.GetCellValue(sheetEpisodes, "F2")
+	if err != nil || opTimeVal != "2026-12-09 09:57:41" {
+		t.Fatalf("操作时间 Excel 原生显示异常: got=%q, err=%v", opTimeVal, err)
+	}
+	opDateVal, err := xf.GetCellValue(sheetEpisodes, "G2")
+	if err != nil || opDateVal != "2026-12-09" {
+		t.Fatalf("操作日期 Excel 原生显示异常: got=%q, err=%v", opDateVal, err)
+	}
+	durVal, err := xf.GetCellValue(sheetEpisodes, "Q2")
+	if err != nil || durVal != "0:00:30" {
+		t.Fatalf("主视频时长 Excel 原生格式异常: got=%q, err=%v", durVal, err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rawXlsx), int64(len(rawXlsx)))
+	if err != nil {
+		t.Fatalf("打开 xlsx zip 失败: %v", err)
+	}
+	chartFiles := 0
+	for _, zf := range zr.File {
+		if strings.HasPrefix(zf.Name, "xl/charts/chart") && strings.HasSuffix(zf.Name, ".xml") {
+			chartFiles++
+		}
+	}
+	if chartFiles < 2 {
+		t.Fatalf("柱状图 Sheet 应包含总览及人员柱状图 XML，实际数量=%d", chartFiles)
 	}
 }
 

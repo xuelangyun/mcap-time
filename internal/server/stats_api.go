@@ -206,28 +206,15 @@ func registerStatsRoutes(mux *http.ServeMux, store *statsdb.Store) {
 		writeJSON(w, http.StatusOK, scheduleImportResponse{Rules: saved})
 	})
 
-	mux.HandleFunc("GET /api/stats/export/operators.csv", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/stats/export/report.xlsx", func(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "统计数据库未启用"})
 			return
 		}
-		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="operators-duration-summary.csv"`)
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+		w.Header().Set("Content-Disposition", `attachment; filename="mcap-duration-report.xlsx"`)
 		w.Header().Set("Cache-Control", "no-store")
-		if err := store.WriteOperatorsCSV(w, parseStatsFilter(r)); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	})
-
-	mux.HandleFunc("GET /api/stats/export/episodes.csv", func(w http.ResponseWriter, r *http.Request) {
-		if store == nil {
-			writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "统计数据库未启用"})
-			return
-		}
-		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="episodes-duration-detail.csv"`)
-		w.Header().Set("Cache-Control", "no-store")
-		if err := store.WriteEpisodesCSV(w, parseStatsFilter(r)); err != nil {
+		if err := store.WriteStatsExcel(w, parseStatsFilter(r)); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
@@ -235,14 +222,16 @@ func registerStatsRoutes(mux *http.ServeMux, store *statsdb.Store) {
 
 func parseStatsFilter(r *http.Request) statsdb.StatsFilter {
 	q := r.URL.Query()
+	uncoveredRaw := strings.TrimSpace(q.Get("onlyUncovered"))
 	return statsdb.StatsFilter{
-		DateFrom:     strings.TrimSpace(q.Get("dateFrom")),
-		DateTo:       strings.TrimSpace(q.Get("dateTo")),
-		OperatorCode: strings.TrimSpace(q.Get("operatorCode")),
-		TaskCode:     strings.TrimSpace(q.Get("taskCode")),
-		QCStatus:     strings.TrimSpace(q.Get("qcStatus")),
-		Uploaded:     strings.TrimSpace(q.Get("uploaded")),
-		Keyword:      strings.TrimSpace(q.Get("keyword")),
+		DateFrom:      strings.TrimSpace(q.Get("dateFrom")),
+		DateTo:        strings.TrimSpace(q.Get("dateTo")),
+		OperatorCode:  strings.TrimSpace(q.Get("operatorCode")),
+		TaskCode:      strings.TrimSpace(q.Get("taskCode")),
+		QCStatus:      strings.TrimSpace(q.Get("qcStatus")),
+		Uploaded:      strings.TrimSpace(q.Get("uploaded")),
+		Keyword:       strings.TrimSpace(q.Get("keyword")),
+		OnlyUncovered: uncoveredRaw == "1" || strings.EqualFold(uncoveredRaw, "true"),
 	}
 }
 
@@ -288,6 +277,7 @@ func toIngestRecord(item scanner.ItemResult, relPath string) statsdb.EpisodeInge
 		OperatorCode:        item.OperatorCode,
 		OperatorSource:      item.OperatorSource,
 		MatchedScheduleRule: item.MatchedScheduleRule,
+		ScheduleWarning:     item.ScheduleWarning,
 		ScanStatus:          item.Status,
 		ScanError:           item.ErrorMessage,
 		FinFiles:            item.FinFiles,

@@ -54,7 +54,8 @@
       taskCode: "",
       qcStatus: "",
       uploaded: "",
-      keyword: ""
+      keyword: "",
+      onlyUncovered: false
     },
     statsPage: 1,
     statsPageSize: 50,
@@ -74,9 +75,8 @@
     shutdownConfirmBtn: document.getElementById("shutdownConfirmBtn"),
     shutdownOverlay: document.getElementById("shutdownOverlay"),
     scanForm: document.getElementById("scanForm"),
-    pathInput: document.getElementById("pathInput"),
     pathTags: document.getElementById("pathTags"),
-    addPathBtn: document.getElementById("addPathBtn"),
+    clearPathsBtn: document.getElementById("clearPathsBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
     controlsRow: document.getElementById("controlsRow"),
@@ -92,6 +92,7 @@
     countErr: document.getElementById("countErr"),
     errorBanner: document.getElementById("errorBanner"),
     statusNotice: document.getElementById("statusNotice"),
+    scheduleWarningBanner: document.getElementById("scheduleWarningBanner"),
     summarySection: document.getElementById("summarySection"),
     sumDurationMain: document.getElementById("sumDurationMain"),
     sumDurationSub: document.getElementById("sumDurationSub"),
@@ -139,8 +140,7 @@
     openScheduleBtn: document.getElementById("openScheduleBtn"),
     refreshStatsBtn: document.getElementById("refreshStatsBtn"),
     dbPathNote: document.getElementById("dbPathNote"),
-    exportOperatorsCsvBtn: document.getElementById("exportOperatorsCsvBtn"),
-    exportEpisodesCsvBtn: document.getElementById("exportEpisodesCsvBtn"),
+    exportExcelBtn: document.getElementById("exportExcelBtn"),
     statsFilterForm: document.getElementById("statsFilterForm"),
     statsDateFrom: document.getElementById("statsDateFrom"),
     statsDateTo: document.getElementById("statsDateTo"),
@@ -152,6 +152,7 @@
     statsResetFilterBtn: document.getElementById("statsResetFilterBtn"),
     statsErrorBanner: document.getElementById("statsErrorBanner"),
     statsNoticeBanner: document.getElementById("statsNoticeBanner"),
+    statsScheduleWarnBanner: document.getElementById("statsScheduleWarnBanner"),
     kpiTotalDuration: document.getElementById("kpiTotalDuration"),
     kpiTotalSub: document.getElementById("kpiTotalSub"),
     kpiPassDuration: document.getElementById("kpiPassDuration"),
@@ -212,10 +213,13 @@
           state.paths = splitPaths(cfg.defaultRoot);
           renderPathTags();
           await runScan();
+        } else {
+          renderPathTags();
         }
       }
     } catch (_) {
       el.envBadge.textContent = "已连接";
+      renderPathTags();
     }
   }
 
@@ -234,7 +238,6 @@
 
     el.scanForm.addEventListener("submit", async (evt) => {
       evt.preventDefault();
-      addPendingPath();
       await runScan();
     });
 
@@ -287,25 +290,22 @@
       });
     }
 
-    el.addPathBtn.addEventListener("click", addPendingPath);
+    el.clearPathsBtn.addEventListener("click", () => {
+      state.paths = [];
+      renderPathTags();
+    });
     el.pathTags.addEventListener("click", (evt) => {
       const removeBtn = evt.target.closest("[data-remove-path]");
       if (!removeBtn) return;
       state.paths.splice(Number(removeBtn.dataset.removePath), 1);
       renderPathTags();
     });
-    el.pathInput.addEventListener("keydown", (evt) => {
-      if (evt.key === "Enter") {
-        evt.preventDefault();
-        addPendingPath();
-      }
-    });
 
     el.browseBtn.addEventListener("click", async () => {
       state.dirBrowsePurpose = "scan";
       el.dirConfirmBtn.textContent = "选择当前目录并添加";
       el.dirDialog.showModal();
-      const startPath = el.pathInput.value.trim() || state.paths[state.paths.length - 1] || "";
+      const startPath = state.paths[state.paths.length - 1] || "";
       await loadDirectory(startPath, true);
     });
 
@@ -397,18 +397,18 @@
     }
     state.paths.push(normalized);
     renderPathTags();
-    el.pathInput.value = "";
-  }
-
-  function addPendingPath() {
-    const pending = splitPaths(el.pathInput.value);
-    if (!pending.length) return;
-    pending.forEach(addPath);
-    el.pathInput.value = "";
   }
 
   function renderPathTags() {
     el.pathTags.replaceChildren();
+    el.clearPathsBtn.hidden = state.paths.length === 0;
+    if (state.paths.length === 0) {
+      const placeholder = document.createElement("span");
+      placeholder.className = "path-tags-empty";
+      placeholder.textContent = "尚未选择目录，请点击上方「选择目录」添加（支持多次添加多个目录）";
+      el.pathTags.appendChild(placeholder);
+      return;
+    }
     state.paths.forEach((path, index) => {
       const tag = document.createElement("span");
       tag.className = "path-tag";
@@ -430,12 +430,13 @@
   async function runScan() {
     const path = state.paths.join(";");
     if (!state.paths.length) {
-      showError("请先添加至少一个目录路径。");
+      showError("请先点击「选择目录」添加至少一个目录路径。");
       return;
     }
 
     showError("");
     showNotice("");
+    renderScanScheduleWarnings(0, []);
     el.scanBtn.disabled = true;
     el.scanBtn.textContent = "扫描中...";
     el.browseBtn.disabled = true;
@@ -472,6 +473,7 @@
 
       populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
+      renderScanScheduleWarnings(data.scheduleUncoveredCount || 0, data.scheduleWarnings || []);
 
       if (data.ingestSummary) {
         const s = data.ingestSummary;
@@ -941,6 +943,13 @@
         opTag.title = `归属来源: ${OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-"}`;
         statusCell.appendChild(opTag);
       }
+      if (item.scheduleUncovered) {
+        const warnTag = document.createElement("span");
+        warnTag.className = "warn-tag";
+        warnTag.textContent = "超排班时段";
+        warnTag.title = item.scheduleWarning || "操作时间未落入排班时间范围";
+        statusCell.appendChild(warnTag);
+      }
 
       const durationCell = createTableCell(row, "时长", "tabular mono duration-cell");
       durationCell.dataset.value = String(metric.hasTopic ? metric.durationNs : -1);
@@ -1383,7 +1392,8 @@
         taskCode: "",
         qcStatus: "",
         uploaded: "",
-        keyword: ""
+        keyword: "",
+        onlyUncovered: false
       };
       syncInputsFromFilter();
       state.statsPage = 1;
@@ -1420,14 +1430,9 @@
       }
     });
 
-    el.exportOperatorsCsvBtn.addEventListener("click", () => {
+    el.exportExcelBtn.addEventListener("click", () => {
       syncFilterFromInputs();
-      window.location.href = `/api/stats/export/operators.csv?${buildFilterQuery()}`;
-    });
-
-    el.exportEpisodesCsvBtn.addEventListener("click", () => {
-      syncFilterFromInputs();
-      window.location.href = `/api/stats/export/episodes.csv?${buildFilterQuery()}`;
+      window.location.href = `/api/stats/export/report.xlsx?${buildFilterQuery()}`;
     });
 
     el.importScheduleFileBtn.addEventListener("click", () => importSchedule({ filePath: el.scheduleFilePathInput.value.trim() }));
@@ -1533,7 +1538,66 @@
     if (f.qcStatus) params.set("qcStatus", f.qcStatus);
     if (f.uploaded) params.set("uploaded", f.uploaded);
     if (f.keyword) params.set("keyword", f.keyword);
+    if (f.onlyUncovered) params.set("onlyUncovered", "1");
     return params.toString();
+  }
+
+  function renderScanScheduleWarnings(count, warnings) {
+    el.scheduleWarningBanner.replaceChildren();
+    if (!count || count <= 0) {
+      el.scheduleWarningBanner.hidden = true;
+      return;
+    }
+    el.scheduleWarningBanner.hidden = false;
+
+    const head = document.createElement("div");
+    head.className = "warning-banner-head";
+    const msg = document.createElement("span");
+    msg.textContent = `排班时间范围提醒：本次扫描有 ${count} 条数据的文件夹时间未落入排班工作时间段，已按目录后缀回退或归属「未分配」。`;
+    head.appendChild(msg);
+    el.scheduleWarningBanner.appendChild(head);
+
+    if (Array.isArray(warnings) && warnings.length > 0) {
+      const det = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.textContent = `查看未覆盖明细（显示前 ${warnings.length} 条）`;
+      const ul = document.createElement("ul");
+      ul.className = "warning-banner-list mono";
+      for (const w of warnings) {
+        const li = document.createElement("li");
+        li.textContent = `${w.episodeId} -> ${w.warning}`;
+        ul.appendChild(li);
+      }
+      det.append(sum, ul);
+      el.scheduleWarningBanner.appendChild(det);
+    }
+  }
+
+  function renderStatsScheduleBanner(uncoveredCount) {
+    el.statsScheduleWarnBanner.replaceChildren();
+    if (!uncoveredCount && !state.statsFilter.onlyUncovered) {
+      el.statsScheduleWarnBanner.hidden = true;
+      return;
+    }
+    el.statsScheduleWarnBanner.hidden = false;
+
+    const head = document.createElement("div");
+    head.className = "warning-banner-head";
+    const msg = document.createElement("span");
+    msg.textContent = uncoveredCount > 0
+      ? `排班范围提示：当前筛选范围内共有 ${uncoveredCount} 条数据的操作时间未落入排班时间段（已在明细及导出 Excel 的「排班提醒」列标注）。`
+      : "当前仅查看未落入排班时间段的记录。";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn btn-secondary btn-sm";
+    toggleBtn.textContent = state.statsFilter.onlyUncovered ? "显示全部记录" : "仅看超排班记录";
+    toggleBtn.addEventListener("click", () => {
+      state.statsFilter.onlyUncovered = !state.statsFilter.onlyUncovered;
+      state.statsPage = 1;
+      loadStatsDashboard();
+    });
+    head.append(msg, toggleBtn);
+    el.statsScheduleWarnBanner.appendChild(head);
   }
 
   async function loadStatsDashboard() {
@@ -1564,6 +1628,7 @@
 
       populateFilterSelects(data.options || {});
       renderOperatorsTable(data.operators || []);
+      renderStatsScheduleBanner(kpi.scheduleUncoveredCount || 0);
       el.clearOperatorDrillBtn.hidden = !state.statsFilter.operatorCode;
     } catch (err) {
       showStatsError(err.message || "加载汇总数据失败");
@@ -1742,6 +1807,13 @@
       srcTag.className = "source-tag";
       srcTag.textContent = OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-";
       opCell.appendChild(srcTag);
+      if (item.scheduleWarning) {
+        const warnTag = document.createElement("span");
+        warnTag.className = "warn-tag";
+        warnTag.textContent = "超排班";
+        warnTag.title = item.scheduleWarning;
+        opCell.appendChild(warnTag);
+      }
 
       const qcCell = createTableCell(tr, "质检与上传");
       const qcBadge = document.createElement("span");
@@ -1834,6 +1906,7 @@
       ["数据唯一 ID", d.episodeId],
       ["采集人员", `${d.operatorCode || "未分配"} (${OP_SOURCE_LABELS[d.operatorSource] || d.operatorSource || "-"})`],
       ["命中排班规则", d.matchedScheduleRule],
+      ["排班提醒", d.scheduleWarning],
       ["目录后缀人员", d.dirOperatorSuffix],
       ["操作时间", `${d.operateTime || "-"} (${d.operateTimeSource || "-"})`],
       ["任务目录 / 任务号", `${d.taskDir || "-"} / ${d.taskCode || "-"}`],

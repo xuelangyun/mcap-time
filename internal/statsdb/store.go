@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS episodes (
   operator_code TEXT NOT NULL DEFAULT '',     -- 最终归属采集人员编号（如 op01/未分配）
   operator_source TEXT NOT NULL DEFAULT '',   -- 人员归属来源（disk_schedule/db_schedule/dir_suffix/unassigned）
   matched_schedule_rule TEXT NOT NULL DEFAULT '', -- 命中的排班规则描述快照
+  schedule_warning TEXT NOT NULL DEFAULT '',  -- 排班时间范围未覆盖告警提示
   scan_status TEXT NOT NULL DEFAULT '',       -- MCAP 扫描状态（ok/missing_fin/multi_fin/invalid_mcap/no_video_topic）
   scan_error TEXT NOT NULL DEFAULT '',        -- MCAP 扫描异常说明
   fin_files_json TEXT NOT NULL DEFAULT '[]',  -- 目录内 FIN.mcap 文件名列表（JSON 数组）
@@ -216,6 +217,7 @@ type EpisodeIngestRecord struct {
 	OperatorCode        string               // 归属采集人员编号
 	OperatorSource      string               // 归属来源
 	MatchedScheduleRule string               // 命中的排班规则描述
+	ScheduleWarning     string               // 排班时间范围未覆盖提示
 	ScanStatus          string               // MCAP 扫描状态
 	ScanError           string               // 扫描异常说明
 	FinFiles            []string             // FIN.mcap 文件名列表
@@ -255,13 +257,14 @@ type IngestSummary struct {
 
 // StatsFilter 描述人员时长统计与明细查询的通用筛选参数
 type StatsFilter struct {
-	DateFrom     string // 起始操作日期（YYYY-MM-DD）
-	DateTo       string // 结束操作日期（YYYY-MM-DD）
-	OperatorCode string // 采集人员编号
-	TaskCode     string // 标准任务号或任务目录关键字
-	QCStatus     string // 质检状态（pass/fail/pending）
-	Uploaded     string // 上传状态（all/yes/no）
-	Keyword      string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username）
+	DateFrom      string // 起始操作日期（YYYY-MM-DD）
+	DateTo        string // 结束操作日期（YYYY-MM-DD）
+	OperatorCode  string // 采集人员编号
+	TaskCode      string // 标准任务号或任务目录关键字
+	QCStatus      string // 质检状态（pass/fail/pending）
+	Uploaded      string // 上传状态（all/yes/no）
+	Keyword       string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username）
+	OnlyUncovered bool   // 仅筛选未落入排班时间段的数据
 }
 
 // EpisodeListFilter 描述分页查询单条数据明细的具名参数
@@ -285,10 +288,26 @@ type OverviewKPI struct {
 	PendingDurationNS  int64   `json:"pendingDurationNs"`  // 待质检主视频时长（纳秒）
 	UploadedCount      int     `json:"uploadedCount"`      // 已上传条数
 	UploadedDurationNS int64   `json:"uploadedDurationNs"` // 已上传主视频时长（纳秒）
-	InspectedPassRate  float64 `json:"inspectedPassRate"`  // 已质检合格率（pass/(pass+fail)，0~100）
-	TotalPassRatio     float64 `json:"totalPassRatio"`     // 总条目合格占比（pass/total，0~100）
-	OperatorCount      int     `json:"operatorCount"`      // 涉及采集人员数量
-	TaskCount          int     `json:"taskCount"`          // 涉及任务数量
+	InspectedPassRate      float64 `json:"inspectedPassRate"`      // 已质检合格率（pass/(pass+fail)，0~100）
+	TotalPassRatio         float64 `json:"totalPassRatio"`         // 总条目合格占比（pass/total，0~100）
+	OperatorCount          int     `json:"operatorCount"`          // 涉及采集人员数量
+	TaskCount              int     `json:"taskCount"`              // 涉及任务数量
+	ScheduleUncoveredCount int     `json:"scheduleUncoveredCount"` // 操作时间未落入排班范围的数据条数
+}
+
+// DailyOperatorRow 描述按采集人员与日期二维聚合的统计行
+type DailyOperatorRow struct {
+	OperatorCode      string  `json:"operatorCode"`      // 采集人员编号
+	OperateDate       string  `json:"operateDate"`       // 操作日期（YYYY-MM-DD）
+	TotalCount        int     `json:"totalCount"`        // 当日总条数
+	TotalDurationNS   int64   `json:"totalDurationNs"`   // 当日总主视频时长（纳秒）
+	PassCount         int     `json:"passCount"`         // 当日合格条数
+	PassDurationNS    int64   `json:"passDurationNs"`    // 当日合格主视频时长（纳秒）
+	FailCount         int     `json:"failCount"`         // 当日不合格条数
+	FailDurationNS    int64   `json:"failDurationNs"`    // 当日不合格主视频时长（纳秒）
+	PendingCount      int     `json:"pendingCount"`      // 当日待质检条数
+	PendingDurationNS int64   `json:"pendingDurationNs"` // 当日待质检主视频时长（纳秒）
+	InspectedPassRate float64 `json:"inspectedPassRate"` // 当日已质检合格率（0~100）
 }
 
 // OperatorSummaryRow 描述按采集人员聚合的统计行（仅按主视频 Topic 精确时长）
@@ -343,6 +362,7 @@ type EpisodeListItem struct {
 	PrimaryFrameCount int64  `json:"primaryFrameCount"` // 主视频帧数
 	FinFileSize       int64  `json:"finFileSize"`       // FIN.mcap 大小
 	InspectorUsername string `json:"inspectorUsername"` // 质检员账号
+	ScheduleWarning   string `json:"scheduleWarning"`   // 排班时间范围未覆盖告警
 	LastSeenAt        string `json:"lastSeenAt"`        // 最近入库时间
 }
 
@@ -477,8 +497,43 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("初始化数据库表结构失败: %w", err)
 	}
+	if err := ensureEpisodeColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("升级数据库表结构失败: %w", err)
+	}
 
 	return &Store{db: db, dbPath: cleanPath}, nil
+}
+
+// ensureEpisodeColumns 幂等补齐已有数据库中可能缺失的新列
+func ensureEpisodeColumns(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(episodes)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	hasScheduleWarning := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			return scanErr
+		}
+		if name == "schedule_warning" {
+			hasScheduleWarning = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasScheduleWarning {
+		if _, execErr := db.Exec(`ALTER TABLE episodes ADD COLUMN schedule_warning TEXT NOT NULL DEFAULT ''`); execErr != nil {
+			return execErr
+		}
+	}
+	return nil
 }
 
 // Close 关闭底层 SQLite 连接

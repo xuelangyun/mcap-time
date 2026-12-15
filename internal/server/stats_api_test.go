@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/xuri/excelize/v2"
+
 	"mcap-time/internal/statsdb"
 )
 
@@ -99,8 +101,9 @@ func writeTestMcap(t *testing.T, path string, startNS uint64, endNS uint64, fram
 func TestStatsAPIEndToEnd(t *testing.T) {
 	base := t.TempDir()
 	epPass := filepath.Join(base, "data_original", "PRT-544_site_001_op02", "20261209_095538_942_ep1")
+	epUncovered := filepath.Join(base, "data_original", "PRT-544_site_001_op02", "20261209_123000_000_ep3")
 	epFail := filepath.Join(base, "fail_data", "PRT-544_site_001_op02", "20261209_140000_000_ep2")
-	for _, p := range []string{epPass, epFail} {
+	for _, p := range []string{epPass, epUncovered, epFail} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -110,6 +113,10 @@ func TestStatsAPIEndToEnd(t *testing.T) {
 	}
 	writeTestMcap(t, filepath.Join(epPass, "R1.FIN.mcap"), 1_000_000_000, 11_000_000_000, 300)
 	if err := os.WriteFile(filepath.Join(epPass, ".qc_pass"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestMcap(t, filepath.Join(epUncovered, "R3.FIN.mcap"), 1_000_000_000, 3_000_000_000, 60)
+	if err := os.WriteFile(filepath.Join(epUncovered, ".qc_pass"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeTestMcap(t, filepath.Join(epFail, "R2.FIN.mcap"), 1_000_000_000, 6_000_000_000, 150)
@@ -146,8 +153,11 @@ func TestStatsAPIEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(scanRec.Body.Bytes(), &scanResp); err != nil {
 		t.Fatal(err)
 	}
-	if scanResp.IngestSummary == nil || scanResp.IngestSummary.InsertedCount != 2 {
+	if scanResp.IngestSummary == nil || scanResp.IngestSummary.InsertedCount != 3 {
 		t.Fatalf("入库汇总异常: %+v", scanResp.IngestSummary)
+	}
+	if scanResp.ScheduleUncoveredCount != 1 || len(scanResp.ScheduleWarnings) != 1 {
+		t.Fatalf("应返回 1 条排班未覆盖告警，实际: count=%d, warnings=%+v", scanResp.ScheduleUncoveredCount, scanResp.ScheduleWarnings)
 	}
 
 	// 2. 查询 /api/stats/summary
@@ -160,7 +170,7 @@ func TestStatsAPIEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(sumRec.Body.Bytes(), &sumResp); err != nil {
 		t.Fatal(err)
 	}
-	if sumResp.KPI.TotalCount != 2 || sumResp.KPI.PassCount != 1 || sumResp.KPI.FailCount != 1 || sumResp.KPI.TotalDurationNS != 15_000_000_000 {
+	if sumResp.KPI.TotalCount != 3 || sumResp.KPI.PassCount != 2 || sumResp.KPI.FailCount != 1 || sumResp.KPI.TotalDurationNS != 17_000_000_000 || sumResp.KPI.ScheduleUncoveredCount != 1 {
 		t.Fatalf("KPI 数据异常: %+v", sumResp.KPI)
 	}
 
@@ -185,10 +195,15 @@ func TestStatsAPIEndToEnd(t *testing.T) {
 		t.Fatalf("POST /api/stats/schedules/import 返回 %d: %s", impRec.Code, impRec.Body.String())
 	}
 
-	// 5. CSV 导出接口
-	csvRec := httptest.NewRecorder()
-	handler.ServeHTTP(csvRec, httptest.NewRequest(http.MethodGet, "/api/stats/export/operators.csv", nil))
-	if csvRec.Code != http.StatusOK || !strings.Contains(csvRec.Body.String(), "op01") {
-		t.Fatalf("CSV 导出异常: code=%d", csvRec.Code)
+	// 5. Excel (.xlsx) 导出接口
+	xlsxRec := httptest.NewRecorder()
+	handler.ServeHTTP(xlsxRec, httptest.NewRequest(http.MethodGet, "/api/stats/export/report.xlsx", nil))
+	if xlsxRec.Code != http.StatusOK {
+		t.Fatalf("Excel 导出异常: code=%d", xlsxRec.Code)
 	}
+	xf, err := excelize.OpenReader(bytes.NewReader(xlsxRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("解析接口返回的 xlsx 失败: %v", err)
+	}
+	_ = xf.Close()
 }
