@@ -1,3 +1,5 @@
+import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
+
 /**
  * 人员时长统计模块。
  * 首次打开统计页签时由 app.js 动态加载，避免扫描页初始化时解析统计界面逻辑。
@@ -8,8 +10,6 @@ export function createStatsController({
   loadDirectory,
   formatHMS,
   formatBytes,
-  createTableCell,
-  createPlainHeaderCell,
   OP_SOURCE_LABELS,
   QC_LABELS,
   refreshSavedEpisodeCount
