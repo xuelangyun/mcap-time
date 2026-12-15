@@ -262,6 +262,7 @@ type StatsFilter struct {
 	OperatorCode  string // 采集人员编号
 	TaskCode      string // 标准任务号或任务目录关键字
 	QCStatus      string // 质检状态（pass/fail/pending）
+	ScanStatus    string // MCAP 数据状态（ok/error）
 	Uploaded      string // 上传状态（all/yes/no）
 	Keyword       string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username）
 	OnlyUncovered bool   // 仅筛选未落入排班时间段的数据
