@@ -1695,6 +1695,7 @@ import { formatHMS, formatBytes } from "./js/core/format.js";
           statsController = createStatsController({
             state,
             el,
+            loadDirectory,
             formatHMS,
             formatBytes,
             createTableCell,

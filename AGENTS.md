@@ -64,9 +64,9 @@
 - **格式与变更范围**：仅格式化修改的代码块，不自动格式化无关文件。
 - **常用验证命令**：
   ```powershell
-  node --check --input-type=module < web/app.js
-  node --check --input-type=module < web/js/core/format.js
-  node --check --input-type=module < web/js/stats.js
+  Get-Content -Raw web/app.js | node --check --input-type=module
+  Get-Content -Raw web/js/core/format.js | node --check --input-type=module
+  Get-Content -Raw web/js/stats.js | node --check --input-type=module
   go test -count=1 ./...
   $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
   $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time .

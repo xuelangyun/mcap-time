@@ -5,6 +5,7 @@
 export function createStatsController({
   state,
   el,
+  loadDirectory,
   formatHMS,
   formatBytes,
   createTableCell,
