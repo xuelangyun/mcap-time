@@ -289,6 +289,17 @@ export function createStatsController({
 
     const table = document.createElement("table");
     table.className = "result-table operators-table";
+
+    // 按 11 列内容预设比例，避免自动布局压缩时长与统计列。
+    const columnWidths = ["9%", "9%", "7%", "9%", "7%", "9%", "7%", "9%", "8%", "14%", "12%"];
+    const colgroup = document.createElement("colgroup");
+    for (const width of columnWidths) {
+      const col = document.createElement("col");
+      col.style.width = width;
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
     hr.append(
@@ -323,6 +334,7 @@ export function createStatsController({
 
       const opCell = createTableCell(tr, "采集人员", "mono");
       opCell.textContent = r.operatorCode || "未分配";
+      opCell.title = opCell.textContent;
       createTableCell(tr, "总时长", "tabular mono num-col").textContent = formatHMS(r.totalDurationNs || 0);
       createTableCell(tr, "总条数", "tabular num-col").textContent = String(r.totalCount || 0);
       createTableCell(tr, "合格时长", "tabular mono num-col").textContent = formatHMS(r.passDurationNs || 0);
