@@ -52,12 +52,7 @@
         </form>
       </search>
 
-      <div class="controls-row" id="controlsRow" hidden>
-        <div class="topic-picker">
-          <label for="topicSelect" class="inline-label">视频 Topic</label>
-          <select id="topicSelect"></select>
-        </div>
-      </div>
+
 
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
       <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>
@@ -185,7 +180,7 @@
         <div class="warning-banner" id="statsScheduleWarnBanner" role="status" hidden></div>
       </section>
 
-      <section class="stats-kpi-grid" aria-label="人员汇总指标（按主视频 Topic 精确时长）">
+      <section class="stats-kpi-grid" aria-label="人员汇总指标（按主视频精确时长）">
         <div class="kpi-card is-primary">
           <span class="kpi-label">总采集时长（主视频）</span>
           <strong class="kpi-value tabular mono" id="kpiTotalDuration">00:00:00</strong>
@@ -215,7 +210,7 @@
 
       <section class="stats-section-card" aria-label="按人员时长汇总">
         <div class="stats-section-header">
-          <h2 class="results-section-heading">按人员时长汇总（仅按主视频 Topic 精确时长，点击人员行下钻明细）</h2>
+          <h2 class="results-section-heading">按人员时长汇总（仅按主视频精确时长，点击人员行下钻明细）</h2>
           <button type="button" id="clearOperatorDrillBtn" class="action-btn" hidden>清除人员筛选</button>
         </div>
         <div id="operatorsSummaryContainer"></div>
