@@ -4,6 +4,7 @@
  */
 export function createVideoController({ el, showError }) {
   let videoPlayToken = 0;
+  let probeRequestController = null;
 
   function isPlayableTopic(topic) {
     return !String(topic || "").toLowerCase().includes("image_rect_raw");
@@ -35,6 +36,11 @@ export function createVideoController({ el, showError }) {
   }
 
   async function playItemTopic(item, topic) {
+    const token = ++videoPlayToken;
+    probeRequestController?.abort();
+    probeRequestController = null;
+    stopVideoElements();
+
     const finFiles = Array.isArray(item.finFiles) ? item.finFiles : [];
     if (finFiles.length === 0) {
       showError("该目录没有可播放的 FIN.mcap 文件。");
@@ -43,9 +49,8 @@ export function createVideoController({ el, showError }) {
     const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
     const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName;
     const baseQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
-
-    const token = ++videoPlayToken;
-    stopVideoElements();
+    const controller = new AbortController();
+    probeRequestController = controller;
     el.videoTitle.textContent = `${shortTopicName(topic)} · ${item.name}`;
     el.videoStatus.textContent = "正在探测 MCAP 视频格式…";
     if (!el.videoDialog.open) {
@@ -53,7 +58,9 @@ export function createVideoController({ el, showError }) {
     }
 
     try {
-      const resp = await fetch(`/api/video/probe?${baseQuery}`);
+      const resp = await fetch(`/api/video/probe?${baseQuery}`, {
+        signal: controller.signal
+      });
       const data = await resp.json().catch(() => ({}));
       if (token !== videoPlayToken) return;
       if (!resp.ok) {
@@ -119,14 +126,20 @@ export function createVideoController({ el, showError }) {
       };
       el.videoImage.src = `/api/video/play?${baseQuery}`;
     } catch (err) {
-      if (token !== videoPlayToken) return;
+      if (err.name === "AbortError" || token !== videoPlayToken) return;
       el.videoStatus.textContent = err.message || "视频探测请求失败";
+    } finally {
+      if (probeRequestController === controller) {
+        probeRequestController = null;
+      }
     }
   }
 
   // 关闭弹窗或安全退出时，使尚未完成的探测/播放回调失效并释放媒体连接。
   function cancel() {
     videoPlayToken++;
+    probeRequestController?.abort();
+    probeRequestController = null;
     stopVideoElements();
   }
 

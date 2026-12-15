@@ -14,6 +14,10 @@ export function createStatsController({
   QC_LABELS,
   refreshSavedEpisodeCount
 }) {
+  let summaryRequestController = null;
+  let episodesRequestController = null;
+  let episodeDetailRequestController = null;
+
   function bindStatsEvents() {
     el.statsIngestBtn.addEventListener("click", async () => {
       state.dirBrowsePurpose = "stats_ingest";
@@ -93,6 +97,10 @@ export function createStatsController({
       renderScheduleRows();
     });
     el.saveScheduleBtn.addEventListener("click", saveScheduleRows);
+    el.episodeDetailDialog.addEventListener("close", () => {
+      episodeDetailRequestController?.abort();
+      episodeDetailRequestController = null;
+    });
   }
 
   async function runDirectIngest(targetPath) {
@@ -205,8 +213,13 @@ export function createStatsController({
   }
 
   async function loadStatsSummary() {
+    summaryRequestController?.abort();
+    const controller = new AbortController();
+    summaryRequestController = controller;
     try {
-      const resp = await fetch(`/api/stats/summary?${buildFilterQuery()}`);
+      const resp = await fetch(`/api/stats/summary?${buildFilterQuery()}`, {
+        signal: controller.signal
+      });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || `查询汇总失败 (${resp.status})`);
@@ -229,7 +242,12 @@ export function createStatsController({
       renderStatsScheduleBanner(kpi.scheduleUncoveredCount || 0);
       el.clearOperatorDrillBtn.hidden = !state.statsFilter.operatorCode;
     } catch (err) {
+      if (err.name === "AbortError") return;
       showStatsError(err.message || "加载汇总数据失败");
+    } finally {
+      if (summaryRequestController === controller) {
+        summaryRequestController = null;
+      }
     }
   }
 
@@ -323,10 +341,13 @@ export function createStatsController({
   }
 
   async function loadEpisodesList() {
+    episodesRequestController?.abort();
+    const controller = new AbortController();
+    episodesRequestController = controller;
     try {
       const qs = buildFilterQuery();
       const url = `/api/stats/episodes?${qs}&sortBy=${encodeURIComponent(state.statsSortBy)}&sortOrder=${encodeURIComponent(state.statsSortOrder)}&page=${state.statsPage}&pageSize=${state.statsPageSize}`;
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) {
         throw new Error(data.error || `查询明细失败 (${resp.status})`);
@@ -343,7 +364,12 @@ export function createStatsController({
       el.epPrevPageBtn.disabled = state.statsPage <= 1;
       el.epNextPageBtn.disabled = state.statsPage >= totalPages;
     } catch (err) {
+      if (err.name === "AbortError") return;
       showStatsError(err.message || "加载单条明细失败");
+    } finally {
+      if (episodesRequestController === controller) {
+        episodesRequestController = null;
+      }
     }
   }
 
@@ -483,6 +509,9 @@ export function createStatsController({
   }
 
   async function openEpisodeDetail(episodeID) {
+    episodeDetailRequestController?.abort();
+    const controller = new AbortController();
+    episodeDetailRequestController = controller;
     el.epDetailTitle.textContent = `数据详情 · ${episodeID}`;
     el.epDetailBody.replaceChildren();
     const loading = document.createElement("p");
@@ -491,18 +520,25 @@ export function createStatsController({
     el.episodeDetailDialog.showModal();
 
     try {
-      const resp = await fetch(`/api/stats/episodes/${encodeURIComponent(episodeID)}`);
+      const resp = await fetch(`/api/stats/episodes/${encodeURIComponent(episodeID)}`, {
+        signal: controller.signal
+      });
       const d = await resp.json();
       if (!resp.ok) {
         throw new Error(dataError(d, resp.status));
       }
       renderEpisodeDetailBody(d);
     } catch (err) {
+      if (err.name === "AbortError" || episodeDetailRequestController !== controller) return;
       el.epDetailBody.replaceChildren();
       const errP = document.createElement("p");
       errP.className = "error-banner";
       errP.textContent = err.message || "加载详情失败";
       el.epDetailBody.appendChild(errP);
+    } finally {
+      if (episodeDetailRequestController === controller) {
+        episodeDetailRequestController = null;
+      }
     }
   }
 

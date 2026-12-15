@@ -66,6 +66,9 @@
   ```powershell
   Get-Content -Raw web/app.js | node --check --input-type=module
   Get-Content -Raw web/js/core/format.js | node --check --input-type=module
+  Get-Content -Raw web/js/core/dom.js | node --check --input-type=module
+  Get-Content -Raw web/js/scan.js | node --check --input-type=module
+  Get-Content -Raw web/js/video.js | node --check --input-type=module
   Get-Content -Raw web/js/stats.js | node --check --input-type=module
   go test -count=1 ./...
   $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
@@ -74,7 +77,7 @@
 
 ## 5. 持续改进记录
 
-- **2026-12-15**：前端切换为原生 ES Modules，人员统计模块延迟加载；扫描结果计算、分组汇总、明细筛选和表格渲染移至 `js/scan.js`；视频播放令牌、H.265 回退和媒体资源释放移至 `js/video.js`；共享 DOM 构建函数移至 `js/core/dom.js`；扫描指标按结果缓存并合并高频时长输入事件。未引入前端框架或运行时依赖。
+- **2026-12-15**：前端切换为原生 ES Modules，人员统计模块延迟加载；扫描结果计算、分组汇总、明细筛选和表格渲染移至 `js/scan.js`；视频播放令牌、H.265 回退和媒体资源释放移至 `js/video.js`；共享 DOM 构建函数移至 `js/core/dom.js`；扫描指标按结果缓存并合并高频时长输入事件；人员统计筛选及视频探测请求在被新请求替代或弹窗关闭时主动取消。未引入前端框架或运行时依赖。
 
 后续每次重要架构调整、Bug 修复或功能迭代，请同步在本节与 [README.md](README.md) 中补充记录：
 
