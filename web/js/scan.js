@@ -246,7 +246,7 @@ export function createScanResultsController({
     el.sumDurationMain.textContent = formatHMS(totalDurationNs);
     const totalSec = totalDurationNs / 1e9;
     el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(1)} 分 · ${Math.round(totalSec)} 秒`;
-    el.sumLevelText.textContent = `${LEVEL_LABELS[res.level] || res.level} · ${groups.length} 组`;
+    el.sumLevelText.textContent = `${LEVEL_LABELS[res.level] || res.level} · ${groupMetrics.length} 组`;
     const modeLabel = res.workers <= 1 ? "顺序" : `并发 ${res.workers}`;
     el.sumScanMeta.textContent = `${res.elapsedMs} ms · ${modeLabel}`;
     el.sumOkCount.textContent = `${totalOk} / ${totalItems}`;
