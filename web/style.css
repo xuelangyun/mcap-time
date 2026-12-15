@@ -1353,23 +1353,25 @@ tbody td.tabular {
   max-block-size: min(38vh, 380px);
 }
 
+/* 分组汇总使用固定列比例，避免内容长度改变列宽。 */
 .overview-table {
-  table-layout: auto;
-  min-width: 780px;
+  width: 100%;
+  min-width: 1080px;
+  table-layout: fixed;
 }
 
-.overview-table .overview-name {
-  min-width: 170px;
+.overview-table .overview-name,
+.overview-table .overview-operator {
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
 }
 
 .overview-table .overview-name .group-select-btn {
-  max-width: clamp(170px, 28vw, 440px);
-}
-
-.overview-table .overview-operator {
-  width: 1%;
-  text-align: left;
-  white-space: nowrap;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .overview-table .overview-pass-rate,
@@ -1377,7 +1379,6 @@ tbody td.tabular {
 .overview-table .overview-size,
 .overview-table .overview-count,
 .overview-table .overview-error {
-  width: 1%;
   text-align: right;
   white-space: nowrap;
 }
