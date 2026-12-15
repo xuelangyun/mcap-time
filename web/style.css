@@ -1189,6 +1189,12 @@ tbody td.tabular {
   font-variant-numeric: tabular-nums;
 }
 
+.result-table .operate-time-cell {
+  width: 160px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .result-table .duration-cell {
   font-weight: 650;
 }
