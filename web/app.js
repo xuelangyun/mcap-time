@@ -242,7 +242,7 @@
     });
 
     el.groupOverviewContainer.addEventListener("click", (evt) => {
-      const groupButton = evt.target.closest("[data-group-index]");
+      const groupButton = evt.target.closest("[data-group-name]");
       if (!groupButton) return;
       const groupName = groupButton.dataset.groupName || "";
       const operatorCode = groupButton.dataset.operatorCode || "未分配";
