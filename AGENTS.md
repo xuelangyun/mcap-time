@@ -24,7 +24,7 @@
 - `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
 - `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理及视频流/MP4 播放。
-- `web/`：`index.html`、`style.css`、`app.js`，提供「目录扫描」与「人员时长统计」双页签界面。
+- `web/`：`index.html`、`style.css`、`app.js` 及 `js/` 原生 ES Modules；`js/core/format.js` 提供共享格式化函数，`js/stats.js` 按需加载人员统计页逻辑。页面资源由 Go embed 内嵌，无需前端构建步骤。
 
 ## 3. 核心业务规则与防回归红线
 
@@ -64,13 +64,17 @@
 - **格式与变更范围**：仅格式化修改的代码块，不自动格式化无关文件。
 - **常用验证命令**：
   ```powershell
-  node --check web/app.js
+  node --check --input-type=module < web/app.js
+  node --check --input-type=module < web/js/core/format.js
+  node --check --input-type=module < web/js/stats.js
   go test -count=1 ./...
   $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
   $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time .
   ```
 
 ## 5. 持续改进记录
+
+- **2026-12-15**：前端切换为原生 ES Modules，人员统计模块延迟加载；扫描指标缓存至当前扫描结果，筛选明细时复用已计算的分组与人员指标，并合并高频时长输入事件。未引入前端框架或运行时依赖。
 
 后续每次重要架构调整、Bug 修复或功能迭代，请同步在本节与 [README.md](README.md) 中补充记录：
 

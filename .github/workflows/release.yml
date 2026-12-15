@@ -72,8 +72,12 @@ jobs:
       - name: Resolve dependencies and generate checksums
         run: go mod tidy
 
-      - name: Validate frontend script
-        run: node --check web/app.js
+      - name: Validate frontend modules
+        shell: bash
+        run: |
+          while IFS= read -r file; do
+            node --check --input-type=module < "$file"
+          done < <(find web -name '*.js' -type f | sort)
 
       - name: Run Go tests
         run: go test ./...
