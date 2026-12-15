@@ -304,6 +304,7 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 		fmt.Sprintf("'%s'!$H$2:$H$%d", sheetDaily, lastRow),
 		fmt.Sprintf("'%s'!$I$2:$I$%d", sheetDaily, lastRow),
 		"各采集人员每日合格 / 不合格时长（小时，堆积）",
+		false,
 		960,
 		380,
 	); err != nil {
@@ -321,6 +322,7 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 			fmt.Sprintf("'%s'!$H$%d:$H$%d", sheetDaily, sp.startRow, sp.endRow),
 			fmt.Sprintf("'%s'!$I$%d:$I$%d", sheetDaily, sp.startRow, sp.endRow),
 			fmt.Sprintf("%s 每日合格 / 不合格时长（小时，堆积）", sp.operator),
+			true,
 			860,
 			320,
 		); err != nil {
@@ -331,8 +333,8 @@ func writeChartsSheet(f *excelize.File, totalDailyRows int, spans []operatorChar
 	return nil
 }
 
-func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef string, passRef string, failRef string, title string, width uint, height uint) error {
-	return f.AddChart(sheetCharts, anchorCell, &excelize.Chart{
+func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef string, passRef string, failRef string, title string, dateCategories bool, width uint, height uint) error {
+	chart := &excelize.Chart{
 		Type: excelize.ColStacked,
 		Series: []excelize.ChartSeries{
 			{
@@ -368,8 +370,14 @@ func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef stri
 				Paragraph: []excelize.RichTextRun{{Text: "时长（小时）"}},
 			},
 		},
-
-	})
+	}
+	// 每人独立图的横轴引用 Excel 原生日期数值，显式指定日期格式，避免显示为日期序列号。
+	if dateCategories {
+		chart.XAxis = excelize.ChartAxis{
+			NumFmt: excelize.ChartNumFmt{CustomNumFmt: "yyyy-mm-dd", SourceLinked: false},
+		}
+	}
+	return f.AddChart(sheetCharts, anchorCell, chart)
 }
 
 func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter StatsFilter) error {
