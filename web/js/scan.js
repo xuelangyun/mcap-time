@@ -21,6 +21,17 @@ export function createScanResultsController({
 }) {
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
+  // 将明细表构建拆成小批次，避免大量 DOM 节点在单个任务中阻塞主线程。
+  let detailRenderVersion = 0;
+
+  async function yieldToMain() {
+    if (typeof globalThis.scheduler?.yield === "function") {
+      await globalThis.scheduler.yield();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   function evalItemMetric(item, selectedTopic) {
     if (item.status !== "ok" && item.status !== "multi_fin") {
       return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
@@ -89,6 +100,7 @@ export function createScanResultsController({
   }
 
   function renderResults() {
+    const renderVersion = ++detailRenderVersion;
     const res = state.scanResult;
     if (!res) return;
 
@@ -324,7 +336,15 @@ export function createScanResultsController({
       return;
     }
 
-    el.detailTableContainer.appendChild(buildResultsTable(orderedEntries));
+    void buildResultsTable(orderedEntries, renderVersion).then((tableWrapper) => {
+      if (tableWrapper && renderVersion === detailRenderVersion) {
+        el.detailTableContainer.appendChild(tableWrapper);
+      }
+    }).catch((err) => {
+      if (renderVersion !== detailRenderVersion || err?.name === "AbortError") return;
+      el.errorBanner.textContent = err.message || "明细表渲染失败";
+      el.errorBanner.hidden = false;
+    });
   }
 
   function sortByDuration(entries, getDuration, direction) {
@@ -663,7 +683,7 @@ export function createScanResultsController({
     cell.appendChild(list);
   }
 
-  function buildResultsTable(entries) {
+  async function buildResultsTable(entries, renderVersion) {
     const wrapper = document.createElement("div");
     wrapper.className = "table-wrapper result-table-wrapper episodes-table-wrapper";
     wrapper.tabIndex = 0;
@@ -697,7 +717,33 @@ export function createScanResultsController({
     table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    for (const entry of entries) {
+    const rowFragment = document.createDocumentFragment();
+
+    // 操作按钮统一由 tbody 处理，避免每条数据创建多个闭包监听器。
+    tbody.addEventListener("click", (evt) => {
+      const button = evt.target.closest?.("button[data-action]");
+      if (!button || !tbody.contains(button)) return;
+
+      const entryIndex = Number(button.dataset.entryIndex);
+      if (!Number.isInteger(entryIndex)) return;
+      const entry = entries[entryIndex];
+      if (!entry) return;
+
+      switch (button.dataset.action) {
+        case "play-topic":
+          playItemTopic(entry.item, button.dataset.topic || "");
+          break;
+        case "open-folder":
+          void openItemFolder(entry.item, button);
+          break;
+        case "delete-item":
+          requestDeleteItem(entry.groupIndex, entry.item);
+          break;
+      }
+    });
+
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+      const entry = entries[entryIndex];
       const { item, metric, groupIndex, groupName } = entry;
       const row = document.createElement("tr");
       row.className = "result-row";
@@ -798,7 +844,9 @@ export function createScanResultsController({
         playButton.className = "topic-play-btn";
         playButton.textContent = `▶ ${shortTopicName(topic.topic)}`;
         playButton.title = `播放 ${topic.topic}`;
-        playButton.addEventListener("click", () => playItemTopic(item, topic.topic));
+        playButton.dataset.action = "play-topic";
+        playButton.dataset.entryIndex = String(entryIndex);
+        playButton.dataset.topic = topic.topic;
         topicActions.appendChild(playButton);
       }
       if (topicActions.childElementCount > 0) noteCell.appendChild(topicActions);
@@ -818,18 +866,29 @@ export function createScanResultsController({
       openButton.className = "action-btn";
       openButton.textContent = "打开";
       openButton.title = "打开数据目录";
-      openButton.addEventListener("click", () => openItemFolder(item, openButton));
+      openButton.dataset.action = "open-folder";
+      openButton.dataset.entryIndex = String(entryIndex);
 
       const deleteButton = document.createElement("button");
       deleteButton.type = "button";
       deleteButton.className = "action-btn action-btn-danger";
       deleteButton.textContent = "删除";
       deleteButton.title = "永久删除数据目录";
-      deleteButton.addEventListener("click", () => requestDeleteItem(groupIndex, item));
+      deleteButton.dataset.action = "delete-item";
+      deleteButton.dataset.entryIndex = String(entryIndex);
 
       actions.append(openButton, deleteButton);
       actionsCell.appendChild(actions);
-      tbody.appendChild(row);
+      rowFragment.appendChild(row);
+
+      // 每 50 行提交一批，并让出主线程处理用户输入与绘制。
+      if ((entryIndex + 1) % 50 === 0 || entryIndex + 1 === entries.length) {
+        tbody.appendChild(rowFragment);
+        if (entryIndex + 1 < entries.length) {
+          await yieldToMain();
+          if (renderVersion !== detailRenderVersion) return null;
+        }
+      }
     }
 
     table.appendChild(tbody);
