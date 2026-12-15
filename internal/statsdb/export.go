@@ -381,11 +381,11 @@ func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef stri
 }
 
 func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter StatsFilter) error {
-	// 严格不导出「相对路径」「来源桶」「时间来源」三列
+	// 数据明细不导出相对路径、来源桶、时间来源及归属来源列
 	headers := []string{
 		"数据唯一ID", "任务目录", "标准任务号", "任务名称", "站点号",
 		"操作时间", "操作日期",
-		"采集人员", "归属来源", "命中排班规则", "排班提醒", "目录后缀人员",
+		"采集人员", "命中排班规则", "排班提醒", "目录后缀人员",
 		"质检状态", "质检状态来源", "是否已上传",
 		"主视频Topic", "主视频时长", "主视频时长(秒)", "主视频帧数",
 		"MCAP全局时长(秒)", "qc_record采集时长(秒)",
@@ -405,7 +405,7 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		SELECT
 			episode_id, task_dir, task_code, task_name, site_code,
 			operate_time, operate_date,
-			operator_code, operator_source, matched_schedule_rule, schedule_warning, dir_operator_suffix,
+			operator_code, matched_schedule_rule, schedule_warning, dir_operator_suffix,
 			qc_status, qc_status_source, uploaded,
 			primary_topic, primary_duration_ns, primary_frame_count,
 			global_duration_ns, qc_duration_seconds,
@@ -427,7 +427,7 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		var (
 			episodeID, taskDir, taskCode, taskName, siteCode         string
 			operateTime, operateDate                                 string
-			operatorCode, operatorSource, matchedRule, schedWarn     string
+			operatorCode, matchedRule, schedWarn                      string
 			dirSuffix, qcStatus, qcStatusSource                      string
 			uploadedInt                                              int
 			primaryTopic, scanStatus, scanError, primaryFin          string
@@ -440,7 +440,7 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		if err := rows.Scan(
 			&episodeID, &taskDir, &taskCode, &taskName, &siteCode,
 			&operateTime, &operateDate,
-			&operatorCode, &operatorSource, &matchedRule, &schedWarn, &dirSuffix,
+			&operatorCode, &matchedRule, &schedWarn, &dirSuffix,
 			&qcStatus, &qcStatusSource, &uploadedInt,
 			&primaryTopic, &primaryDurNS, &primaryFrames,
 			&globalDurNS, &qcDurSec,
@@ -466,44 +466,43 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		setExcelDateTimeCell(f, sheetEpisodes, cellRef(6, rowIdx), operateTime, st.datetime, st.text)
 		setExcelDateCell(f, sheetEpisodes, cellRef(7, rowIdx), operateDate, st.date, st.text)
 		_ = f.SetCellValue(sheetEpisodes, cellRef(8, rowIdx), operatorCode)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(9, rowIdx), operatorSource)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(10, rowIdx), matchedRule)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(11, rowIdx), schedWarn)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(12, rowIdx), dirSuffix)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(13, rowIdx), qcStatus)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(14, rowIdx), qcStatusSource)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(15, rowIdx), uploadedLabel)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(16, rowIdx), primaryTopic)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(17, rowIdx), nsToExcelDuration(primaryDurNS))
-		_ = f.SetCellValue(sheetEpisodes, cellRef(18, rowIdx), float64(primaryDurNS)/1e9)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(19, rowIdx), primaryFrames)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(20, rowIdx), float64(globalDurNS)/1e9)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(21, rowIdx), qcDurSec)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(22, rowIdx), scanStatus)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(23, rowIdx), scanError)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(24, rowIdx), primaryFin)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(25, rowIdx), finSize)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(26, rowIdx), inspectorUser)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(27, rowIdx), inspectorSupplier)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(28, rowIdx), insStart, st.datetime, st.text)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(29, rowIdx), insEnd, st.datetime, st.text)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(30, rowIdx), uploadID)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(31, rowIdx), uploadPrefix)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(32, rowIdx), uploadCompletedAt, st.datetime, st.text)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(33, rowIdx), deviceSN)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(34, rowIdx), robotID)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(35, rowIdx), sceneName)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(36, rowIdx), firstSeen, st.datetime, st.text)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(37, rowIdx), lastSeen, st.datetime, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(9, rowIdx), matchedRule)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(10, rowIdx), schedWarn)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(11, rowIdx), dirSuffix)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(12, rowIdx), qcStatus)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(13, rowIdx), qcStatusSource)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(14, rowIdx), uploadedLabel)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(15, rowIdx), primaryTopic)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(16, rowIdx), nsToExcelDuration(primaryDurNS))
+		_ = f.SetCellValue(sheetEpisodes, cellRef(17, rowIdx), float64(primaryDurNS)/1e9)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(18, rowIdx), primaryFrames)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(19, rowIdx), float64(globalDurNS)/1e9)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(20, rowIdx), qcDurSec)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(21, rowIdx), scanStatus)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(22, rowIdx), scanError)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(23, rowIdx), primaryFin)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(24, rowIdx), finSize)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(25, rowIdx), inspectorUser)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(26, rowIdx), inspectorSupplier)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(27, rowIdx), insStart, st.datetime, st.text)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(28, rowIdx), insEnd, st.datetime, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(29, rowIdx), uploadID)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(30, rowIdx), uploadPrefix)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(31, rowIdx), uploadCompletedAt, st.datetime, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(32, rowIdx), deviceSN)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(33, rowIdx), robotID)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(34, rowIdx), sceneName)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(35, rowIdx), firstSeen, st.datetime, st.text)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(36, rowIdx), lastSeen, st.datetime, st.text)
 
 		if schedWarn != "" {
-			_ = f.SetCellStyle(sheetEpisodes, cellRef(11, rowIdx), cellRef(11, rowIdx), st.warn)
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(10, rowIdx), cellRef(10, rowIdx), st.warn)
 		}
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(17, rowIdx), cellRef(17, rowIdx), st.duration)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(18, rowIdx), cellRef(18, rowIdx), st.seconds)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(19, rowIdx), cellRef(19, rowIdx), st.integer)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(20, rowIdx), cellRef(21, rowIdx), st.seconds)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(25, rowIdx), cellRef(25, rowIdx), st.integer)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(16, rowIdx), cellRef(16, rowIdx), st.duration)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(17, rowIdx), cellRef(17, rowIdx), st.seconds)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(18, rowIdx), cellRef(18, rowIdx), st.integer)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(19, rowIdx), cellRef(20, rowIdx), st.seconds)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(24, rowIdx), cellRef(24, rowIdx), st.integer)
 
 		rowIdx++
 	}
@@ -514,7 +513,7 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 	widths := []float64{
 		36, 22, 12, 18, 10,
 		20, 13,
-		12, 14, 22, 32, 12,
+		12, 22, 32, 12,
 		10, 16, 10,
 		30, 14, 14, 12,
 		16, 18,
