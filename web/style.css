@@ -1236,6 +1236,13 @@ tbody td.tabular {
   font-weight: 650;
 }
 
+.overview-table td.overview-breakdown-cell {
+  white-space: pre-line;
+  font-size: 0.76rem;
+  line-height: 1.5;
+  font-weight: 500;
+}
+
 .results-empty-note {
   margin: 0;
   padding: 0.75rem 0.3rem;
