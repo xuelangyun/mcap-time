@@ -38,7 +38,8 @@
     overviewDurationSort: "", // "" | "ascending" | "descending"
     durationMinSeconds: "",
     durationMaxSeconds: "",
-    selectedGroupIndex: null,
+    selectedGroupName: null,
+    selectedGroupOperatorCode: null,
     dirBrowseCurrent: "",
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
@@ -243,13 +244,18 @@
     el.groupOverviewContainer.addEventListener("click", (evt) => {
       const groupButton = evt.target.closest("[data-group-index]");
       if (!groupButton) return;
-      const index = Number(groupButton.dataset.groupIndex);
-      state.selectedGroupIndex = state.selectedGroupIndex === index ? null : index;
+      const groupName = groupButton.dataset.groupName || "";
+      const operatorCode = groupButton.dataset.operatorCode || "未分配";
+      const isSelected = state.selectedGroupName === groupName
+        && state.selectedGroupOperatorCode === operatorCode;
+      state.selectedGroupName = isSelected ? null : groupName;
+      state.selectedGroupOperatorCode = isSelected ? null : operatorCode;
       renderResults();
     });
 
     el.clearGroupBtn.addEventListener("click", () => {
-      state.selectedGroupIndex = null;
+      state.selectedGroupName = null;
+      state.selectedGroupOperatorCode = null;
       renderResults();
     });
 
@@ -457,7 +463,8 @@
       state.overviewDurationSort = "";
       state.durationMinSeconds = "";
       state.durationMaxSeconds = "";
-      state.selectedGroupIndex = null;
+      state.selectedGroupName = null;
+      state.selectedGroupOperatorCode = null;
       el.minDurationInput.value = "";
       el.maxDurationInput.value = "";
 
@@ -539,13 +546,10 @@
     const groups = res.groups || [];
     const groupMetrics = groups.map((group, groupIndex) => {
       let durationNs = 0;
-      let passDurationNs = 0;
-      let failDurationNs = 0;
-      let passSize = 0;
-      let failSize = 0;
       let frames = 0;
       let okCount = 0;
       let errCount = 0;
+      const operatorMetrics = new Map();
       const evaluated = (group.items || []).map((item) => {
         const metric = evalItemMetric(item, state.selectedTopic);
         const anomaly = isItemAnomaly(item, metric);
@@ -553,19 +557,64 @@
           durationNs += metric.durationNs;
           frames += metric.frameCount;
         }
+
+        const operatorCode = item.operatorCode || "未分配";
+        let operatorMetric = operatorMetrics.get(operatorCode);
+        if (!operatorMetric) {
+          operatorMetric = {
+            operatorCode,
+            durationNs: 0,
+            passDurationNs: 0,
+            failDurationNs: 0,
+            totalSize: 0,
+            passSize: 0,
+            failSize: 0,
+            okCount: 0,
+            errCount: 0,
+            itemCount: 0
+          };
+          operatorMetrics.set(operatorCode, operatorMetric);
+        }
+
         const qcStatus = item.qcInfo?.qcStatus || "pending";
         const fileSize = Number(item.fileSize) || 0;
+        const itemDuration = metric.hasTopic ? metric.durationNs : 0;
+        operatorMetric.durationNs += itemDuration;
+        operatorMetric.totalSize += fileSize;
+        operatorMetric.itemCount++;
         if (qcStatus === "pass") {
-          passDurationNs += metric.hasTopic ? metric.durationNs : 0;
-          passSize += fileSize;
+          operatorMetric.passDurationNs += itemDuration;
+          operatorMetric.passSize += fileSize;
         } else if (qcStatus === "fail") {
-          failDurationNs += metric.hasTopic ? metric.durationNs : 0;
-          failSize += fileSize;
+          operatorMetric.failDurationNs += itemDuration;
+          operatorMetric.failSize += fileSize;
         }
-        if (anomaly) errCount++;
-        else okCount++;
+
+        if (anomaly) {
+          errCount++;
+          operatorMetric.errCount++;
+        } else {
+          okCount++;
+          operatorMetric.okCount++;
+        }
         return { item, metric, anomaly, groupIndex, groupName: group.name };
       });
+
+      // 空分组仍显示一行，采集员标记为未分配。
+      if (operatorMetrics.size === 0) {
+        operatorMetrics.set("未分配", {
+          operatorCode: "未分配",
+          durationNs: 0,
+          passDurationNs: 0,
+          failDurationNs: 0,
+          totalSize: 0,
+          passSize: 0,
+          failSize: 0,
+          okCount: 0,
+          errCount: 0,
+          itemCount: 0
+        });
+      }
 
       totalItems += evaluated.length;
       totalOk += okCount;
@@ -577,13 +626,10 @@
         groupIndex,
         group,
         durationNs,
-        passDurationNs,
-        failDurationNs,
-        passSize,
-        failSize,
         frames,
         okCount,
         errCount,
+        operatorMetrics: [...operatorMetrics.values()],
         evaluated
       };
     });
@@ -607,8 +653,10 @@
     const minSeconds = parseDurationBound(state.durationMinSeconds);
     const maxSeconds = parseDurationBound(state.durationMaxSeconds);
     const allEntries = groupMetrics
-      .filter((groupMetric) => state.selectedGroupIndex === null || groupMetric.groupIndex === state.selectedGroupIndex)
-      .flatMap((groupMetric) => groupMetric.evaluated);
+      .flatMap((groupMetric) => groupMetric.evaluated)
+      .filter((entry) => state.selectedGroupName === null
+        || (entry.groupName === state.selectedGroupName
+          && (entry.item.operatorCode || "未分配") === state.selectedGroupOperatorCode));
 
     const detailOkCount = allEntries.filter((entry) => !entry.anomaly).length;
     const detailErrCount = allEntries.length - detailOkCount;
@@ -616,9 +664,8 @@
     el.countOk.textContent = String(detailOkCount);
     el.countErr.textContent = String(detailErrCount);
 
-    if (state.selectedGroupIndex !== null) {
-      const selectedGroup = groups[state.selectedGroupIndex];
-      el.detailHeadingText.textContent = selectedGroup ? `分组明细：${selectedGroup.name}` : "分组明细";
+    if (state.selectedGroupName !== null) {
+      el.detailHeadingText.textContent = `分组明细：${state.selectedGroupName} · ${state.selectedGroupOperatorCode}`;
       el.clearGroupBtn.hidden = false;
     } else {
       el.detailHeadingText.textContent = "数据明细";
@@ -783,7 +830,7 @@
   function buildGroupOverview(groupMetrics) {
     const section = document.createElement("section");
     section.className = "group-overview";
-    section.setAttribute("aria-label", "分组累计时长");
+    section.setAttribute("aria-label", "分组与采集员汇总");
 
     const heading = document.createElement("div");
     heading.className = "results-section-heading";
@@ -803,13 +850,14 @@
     const caption = document.createElement("caption");
     caption.id = "overviewCaption";
     caption.className = "visually-hidden";
-    caption.textContent = "分组汇总表";
+    caption.textContent = "按分组和采集员汇总";
     table.appendChild(caption);
 
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
     headRow.append(
       createPlainHeaderCell("分组", "overview-name"),
+      createPlainHeaderCell("采集员", "overview-operator"),
       createSortableHeaderCell("累计时长", "overview-duration", "overviewTable", state.overviewDurationSort),
       createPlainHeaderCell("总大小", "overview-size"),
       createPlainHeaderCell("正常 / 总数", "overview-count"),
@@ -818,35 +866,84 @@
     thead.appendChild(headRow);
     table.appendChild(thead);
 
+    const summaries = new Map();
+    for (const groupMetric of groupMetrics) {
+      for (const operatorMetric of groupMetric.operatorMetrics) {
+        const key = JSON.stringify([groupMetric.group.name, operatorMetric.operatorCode]);
+        let summary = summaries.get(key);
+        if (!summary) {
+          summary = {
+            groupName: groupMetric.group.name,
+            operatorCode: operatorMetric.operatorCode,
+            durationNs: 0,
+            passDurationNs: 0,
+            failDurationNs: 0,
+            totalSize: 0,
+            passSize: 0,
+            failSize: 0,
+            okCount: 0,
+            errCount: 0,
+            itemCount: 0
+          };
+          summaries.set(key, summary);
+        }
+        summary.durationNs += operatorMetric.durationNs;
+        summary.passDurationNs += operatorMetric.passDurationNs;
+        summary.failDurationNs += operatorMetric.failDurationNs;
+        summary.totalSize += operatorMetric.totalSize;
+        summary.passSize += operatorMetric.passSize;
+        summary.failSize += operatorMetric.failSize;
+        summary.okCount += operatorMetric.okCount;
+        summary.errCount += operatorMetric.errCount;
+        summary.itemCount += operatorMetric.itemCount;
+      }
+    }
+
+    const orderedGroups = sortByDuration(
+      [...summaries.values()],
+      (entry) => entry.durationNs,
+      state.overviewDurationSort
+    );
     const tbody = document.createElement("tbody");
-    const orderedGroups = sortByDuration(groupMetrics, (entry) => entry.durationNs, state.overviewDurationSort);
     for (const entry of orderedGroups) {
       const row = document.createElement("tr");
+      const isSelected = state.selectedGroupName === entry.groupName
+        && state.selectedGroupOperatorCode === entry.operatorCode;
+
       const nameCell = createTableCell(row, "分组", "mono single-line");
       const groupButton = document.createElement("button");
       groupButton.type = "button";
       groupButton.className = "group-select-btn";
-      groupButton.dataset.groupIndex = String(entry.groupIndex);
-      groupButton.setAttribute("aria-pressed", String(state.selectedGroupIndex === entry.groupIndex));
-      groupButton.textContent = entry.group.name;
-      groupButton.title = `点击查看 ${entry.group.name} 的明细`;
+      groupButton.dataset.groupName = entry.groupName;
+      groupButton.dataset.operatorCode = entry.operatorCode;
+      groupButton.setAttribute("aria-pressed", String(isSelected));
+      groupButton.textContent = entry.groupName;
+      groupButton.title = `点击查看 ${entry.groupName} · ${entry.operatorCode} 的明细`;
       nameCell.appendChild(groupButton);
-      row.classList.toggle("is-selected-group", state.selectedGroupIndex === entry.groupIndex);
 
-      const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell");
+      const operatorCell = createTableCell(row, "采集员", "mono single-line");
+      operatorCell.textContent = entry.operatorCode;
+      row.classList.toggle("is-selected-group", isSelected);
+
+      const durationCell = createTableCell(row, "累计时长", "tabular mono duration-cell overview-breakdown-cell");
       durationCell.dataset.value = String(entry.durationNs);
-      durationCell.classList.add("overview-breakdown-cell");
-      durationCell.textContent = `合格  ${formatHMS(entry.passDurationNs)}\n不合格  ${formatHMS(entry.failDurationNs)}\n合计  ${formatHMS(entry.durationNs)}`;
+      appendOverviewBreakdown(durationCell, [
+        ["合格", formatHMS(entry.passDurationNs)],
+        ["不合格", formatHMS(entry.failDurationNs)],
+        ["合计", formatHMS(entry.durationNs)]
+      ]);
       durationCell.title = "待质检数据不计入合格/不合格，计入合计";
 
-      const sizeCell = createTableCell(row, "总大小", "tabular count-cell");
-      const totalSize = (entry.group.items || []).reduce((sum, item) => sum + (Number(item.fileSize) || 0), 0);
-      sizeCell.classList.add("overview-breakdown-cell");
-      sizeCell.textContent = `合格  ${formatBytes(entry.passSize)}\n不合格  ${formatBytes(entry.failSize)}\n合计  ${formatBytes(totalSize)}`;
+      const sizeCell = createTableCell(row, "总大小", "tabular count-cell overview-breakdown-cell");
+      appendOverviewBreakdown(sizeCell, [
+        ["合格", formatBytes(entry.passSize)],
+        ["不合格", formatBytes(entry.failSize)],
+        ["合计", formatBytes(entry.totalSize)]
+      ]);
       sizeCell.title = "待质检数据不计入合格/不合格，计入合计";
 
       const countCell = createTableCell(row, "正常 / 总数", "tabular count-cell");
-      countCell.textContent = `${entry.okCount} / ${(entry.group.items || []).length}`;
+      countCell.textContent = `${entry.okCount} / ${entry.itemCount}`;
 
       const errorCell = createTableCell(row, "异常", "tabular count-cell");
       errorCell.textContent = String(entry.errCount);
@@ -859,6 +956,21 @@
     wrapper.appendChild(table);
     section.appendChild(wrapper);
     return section;
+  }
+
+  // 将汇总指标拆成标签与数值两列，确保每项数值右对齐。
+  function appendOverviewBreakdown(cell, lines) {
+    for (const [label, value] of lines) {
+      const line = document.createElement("div");
+      line.className = "overview-breakdown-line";
+      const labelNode = document.createElement("span");
+      labelNode.textContent = label;
+      const valueNode = document.createElement("span");
+      valueNode.className = "overview-breakdown-value";
+      valueNode.textContent = value;
+      line.append(labelNode, valueNode);
+      cell.appendChild(line);
+    }
   }
 
   function buildResultsTable(entries) {
