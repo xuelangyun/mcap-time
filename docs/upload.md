@@ -18,19 +18,30 @@
 
 ### 2.1 目录校验与 MCAP 三级时间提取
 
-1. **严格两级目录**：仅识别 `<root>/<task>/<uuid>/`（禁止直接选择 `fail_data` 作为上传根目录），忽略 `.` 开头隐藏目录与符号链接；同 `<task>/<uuid>` 同时出现在 `<root>` 与同级 `fail_data` 时直接拦截告警。
-2. **唯一 `FIN.mcap`**：每个 `<uuid>/` 下必须且仅存在 1 个 `*FIN.mcap` 文件；`0` 个或多个直接阻塞上传。
+1. **严格两级目录**：仅识别 `<root>/<task>/<uuid>/`（禁止直接选择 `fail_data` 作为上传根目录；选中含 `data_original` 的父目录时自动切入 `data_original`），自动忽略 `.` 开头隐藏目录、`yujian`（不区分大小写）目录与符号链接；同 `<task>/<uuid>` 同时出现在 `<root>` 与同级 `fail_data` 时直接拦截告警。
+2. **唯一 `FIN.mcap` 与目录 UUID 一致性**：每个 `<uuid>/` 下必须且仅存在 1 个 `*FIN.mcap` 文件（`0` 个或多个直接阻塞上传）；本地 `meta.json`（`episode-uuid`）、`qc_record.json`（`episode_uuid`）及云端恢复记录均需与当前 `<uuid>` 文件夹名一致。
 3. **三级采集时间提取（[mcap_timing.go](../internal/uploader/mcap_timing.go)）**：
    - 验证最小文件体积 37 字节、头尾 8 字节魔数及 Footer `op=2`。
    - 优先读取 Summary `Statistics (op=11)`（`source = "statistics"`），其次汇总 `ChunkIndex (op=8)`（`source = "chunk-index"`），最后回退顺序扫描数据区 `Message (0x05)` / `Chunk (0x06)`（`source = "data-records"`）；要求 `endTimeNs >= startTimeNs`，自动验收模式校验 `0 < durationSeconds <= 604800`（7 天）。
 
-### 2.2 云端自动验收模式（`automaticAcceptance = true`）
+### 2.2 云端自动验收模式（`automaticAcceptance = true`）与必填限制
 
-当云端 `/api/policy` 返回 `automaticAcceptance = true` 时，面对本地仍为 `pending` 的合格采集包：
+当云端 `/api/policy` 返回 `automaticAcceptance = true` 时，面对本地仍为 `pending` 的采集包，必须依次通过以下**强制校验（任一项不满足即阻断单条验收与入队）**：
 
-1. 根据任务目录名（`PRT-xxx`、`site_xxx`、`op_xx`）或现有 `meta.json` 唯一匹配云端 `tasks` 列表中的任务，补齐 `environment-id` 与 `operator-id`。
-2. 校验 `FIN.mcap` 时长合法后，对比 `size` 与 `mtime` 确认文件写入已完全静止。
-3. 先记录防损两阶段日志并触发云端 `POST /api/reviews`（`method = "automatic"`），**云端确认入账成功后再落盘写入新版 `meta.json`、`qc_record.json` 及 0 字节 `.qc_pass`**，防止出现本地已合格但云端无 review 的不一致。
+1. **任务号（`task-id`）必填且必须唯一匹配云端任务**：
+   - 优先从任务目录名提取任务号（支持 `PRT-xxx` / `PRT_xxx` / `PRTxxx`、`PTR` / `RPT` 容错、开头 1~3 位数字；无数字时按任务名称包含匹配），并与 `/api/bootstrap` 返回的本供应商 `tasks` 列表精确比对。
+   - **回退限制**：仅当任务目录名**未以 `PRT-` 开头**时，才允许回退读取已有 `meta.json` 中的 `task-id`；若目录名以 `PRT-` 开头但任务号写错（云端无匹配或匹配出多个），**不会回退**，直接报错 `任务目录无法唯一匹配本供应商的云端任务`。
+2. **目录 UUID 与原 `meta.json` 一致**：
+   - 若目录内已有 `meta.json` 且 `episode-uuid` 非空，必须与当前 `<uuid>` 文件夹名完全一致，否则报错 `目录 UUID 与原 meta.json 不一致，请核对数据目录`。
+3. **场景编号（`environment-id`）与采集员（`operator-id`）必填**：
+   - 优先读取已有 `meta.json` 中的 `environment-id` / `operator-id`（采集员次优读取 `collector.username`），缺失时从任务目录名提取（场景编号支持 `site_xxx` / `siet_xxx` / `场景xxx` 或三段式数字，拼装为 `site_<数字>`；采集员支持 `op` / `operator` / `collector` / `采集员` 后接数字或三段式数字）。
+   - **任一项为空直接拦截**，报错 `缺少场景编号或采集员，请在 meta.json 或任务目录名中补齐`。
+   - **场景编号校验边界**：客户端本地对 `environment-id` **仅做非空校验，无云端白名单校验**（`/api/bootstrap` 下发的 `tasks` 仅包含 `sceneName` 场景名称，不含场景编号白名单）；该字段会随 `meta` 原样提交至 `/api/reviews` 与 `/api/uploads/authorize`，是否进一步校验以云端服务端规则为准。
+4. **时长合法与文件静止校验**：
+   - 校验 `FIN.mcap` 满足 `0 < durationSeconds <= 604800`，并在落盘前复核 `size` 与 `mtime` 确认文件写入已完全静止。
+5. **先云端入账再落盘 & 单条隔离**：
+   - 校验全部通过后，记录防损两阶段日志并调用 `POST /api/reviews`（`method = "automatic"`），**云端确认入账成功后再落盘写入新版 `meta.json`、`qc_record.json` 及 0 字节 `.qc_pass`**，防止本地已合格但云端无 review 的不一致。
+   - **失败隔离**：上述任一必填校验失败或云端拒绝时，不写本地质检文件（保持 `pending`）、不加入上传队列，仅将该条任务标记为 `error`（30s 后允许重试），**不影响同批其他正常数据的验收与上传**。
 
 ### 2.3 SQLite 全面持久化（仅留存 `checkpoints/` 在磁盘）
 
@@ -131,6 +142,17 @@ sequenceDiagram
     end
 
     UI->>Mgr: "用户点击【开始上传】(/reconcile Enqueue=true 或 /enqueue)"
+    opt "automaticAcceptance=true 且本地为 pending（自动验收必填校验）"
+        Mgr->>Mgr: "校验任务目录名唯一匹配云端 tasks（PRT- 写错不回退 meta.json）"
+        Mgr->>Mgr: "校验目录 UUID 一致 & environment-id（仅本地非空）/operator-id 非空 & FIN.mcap 有效静止"
+        alt "任一必填校验失败"
+            Mgr-->>UI: "单条标为 error（30s 重试）并跳过入队，不写本地标记、不影响其他条目"
+        else "校验通过"
+            Mgr->>Cloud: "POST /api/reviews (method=automatic, 携带完整 meta 含 environment-id)"
+            Cloud-->>Mgr: "200 入账成功（若云端拒绝则标为 error 阻断）"
+            Mgr->>Disk: "原子写入 meta.json + qc_record.json + .qc_pass"
+        end
+    end
     Mgr->>Cloud: "POST /api/uploads/authorize (metadataPolicy=cloud-original)"
     alt "RESUME_METADATA_MISMATCH"
         Cloud-->>Mgr: "409 + original-pass-metadata"
