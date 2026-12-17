@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 )
@@ -64,7 +64,7 @@ func (br *bitReader) readBit() (uint8, error) {
 // readBits 读取 n 位无符号整数（n <= 32）
 func (br *bitReader) readBits(n int) (uint32, error) {
 	var val uint32
-	for i := 0; i < n; i++ {
+	for range n {
 		bit, err := br.readBit()
 		if err != nil {
 			return 0, err
@@ -469,7 +469,7 @@ func computeSampleDurations(timesNS []uint64) ([]uint32, uint64) {
 
 	fallbackNS := uint64(33_333_333)
 	if len(deltas) > 0 {
-		sort.Slice(deltas, func(i, j int) bool { return deltas[i] < deltas[j] })
+		slices.Sort(deltas)
 		fallbackNS = deltas[len(deltas)/2]
 	}
 	fallbackTicks := uint32(math.Round(float64(fallbackNS) * mp4Timescale / 1e9))
@@ -605,7 +605,7 @@ func parseH264SPS(nal []byte) (mp4TrackInfo, error) {
 		if err != nil {
 			return mp4TrackInfo{}, err
 		}
-		for i := uint32(0); i < numRef; i++ {
+		for range numRef {
 			if _, err := br.readSE(); err != nil {
 				return mp4TrackInfo{}, err
 			}
@@ -727,7 +727,7 @@ func parseH265SPS(nal []byte) (mp4TrackInfo, error) {
 		return mp4TrackInfo{}, err
 	}
 	var constraintFlags [6]byte
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		v, err := br.readBits(8)
 		if err != nil {
 			return mp4TrackInfo{}, err
@@ -741,7 +741,7 @@ func parseH265SPS(nal []byte) (mp4TrackInfo, error) {
 
 	subLayerProfilePresent := make([]uint8, maxSubLayersMinus1)
 	subLayerLevelPresent := make([]uint8, maxSubLayersMinus1)
-	for i := uint32(0); i < maxSubLayersMinus1; i++ {
+	for i := range maxSubLayersMinus1 {
 		p, err := br.readBit()
 		if err != nil {
 			return mp4TrackInfo{}, err
@@ -760,7 +760,7 @@ func parseH265SPS(nal []byte) (mp4TrackInfo, error) {
 			}
 		}
 	}
-	for i := uint32(0); i < maxSubLayersMinus1; i++ {
+	for i := range maxSubLayersMinus1 {
 		if subLayerProfilePresent[i] == 1 {
 			if err := br.skipBits(88); err != nil {
 				return mp4TrackInfo{}, err
@@ -893,11 +893,11 @@ func buildFtypBox(codec string) []byte {
 func buildAvcCBox(info mp4TrackInfo, spsList [][]byte, ppsList [][]byte) []byte {
 	sps := spsList[0]
 	var body bytes.Buffer
-	body.WriteByte(1)             // configurationVersion
-	body.WriteByte(sps[1])        // AVCProfileIndication
-	body.WriteByte(sps[2])        // profile_compatibility
-	body.WriteByte(sps[3])        // AVCLevelIndication
-	body.WriteByte(0xFF)          // lengthSizeMinusOne = 3 (4 bytes)
+	body.WriteByte(1)      // configurationVersion
+	body.WriteByte(sps[1]) // AVCProfileIndication
+	body.WriteByte(sps[2]) // profile_compatibility
+	body.WriteByte(sps[3]) // AVCLevelIndication
+	body.WriteByte(0xFF)   // lengthSizeMinusOne = 3 (4 bytes)
 	body.WriteByte(0xE0 | byte(len(spsList)&0x1F))
 	for _, s := range spsList {
 		_ = binary.Write(&body, binary.BigEndian, uint16(len(s)))
@@ -981,7 +981,7 @@ func buildMoovBox(info mp4TrackInfo, configBox []byte, totalTicks uint64, durati
 	for _, m := range identityMatrix {
 		_ = binary.Write(&mvhdBody, binary.BigEndian, m)
 	}
-	mvhdBody.Write(make([]byte, 24))                       // pre_defined[6]
+	mvhdBody.Write(make([]byte, 24))                         // pre_defined[6]
 	_ = binary.Write(&mvhdBody, binary.BigEndian, uint32(2)) // next_track_ID
 	mvhdBox := buildFullBox("mvhd", 1, 0, mvhdBody.Bytes())
 
@@ -1040,9 +1040,9 @@ func buildMoovBox(info mp4TrackInfo, configBox []byte, totalTicks uint64, durati
 
 	// stsd -> avc1/hvc1
 	var entryBody bytes.Buffer
-	entryBody.Write(make([]byte, 6))                           // reserved
-	_ = binary.Write(&entryBody, binary.BigEndian, uint16(1))  // data_reference_index
-	entryBody.Write(make([]byte, 16))                          // pre_defined & reserved
+	entryBody.Write(make([]byte, 6))                          // reserved
+	_ = binary.Write(&entryBody, binary.BigEndian, uint16(1)) // data_reference_index
+	entryBody.Write(make([]byte, 16))                         // pre_defined & reserved
 	_ = binary.Write(&entryBody, binary.BigEndian, info.width)
 	_ = binary.Write(&entryBody, binary.BigEndian, info.height)
 	_ = binary.Write(&entryBody, binary.BigEndian, uint32(0x00480000)) // horizresolution 72 dpi

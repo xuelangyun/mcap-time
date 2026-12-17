@@ -241,7 +241,7 @@ func ValidUploadPrefix(prefix string) bool {
 	if trimmed == "" {
 		return false
 	}
-	for _, seg := range strings.Split(trimmed, "/") {
+	for seg := range strings.SplitSeq(trimmed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
@@ -503,10 +503,7 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 
 	result := make([]ManifestEntry, len(pending))
 	if len(pending) > 0 {
-		workers := 4
-		if len(pending) < workers {
-			workers = len(pending)
-		}
+		workers := min(len(pending), 4)
 		jobs := make(chan int, len(pending))
 		for i := range pending {
 			jobs <- i
@@ -516,10 +513,8 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 		var errMu sync.Mutex
 		var firstErr error
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range workers {
+			wg.Go(func() {
 				for idx := range jobs {
 					errMu.Lock()
 					failed := firstErr != nil
@@ -543,7 +538,7 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 						SHA256: sum,
 					}
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		if firstErr != nil {

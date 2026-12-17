@@ -60,29 +60,14 @@ func CalcAdaptivePartSize(fileSize int64) int64 {
 	ceilDiv := func(a, b int64) int64 {
 		return (a + b - 1) / b
 	}
-	partSize := ceilDiv(fileSize, adaptiveMaxPartNumInner)
-	if partSize < adaptiveMinPartSize {
-		partSize = adaptiveMinPartSize
-	}
-	if partSize > adaptiveHardMaxPartSize {
-		partSize = adaptiveHardMaxPartSize
-	}
+	partSize := min(max(ceilDiv(fileSize, adaptiveMaxPartNumInner), adaptiveMinPartSize), adaptiveHardMaxPartSize)
 	partCount := ceilDiv(fileSize, partSize)
 	for partCount > adaptiveMaxIdealPartNum && partSize < adaptiveMaxIdealPartSize {
-		nextCount := partCount / 5
-		if nextCount < 1 {
-			nextCount = 1
-		}
+		nextCount := max(partCount/5, 1)
 		partCount = nextCount
 		partSize = ceilDiv(fileSize, partCount)
 	}
-	partSize = ceilDiv(partSize, adaptiveAlignBytes) * adaptiveAlignBytes
-	if partSize > adaptiveMaxIdealPartSize {
-		partSize = adaptiveMaxIdealPartSize
-	}
-	if partSize > fileSize {
-		partSize = fileSize
-	}
+	partSize = min(min(ceilDiv(partSize, adaptiveAlignBytes)*adaptiveAlignBytes, adaptiveMaxIdealPartSize), fileSize)
 	for ceilDiv(fileSize, partSize) >= int64(oss.MaxUploadParts) && partSize < adaptiveHardMaxPartSize {
 		partSize += adaptiveMinPartSize
 	}
@@ -140,10 +125,7 @@ func BuildUploadPartPlan(fileSize int64, parallelLimit int) UploadPartPlan {
 		return UploadPartPlan{PartSize: fileSize, PartCount: 1, Parallel: 1}
 	}
 	partSize := CalcAdaptivePartSize(fileSize)
-	partCount := int((fileSize + partSize - 1) / partSize)
-	if partCount < 1 {
-		partCount = 1
-	}
+	partCount := max(int((fileSize+partSize-1)/partSize), 1)
 	return UploadPartPlan{
 		PartSize:  partSize,
 		PartCount: partCount,
@@ -152,7 +134,7 @@ func BuildUploadPartPlan(fileSize int64, parallelLimit int) UploadPartPlan {
 }
 
 var (
-	sharedOSSHttpOnce sync.Once
+	sharedOSSHttpOnce  sync.Once
 	sharedOSSTransport *http.Transport
 )
 
@@ -277,12 +259,10 @@ func LooksNetwork(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
-	var svcErr *oss.ServiceError
-	if errors.As(err, &svcErr) {
+	if svcErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 		return svcErr.StatusCode == 408 || svcErr.StatusCode == 429 || svcErr.StatusCode >= 500
 	}
 	s := strings.ToLower(err.Error())
@@ -305,8 +285,7 @@ func isOSSNoSuchKey(err error) bool {
 	if err == nil {
 		return false
 	}
-	var svcErr *oss.ServiceError
-	if errors.As(err, &svcErr) {
+	if svcErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 		if svcErr.StatusCode == http.StatusNotFound || svcErr.Code == "NoSuchKey" {
 			return true
 		}
@@ -330,8 +309,7 @@ func isOSSTokenExpired(err error) bool {
 	if err == nil {
 		return false
 	}
-	var svcErr *oss.ServiceError
-	if errors.As(err, &svcErr) {
+	if svcErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 		switch svcErr.Code {
 		case "SecurityTokenExpired", "InvalidAccessKeyId":
 			return true
@@ -345,7 +323,7 @@ func (c *OSSTransferClient) testBucket(ctx context.Context) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	_, err := c.probeCli.ListObjectsV2(probeCtx, &oss.ListObjectsV2Request{
-		Bucket:  oss.Ptr(c.opts.Bucket),
+		Bucket:  new(c.opts.Bucket),
 		MaxKeys: 1,
 	})
 	return err
@@ -448,8 +426,8 @@ func (c *OSSTransferClient) CheckRemoteFileMatches(ctx context.Context, key stri
 	err := c.runWithRetry(ctx, func() error {
 		matched = false
 		res, headErr := c.client.HeadObject(ctx, &oss.HeadObjectRequest{
-			Bucket: oss.Ptr(c.opts.Bucket),
-			Key:    oss.Ptr(key),
+			Bucket: new(c.opts.Bucket),
+			Key:    new(key),
 		})
 		if headErr != nil {
 			if isOSSNoSuchKey(headErr) {
@@ -581,9 +559,9 @@ func (c *OSSTransferClient) checkpointResumeBytes(ctx context.Context, localPath
 				continue
 			}
 			paginator := oss.NewListPartsPaginator(c.client, &oss.ListPartsRequest{
-				Bucket:   oss.Ptr(c.opts.Bucket),
-				Key:      oss.Ptr(key),
-				UploadId: oss.Ptr(cp.Data.UploadInfo.UploadId),
+				Bucket:   new(c.opts.Bucket),
+				Key:      new(key),
+				UploadId: new(cp.Data.UploadInfo.UploadId),
 			})
 			checkPart := int32(1)
 		outer:
@@ -606,14 +584,14 @@ func (c *OSSTransferClient) checkpointResumeBytes(ctx context.Context, localPath
 
 // UploadFileRequest 描述单文件上传至阿里云 OSS 的具名参数
 type UploadFileRequest struct {
-	LocalPath     string             // 本地文件绝对路径
-	Key           string             // OSS 对象 Key（含前缀与相对路径）
-	Size          int64              // 文件大小（字节）
-	SHA256        string             // 本地 SHA-256（写入 x-oss-meta-sha256）
-	CheckpointDir string             // .ucp 分片断点目录
-	ParallelLimit int                // 当前允许的最大分片并发度
-	OnProgress    func(delta int64)  // 逻辑进度增量回调（含断点续传恢复与重试回滚）
-	OnTraffic     func(delta int64)  // 实际网络流量增量回调（不含已续传字节）
+	LocalPath     string               // 本地文件绝对路径
+	Key           string               // OSS 对象 Key（含前缀与相对路径）
+	Size          int64                // 文件大小（字节）
+	SHA256        string               // 本地 SHA-256（写入 x-oss-meta-sha256）
+	CheckpointDir string               // .ucp 分片断点目录
+	ParallelLimit int                  // 当前允许的最大分片并发度
+	OnProgress    func(delta int64)    // 逻辑进度增量回调（含断点续传恢复与重试回滚）
+	OnTraffic     func(delta int64)    // 实际网络流量增量回调（不含已续传字节）
 	OnPlan        func(UploadPartPlan) // 通知本文件实际使用的分片计划
 }
 
@@ -693,8 +671,8 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 		})
 
 		putReq := &oss.PutObjectRequest{
-			Bucket: oss.Ptr(c.opts.Bucket),
-			Key:    oss.Ptr(req.Key),
+			Bucket: new(c.opts.Bucket),
+			Key:    new(req.Key),
 			Metadata: map[string]string{
 				"sha256": req.SHA256,
 			},

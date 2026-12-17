@@ -2,8 +2,8 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"container/list"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -218,7 +218,6 @@ func probeFirstTopicFrame(reader *mcap.Reader, topic string) (videoProbeResponse
 	return videoProbeResponse{}, mediaFrame{}, fmt.Errorf("无法解析 Topic %s（schema: %s, encoding: %s）: %s", topic, lastSchema, lastEncoding, reason)
 }
 
-
 // probeAndCollectVideoSamples 在同一次索引遍历中确定播放模式并收集 MP4 样本。
 // 首条可解码消息为图像时立即返回，MJPEG 仍由后续流式读取器处理。
 func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic string) (videoProbeResponse, []videoSample, error) {
@@ -281,7 +280,7 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 		if frame.kind == "video" && len(frame.data) > 0 {
 			samples = append(samples, videoSample{
 				logTimeNS: next.LogTime,
-				data: append([]byte(nil), frame.data...),
+				data:      append([]byte(nil), frame.data...),
 			})
 		}
 	}
@@ -566,10 +565,7 @@ func streamMJPEG(w http.ResponseWriter, r *http.Request, reader *mcap.Reader, to
 		}
 
 		if previousTime > 0 && next.LogTime > previousTime {
-			delay := time.Duration(next.LogTime - previousTime)
-			if delay > 2*time.Second {
-				delay = 2 * time.Second
-			}
+			delay := min(time.Duration(next.LogTime-previousTime), 2*time.Second)
 			timer := time.NewTimer(delay)
 			select {
 			case <-r.Context().Done():
@@ -930,9 +926,9 @@ func encodeRawPixelsToJPEG(width int, height int, step int, encoding string, pix
 		}
 		rgba := image.NewNRGBA(image.Rect(0, 0, width, height))
 		bgr := enc == "bgr8"
-		for y := 0; y < height; y++ {
+		for y := range height {
 			row := pixels[y*step:]
-			for x := 0; x < width; x++ {
+			for x := range width {
 				p := row[x*3 : x*3+3]
 				r, g, b := p[0], p[1], p[2]
 				if bgr {
@@ -951,9 +947,9 @@ func encodeRawPixelsToJPEG(width int, height int, step int, encoding string, pix
 		}
 		rgba := image.NewNRGBA(image.Rect(0, 0, width, height))
 		bgra := enc == "bgra8"
-		for y := 0; y < height; y++ {
+		for y := range height {
 			row := pixels[y*step:]
-			for x := 0; x < width; x++ {
+			for x := range width {
 				p := row[x*4 : x*4+4]
 				r, g, b, a := p[0], p[1], p[2], p[3]
 				if bgra {
@@ -971,7 +967,7 @@ func encodeRawPixelsToJPEG(width int, height int, step int, encoding string, pix
 			return nil, errors.New("灰度像素数据不足")
 		}
 		gray := image.NewGray(image.Rect(0, 0, width, height))
-		for y := 0; y < height; y++ {
+		for y := range height {
 			copy(gray.Pix[y*gray.Stride:y*gray.Stride+width], pixels[y*step:y*step+width])
 		}
 		img = gray

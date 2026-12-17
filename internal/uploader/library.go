@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -697,13 +698,7 @@ func (l *UploadLibrary) UploadCandidates(automatic bool) []UploadCandidate {
 		}
 		r := ep.Root
 		if _, exists := groups[r]; !exists {
-			found := false
-			for _, k := range rootOrder {
-				if k == r {
-					found = true
-					break
-				}
-			}
+			found := slices.Contains(rootOrder, r)
 			if !found {
 				rootOrder = append(rootOrder, r)
 			}

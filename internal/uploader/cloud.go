@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -85,14 +86,14 @@ type progressThrottleEntry struct {
 
 // CloudClientOptions 描述 CloudClient 初始化参数
 type CloudClientOptions struct {
-	Store             *statsdb.Store                // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
-	StateDir          string                        // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
-	APIURL            string                        // 云端服务根地址
-	AppVersion        string                        // 客户端版本号（默认 1.2.18）
-	AutoFollowVersion bool                          // 是否在策略要求更高版本时自动跟随云端版本号
-	HTTPClient        *http.Client                  // 可选自定义 HTTP 客户端（供测试注入）
-	OnChange          func()                        // 状态发生变化时触发通知
-	OnVersionFollow   func(oldVer, newVer string)   // 自动跟随云端版本后回调（用于持久化与记录日志）
+	Store             *statsdb.Store              // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
+	StateDir          string                      // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
+	APIURL            string                      // 云端服务根地址
+	AppVersion        string                      // 客户端版本号（默认 1.2.18）
+	AutoFollowVersion bool                        // 是否在策略要求更高版本时自动跟随云端版本号
+	HTTPClient        *http.Client                // 可选自定义 HTTP 客户端（供测试注入）
+	OnChange          func()                      // 状态发生变化时触发通知
+	OnVersionFollow   func(oldVer, newVer string) // 自动跟随云端版本后回调（用于持久化与记录日志）
 }
 
 // CloudClient 封装 MCAP Inspector 云端认证、租约刷新、质检同步与上传授权接口
@@ -177,10 +178,10 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		httpClient:        httpCli,
 		onChange:          opts.OnChange,
 		onVersionFollow:   opts.OnVersionFollow,
-		locked:          true,
-		lockReason:      "正在连接云端…",
-		leaseMs:         25000,
-		progressReports: make(map[string]progressThrottleEntry),
+		locked:            true,
+		lockReason:        "正在连接云端…",
+		leaseMs:           25000,
+		progressReports:   make(map[string]progressThrottleEntry),
 		local: CloudLocalState{
 			Uploads:            make(map[string]UploadTaskState),
 			Reviews:            make(map[string]CloudReviewRecord),
@@ -214,8 +215,8 @@ func encodeLocalCredential(plain []byte) string {
 }
 
 func decodeLocalCredential(encoded string) ([]byte, error) {
-	if strings.HasPrefix(encoded, "local:") {
-		return base64.StdEncoding.DecodeString(strings.TrimPrefix(encoded, "local:"))
+	if after, ok := strings.CutPrefix(encoded, "local:"); ok {
+		return base64.StdEncoding.DecodeString(after)
 	}
 	return nil, fmt.Errorf("不支持的凭据编码格式")
 }
@@ -409,15 +410,9 @@ func (c *CloudClient) persistLocalSnapshot() error {
 		Reviews:            make(map[string]CloudReviewRecord, len(c.local.Reviews)),
 		ReviewSyncFailures: make(map[string]PendingReviewFailure, len(c.local.ReviewSyncFailures)),
 	}
-	for k, v := range c.local.Uploads {
-		copyState.Uploads[k] = v
-	}
-	for k, v := range c.local.Reviews {
-		copyState.Reviews[k] = v
-	}
-	for k, v := range c.local.ReviewSyncFailures {
-		copyState.ReviewSyncFailures[k] = v
-	}
+	maps.Copy(copyState.Uploads, c.local.Uploads)
+	maps.Copy(copyState.Reviews, c.local.Reviews)
+	maps.Copy(copyState.ReviewSyncFailures, c.local.ReviewSyncFailures)
 	stateDir := c.stateDir
 	store := c.store
 	c.mu.Unlock()
@@ -1387,10 +1382,7 @@ func (c *CloudClient) SyncPackages(ctx context.Context, root string, episodes []
 	c.mu.Unlock()
 
 	for offset := 0; offset < len(pkgs); offset += 500 {
-		end := offset + 500
-		if end > len(pkgs) {
-			end = len(pkgs)
-		}
+		end := min(offset+500, len(pkgs))
 		c.mu.Lock()
 		stillValid := !c.locked && c.device != nil && c.device.User.ID == owner
 		c.mu.Unlock()

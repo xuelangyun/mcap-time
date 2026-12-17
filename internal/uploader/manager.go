@@ -76,17 +76,17 @@ type Manager struct {
 	fileLimiter *DynamicLimiter
 	sse         *SSEHub
 
-	mu            sync.Mutex
-	queue         map[string]EpisodeRow
-	active        map[string]*activeTaskHandle
-	cancelled     map[string]bool
-	paused        bool
-	reconciling   bool
-	lastReconcile *ReconcileResult
-	lastAuth      lastOSSAuthSummary
-	netWaitNotice string
-	logs          []string
-	logSeq        uint64
+	mu                   sync.Mutex
+	queue                map[string]EpisodeRow
+	active               map[string]*activeTaskHandle
+	cancelled            map[string]bool
+	paused               bool
+	reconciling          bool
+	lastReconcile        *ReconcileResult
+	lastAuth             lastOSSAuthSummary
+	netWaitNotice        string
+	logs                 []string
+	logSeq               uint64
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
 	internalMu           sync.Mutex
@@ -128,13 +128,7 @@ func fileConcurrencyForPackages(pkgConcurrency int) int {
 	if pkgConcurrency < 1 {
 		pkgConcurrency = DefaultUploadConcurrency
 	}
-	n := pkgConcurrency * 2
-	if n < 4 {
-		n = 4
-	}
-	if n > 12 {
-		n = 12
-	}
+	n := min(max(pkgConcurrency*2, 4), 12)
 	return n
 }
 
@@ -217,11 +211,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.bgWG.Add(1)
 	go m.backgroundLoop()
 
-	m.bgWG.Add(1)
-	go func() {
-		defer m.bgWG.Done()
+	m.bgWG.Go(func() {
 		_ = m.cloud.Refresh(m.ctx)
-	}()
+	})
 
 	return m, nil
 }
@@ -1019,10 +1011,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 		if ctx.Err() != nil || m.cloud.AssertAllowed() != nil {
 			break
 		}
-		end := offset + 100
-		if end > len(candidates) {
-			end = len(candidates)
-		}
+		end := min(offset+100, len(candidates))
 		batch := candidates[offset:end]
 
 		var available []UploadCandidate
@@ -2416,9 +2405,9 @@ func parseDecimalUnixNS(nsStr, secStr string) uint64 {
 	if s == "" {
 		return 0
 	}
-	if dot := strings.IndexByte(s, '.'); dot >= 0 {
-		secPart := s[:dot]
-		fracPart := s[dot+1:]
+	if before, after, ok := strings.Cut(s, "."); ok {
+		secPart := before
+		fracPart := after
 		if len(fracPart) > 9 {
 			fracPart = fracPart[:9]
 		} else if len(fracPart) < 9 {
@@ -2620,15 +2609,15 @@ func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, l
 		AutomaticAcceptance:     autoAccept,
 		Concurrency:             settings.Concurrency,
 		MultipartThresholdBytes: MultipartThreshold,
-		PartAllocationRule:  "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB（1 MiB 对齐）自适应分片并按分片数阶梯分配 1~12 路并发",
-		NetWaitMinutes:      settings.NetWaitMinutes,
-		LastAuthorizedAt:    lastAuth.AuthorizedAt,
-		LastEpisodeID:       lastAuth.EpisodeID,
-		LastUploadID:        lastAuth.UploadID,
-		LastPrefix:          lastAuth.Prefix,
-		LastAccessKeyID:     lastAuth.AccessKeyID,
-		LastAccessKeySecret: lastAuth.AccessKeySecret,
-		LastSecurityToken:   lastAuth.SecurityToken,
+		PartAllocationRule:      "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB（1 MiB 对齐）自适应分片并按分片数阶梯分配 1~12 路并发",
+		NetWaitMinutes:          settings.NetWaitMinutes,
+		LastAuthorizedAt:        lastAuth.AuthorizedAt,
+		LastEpisodeID:           lastAuth.EpisodeID,
+		LastUploadID:            lastAuth.UploadID,
+		LastPrefix:              lastAuth.Prefix,
+		LastAccessKeyID:         lastAuth.AccessKeyID,
+		LastAccessKeySecret:     lastAuth.AccessKeySecret,
+		LastSecurityToken:       lastAuth.SecurityToken,
 	}
 }
 

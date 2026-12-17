@@ -213,11 +213,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		}
 
 		combined := scanAPIResponse{
-			ScanResult: scanner.ScanResult{
-				RootPath: strings.Join(paths, "; "),
-				Level:    "multi",
-				Workers:  workers,
-			},
+			RootPath: strings.Join(paths, "; "),
+			Level:    "multi",
+			Workers:  workers,
 		}
 		topicSet := make(map[string]struct{})
 		scheduleSources := make([]string, 0, len(targets))

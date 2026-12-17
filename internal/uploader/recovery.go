@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -692,9 +693,7 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 				for _, drop := range []string{"robot-id", "robot_model", "device_kit_id", "software_baseline", "city", "state_province", "country"} {
 					delete(defaultsObj, drop)
 				}
-				for k, v := range defaultsObj {
-					metaObj[k] = v
-				}
+				maps.Copy(metaObj, defaultsObj)
 			}
 		}
 
