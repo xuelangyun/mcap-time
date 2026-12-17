@@ -100,6 +100,14 @@ function bindEvents() {
     scanResults.renderResults();
   });
 
+  el.scanDatesList.addEventListener("click", (evt) => {
+    const chip = evt.target.closest("[data-scan-date]");
+    if (!chip) return;
+    const dateKey = chip.dataset.scanDate || "";
+    state.selectedDate = state.selectedDate === dateKey ? "" : dateKey;
+    scanResults.renderResults();
+  });
+
   el.clearGroupBtn.addEventListener("click", () => {
     state.selectedGroupName = null;
     state.selectedGroupOperatorCode = null;

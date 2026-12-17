@@ -76,6 +76,12 @@ export function createScanResultsController({
     }
   }
 
+  // 获取单条明细归属的操作日期（按天 YYYY-MM-DD，缺失时归为未知日期）
+  function getItemDateKey(item) {
+    const d = String(item?.operateDate || "").trim();
+    return d || "未知日期";
+  }
+
   // 重置数据明细的所有过滤与排序条件
   function resetDetailFilters() {
     state.filterMode = "all";
@@ -85,6 +91,7 @@ export function createScanResultsController({
     state.detailDurationSort = "";
     state.durationMinSeconds = "";
     state.durationMaxSeconds = "";
+    state.selectedDate = "";
     el.detailStatusFilter.value = "";
     el.detailQcFilter.value = "";
     el.detailUploadFilter.value = "";
@@ -128,6 +135,7 @@ export function createScanResultsController({
 
       const groups = res.groups || [];
       const allEntries = [];
+      const dateMap = new Map();
       const groupMetrics = groups.map((group, groupIndex) => {
         let durationNs = 0;
         let frames = 0;
@@ -191,6 +199,25 @@ export function createScanResultsController({
             uploadedDurationNs += itemDuration;
           }
 
+          const dateKey = getItemDateKey(item);
+          let dateStat = dateMap.get(dateKey);
+          if (!dateStat) {
+            dateStat = {
+              dateKey,
+              itemCount: 0,
+              durationNs: 0,
+              passCount: 0,
+              failCount: 0,
+              pendingCount: 0
+            };
+            dateMap.set(dateKey, dateStat);
+          }
+          dateStat.itemCount++;
+          dateStat.durationNs += itemDuration;
+          if (qcStatus === "pass") dateStat.passCount++;
+          else if (qcStatus === "fail") dateStat.failCount++;
+          else dateStat.pendingCount++;
+
           if (anomaly) {
             errCount++;
             operatorMetric.errCount++;
@@ -251,6 +278,12 @@ export function createScanResultsController({
         entries.push(entry);
       }
 
+      const dateSummaries = [...dateMap.values()].sort((a, b) => {
+        if (a.dateKey === "未知日期") return 1;
+        if (b.dateKey === "未知日期") return -1;
+        return a.dateKey.localeCompare(b.dateKey);
+      });
+
       metricsCache = {
         scanResult: res,
         selectedTopic: state.selectedTopic,
@@ -267,6 +300,7 @@ export function createScanResultsController({
         pendingDurationNs,
         uploadedCount,
         uploadedDurationNs,
+        dateSummaries,
         groupMetrics,
         allEntries,
         entriesByGroupOperator
@@ -288,6 +322,7 @@ export function createScanResultsController({
       pendingDurationNs,
       uploadedCount,
       uploadedDurationNs,
+      dateSummaries,
       groupMetrics
     } = metricsCache;
 
@@ -306,6 +341,7 @@ export function createScanResultsController({
     el.sumPendingSub.textContent = `${pendingCount} 条`;
     el.sumUploadedDuration.textContent = formatHMS(uploadedDurationNs);
     el.sumUploadedSub.textContent = `${uploadedCount} 条`;
+    renderScanDates(dateSummaries);
 
     if ((res.level === "root" || res.level === "multi") && groupMetrics.length > 0) {
       el.groupOverviewContainer.appendChild(buildGroupOverview(groupMetrics));
@@ -326,11 +362,14 @@ export function createScanResultsController({
     const filterMode = state.filterMode;
     const qcFilter = state.detailQcFilter;
     const uploadFilter = state.detailUploadFilter;
+    const selectedDate = state.selectedDate;
     const hasDurationBound = minSeconds !== null || maxSeconds !== null;
 
     // 一次遍历同时完成未筛选状态计数与明细过滤，避免扫描两遍同一数组。
     for (const entry of allEntries) {
       if (!entry.anomaly) detailOkCount++;
+
+      if (selectedDate && getItemDateKey(entry.item) !== selectedDate) continue;
 
       if (statusFilter === "ok") {
         if (entry.anomaly) continue;
@@ -372,6 +411,9 @@ export function createScanResultsController({
       el.detailHeadingText.textContent = "数据明细";
       el.clearGroupBtn.hidden = true;
     }
+    if (selectedDate) {
+      el.detailHeadingText.textContent += ` · 日期 ${selectedDate}`;
+    }
     if (filteredEntries.length !== allEntries.length) {
       el.detailHeadingText.textContent += `（筛选 ${filteredEntries.length} / ${allEntries.length} 条）`;
     }
@@ -398,6 +440,31 @@ export function createScanResultsController({
       el.errorBanner.textContent = err.message || "明细表渲染失败";
       el.errorBanner.hidden = false;
     });
+  }
+
+  // 渲染「选择目录」右侧的按天日期标签，悬停展示明细并支持点击按天过滤
+  function renderScanDates(dateSummaries) {
+    el.scanDatesList.replaceChildren();
+    if (!dateSummaries || dateSummaries.length === 0) {
+      el.scanDatesSection.hidden = true;
+      return;
+    }
+    el.scanDatesSection.hidden = false;
+    const knownDayCount = dateSummaries.filter((d) => d.dateKey !== "未知日期").length;
+    el.scanDatesLabel.textContent = knownDayCount > 0 ? `统计日期 (${knownDayCount}天)` : "统计日期";
+
+    for (const ds of dateSummaries) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "scan-date-chip mono";
+      btn.dataset.scanDate = ds.dateKey;
+      const isActive = state.selectedDate === ds.dateKey;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.textContent = ds.dateKey;
+      btn.title = `日期 ${ds.dateKey}：共 ${ds.itemCount} 条（合格 ${ds.passCount} / 不合格 ${ds.failCount} / 待检 ${ds.pendingCount}），时长 ${formatHMS(ds.durationNs)}；点击按此日期筛选明细`;
+      el.scanDatesList.appendChild(btn);
+    }
   }
 
   function sortByDuration(entries, getDuration, direction) {

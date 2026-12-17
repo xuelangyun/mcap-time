@@ -35,6 +35,10 @@
               <span class="inline-label">目录路径</span>
               <button type="button" id="browseBtn" class="btn btn-secondary">选择目录</button>
               <button type="button" id="clearPathsBtn" class="btn btn-ghost btn-sm" hidden>清空</button>
+              <div class="scan-dates-inline" id="scanDatesSection" aria-label="本次统计覆盖日期" hidden>
+                <span class="inline-label scan-dates-label" id="scanDatesLabel">统计日期</span>
+                <div class="scan-dates-list" id="scanDatesList" role="group" aria-label="按日期筛选明细"></div>
+              </div>
             </div>
             <div class="scan-toolbar-right">
               <label class="scan-option" title="选中 data_original 或其下任务目录时，自动联动扫描同级 fail_data">
