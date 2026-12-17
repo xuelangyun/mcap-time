@@ -5,7 +5,7 @@
 ## 1. 项目概述与技术栈
 
 - **定位**：MCAP 采集数据视频时长统计与人员工时入库分析工具（本地单文件 Web 服务）。
-- **语言与运行时**：Go `1.26.0`（见 [go.mod](go.mod)），全量支持 `CGO_ENABLED=0` 静态打包。
+- **语言与运行时**：Go `1.27.0`（见 [go.mod](go.mod)），全量支持 `CGO_ENABLED=0` 静态打包。
 - **核心依赖**：
   - `github.com/foxglove/mcap/go/mcap`：MCAP 底层协议支持。
   - `modernc.org/sqlite`：纯 Go SQLite 驱动（驱动名 `"sqlite"`，严禁引入需要 CGO 的 `go-sqlite3`）。
@@ -65,6 +65,10 @@
 - **注释规范**：所有新增函数、方法、结构体字段与复杂逻辑必须有简明简体中文注释；不要逐行加无意义注释。
 - **参数规范**：禁止在 Go 函数签名中使用 `map` 作为入参，参数必须定义为具名结构体或基础类型。
 - **格式与变更范围**：仅格式化修改的代码块，不自动格式化无关文件。
+- **前端开发规范（参考 [Chrome Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance)）**：
+  - 优先采用原生 Web 平台能力（`<dialog>` + `@starting-style`/`allow-discrete` 过渡动画、`<details>`/`::details-content`、`Container Queries`、`Popover API`、`scrollbar-gutter: stable`、`color-mix()`、原生 ES Modules），不引入前端框架或构建工具链；
+  - 遵循 Baseline 渐进增强与 `@supports` 回退，所有过渡/动画必须包裹在 `@media (prefers-reduced-motion: no-preference)` 中；
+  - 聚焦 Core Web Vitals（LCP / CLS / INP）：长表格行使用 `content-visibility: auto` + `contain-intrinsic-size`，卡片容器使用 `contain: layout style`，高频 SSE/输入更新通过 `requestAnimationFrame` 合并并复用表格骨架与滚动位置，避免 layout thrashing 与折叠区域的无效 DOM 写入；大数据列表采用事件委托与 `scheduler.yield()` 分批构建。
 - **常用验证命令**：
   ```powershell
   Get-Content -Raw web/app.js | node --check --input-type=module
@@ -81,6 +85,10 @@
   ```
 
 ## 5. 持续改进记录
+
+- **2026-12-17**：遵循 [Chrome Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance) 优化前端整体布局、视觉层次与运行性能，并将该指南固化进 `AGENTS.md`：启用 `scrollbar-gutter: stable` 消除切页布局抖动，升级吸顶毛玻璃顶栏、胶囊分段页签、KPI 卡片容器查询自适应（`@container`）及 `<dialog>` 原生 `@starting-style` 进出场过渡；为数据表格行与卡片启用 `content-visibility: auto` 与 `contain: layout style`；重构「数据上传」列表渲染为复用表格骨架与保留滚动位置，并将折叠态实时日志改为按需展开渲染以显著降低高频 SSE 下的主线程开销。
+
+- **2026-12-17**：升级模块目标版本至 Go `1.27.0` 并执行 `go fix ./...` 现代化重构（`errors.AsType`、`WaitGroup.Go`、结构体提升字段字面量、`slices.Contains`、`strings.SplitSeq`、`maps.Copy`、`min`/`max`）；新增上传设置「自动跟随云端版本策略（`autoFollowVersion`）」开关，并补全 `docs/database.md` 实体关系图中文注释。
 
 - **2026-12-17**：同步对齐 MCAP Inspector `1.2.18`：默认兼容客户端版本升级为 `1.2.18`；新增 OSS 内网端点无签名 `HEAD` 自动探测（60s 健康缓存 TTL）与运行期网络失败自动回退公网（10m 冷却期，并发失败优先）；接入多目录上传管理（新增 SQLite `upload_directories` 表与 `/api/upload/roots/add`、`/api/upload/roots/remove` 接口，支持多盘同时挂载、防目录重叠、跨盘按 `task/uuid` 去重、按盘轮询交错调度与前端多目录标签条管理）。
 

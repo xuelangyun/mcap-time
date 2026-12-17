@@ -424,6 +424,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     });
 
+    el.uploadLogDetails?.addEventListener("toggle", () => {
+      if (el.uploadLogDetails.open) {
+        renderLogs(true);
+      }
+    });
+
     window.addEventListener("beforeunload", closeEvents);
   }
 
@@ -876,10 +882,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.upKpiCloudSub.textContent = c.session ? `${c.session.username} 累计合格` : "登录后同步";
   }
 
-  function renderLogs() {
+  function renderLogs(force = false) {
     el.uploadLogCount.textContent = String(logLines.length);
+    if (!force && el.uploadLogDetails && !el.uploadLogDetails.open) {
+      return;
+    }
     const box = el.uploadLogBox;
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    const atBottom = force || box.scrollHeight - box.scrollTop - box.clientHeight < 28;
     box.textContent = logLines.join("\n");
     if (atBottom) {
       box.scrollTop = box.scrollHeight;
@@ -943,45 +952,53 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       return;
     }
 
-    const wrap = document.createElement("div");
-    wrap.className = "table-wrapper upload-table-wrapper";
-    wrap.tabIndex = 0;
-    wrap.setAttribute("role", "region");
-    wrap.setAttribute("aria-labelledby", "uploadTableHeading");
-    const table = document.createElement("table");
-    table.className = "result-table upload-data-table";
+    let wrap = el.uploadTableContainer.querySelector(".upload-table-wrapper");
+    let tbody = wrap?.querySelector("tbody");
+    if (!wrap || !tbody) {
+      wrap = document.createElement("div");
+      wrap.className = "table-wrapper upload-table-wrapper";
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-labelledby", "uploadTableHeading");
+      const table = document.createElement("table");
+      table.className = "result-table upload-data-table";
 
-    const colgroup = document.createElement("colgroup");
-    for (const colClass of [
-      "col-up-id",
-      "col-up-qc",
-      "col-up-dur",
-      "col-up-size",
-      "col-up-status",
-      "col-up-actions"
-    ]) {
-      const col = document.createElement("col");
-      col.className = colClass;
-      colgroup.appendChild(col);
+      const colgroup = document.createElement("colgroup");
+      for (const colClass of [
+        "col-up-id",
+        "col-up-qc",
+        "col-up-dur",
+        "col-up-size",
+        "col-up-status",
+        "col-up-actions"
+      ]) {
+        const col = document.createElement("col");
+        col.className = colClass;
+        colgroup.appendChild(col);
+      }
+      table.appendChild(colgroup);
+
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const [label, cls] of [
+        ["数据目录 (task/uuid)", ""],
+        ["质检", "center-col"],
+        ["采集时长", "num-col"],
+        ["大小", "num-col"],
+        ["上传状态与进度", ""],
+        ["操作", "center-col"]
+      ]) {
+        hr.appendChild(createPlainHeaderCell(label, cls));
+      }
+      thead.appendChild(hr);
+      table.appendChild(thead);
+
+      tbody = document.createElement("tbody");
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      el.uploadTableContainer.replaceChildren(wrap);
     }
-    table.appendChild(colgroup);
 
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    for (const [label, cls] of [
-      ["数据目录 (task/uuid)", ""],
-      ["质检", "center-col"],
-      ["采集时长", "num-col"],
-      ["大小", "num-col"],
-      ["上传状态与进度", ""],
-      ["操作", "center-col"]
-    ]) {
-      hr.appendChild(createPlainHeaderCell(label, cls));
-    }
-    thead.appendChild(hr);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
     const frag = document.createDocumentFragment();
     const canAct = Boolean(liveState.cloud?.loggedIn && !liveState.cloud?.locked);
 
@@ -1120,10 +1137,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       frag.appendChild(tr);
     }
 
-    tbody.appendChild(frag);
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    el.uploadTableContainer.replaceChildren(wrap);
+    tbody.replaceChildren(frag);
   }
 
   return {
