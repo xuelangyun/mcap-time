@@ -151,6 +151,7 @@ export function createStatsController({
     state.statsFilter.scanStatus = el.statsScanStatusSelect.value;
     state.statsFilter.uploaded = el.statsUploadedSelect.value;
     state.statsFilter.keyword = el.statsKeywordInput.value.trim();
+    updateMoreFilterBadge();
   }
 
   function syncInputsFromFilter() {
@@ -162,6 +163,15 @@ export function createStatsController({
     el.statsScanStatusSelect.value = state.statsFilter.scanStatus;
     el.statsUploadedSelect.value = state.statsFilter.uploaded;
     el.statsKeywordInput.value = state.statsFilter.keyword;
+    updateMoreFilterBadge();
+  }
+
+  function updateMoreFilterBadge() {
+    if (!el.statsMoreFilterBadge) return;
+    const f = state.statsFilter;
+    const count = [f.taskCode, f.qcStatus, f.scanStatus, f.uploaded].filter(Boolean).length;
+    el.statsMoreFilterBadge.textContent = String(count);
+    el.statsMoreFilterBadge.hidden = count === 0;
   }
 
   function buildFilterQuery() {

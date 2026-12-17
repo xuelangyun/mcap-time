@@ -329,9 +329,19 @@ summary:focus-visible,
   background: var(--surface);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);
-  padding: 1.5rem 1rem;
+  padding: 2rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
   text-align: center;
   color: var(--text-muted);
+}
+
+.empty-state p {
+  margin: 0;
+  max-width: 560px;
+  line-height: 1.55;
 }
 
 /* 原生手风琴分组样式 */
@@ -833,7 +843,8 @@ dialog[open] .dialog-shell {
   gap: 0.6rem;
 }
 
-.dialog-header h1 {
+.dialog-header h1,
+.dialog-header h2 {
   margin: 0;
   font-size: 0.98rem;
   font-weight: 700;
@@ -2085,13 +2096,62 @@ th[aria-sort="descending"] .sort-indicator::after {
   white-space: nowrap;
 }
 
-.stats-filter-grid {
+.stats-filter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.stats-filter-primary,
+.stats-filter-secondary {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 0.45rem 0.6rem;
-  padding-top: 0.45rem;
-  border-top: 1px solid var(--border);
+}
+
+.stats-more-filters {
+  border-top: 1px dashed var(--border);
+  padding-top: 0.35rem;
+}
+
+.stats-more-filters-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  padding: 0.14rem 0.25rem;
+  border-radius: 5px;
+}
+
+.stats-more-filters-summary::-webkit-details-marker {
+  display: none;
+}
+
+.stats-more-filters-summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.stats-more-filters[open] .stats-more-filters-summary::before {
+  transform: rotate(90deg);
+}
+
+.stats-more-filters-summary:hover {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.stats-more-filters[open] .stats-filter-secondary {
+  margin-top: 0.45rem;
 }
 
 .filter-field {
@@ -2718,6 +2778,12 @@ dialog::backdrop {
 }
 
 /* 上传目录与操作工具栏 */
+.upload-control-divider {
+  height: 1px;
+  background: var(--border);
+  margin-block: 0.1rem;
+}
+
 .upload-actions-row {
   gap: 0.55rem 0.85rem;
 }
@@ -2841,6 +2907,21 @@ dialog::backdrop {
   border-radius: 8px;
   background: var(--surface-subtle);
   transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.upload-progress-box.is-idle {
+  gap: 0.25rem;
+  padding: 0.42rem 0.72rem;
+}
+
+.upload-progress-box.is-idle .upload-progress-bar,
+.upload-progress-box.is-idle .upload-progress-sub {
+  display: none;
+}
+
+.upload-progress-box.is-idle .upload-log-inline {
+  margin-top: 0;
+  padding-top: 0.2rem;
 }
 
 .upload-progress-box.is-active {

@@ -97,7 +97,8 @@
 
     <section class="results-section" id="resultsSection" aria-label="统计结果明细">
       <div class="empty-state" id="emptyState">
-        <p>请输入或浏览选择 <code>data_original</code> 根目录、任务目录（如 <code>293120_460675</code>）或单条数据目录，点击“开始统计”。</p>
+        <p>选择 <code>data_original</code> 根目录、任务目录或单条数据目录即可开始统计与质检排查。</p>
+        <button type="button" id="emptyBrowseBtn" class="btn btn-primary btn-sm">选择目录开始统计</button>
       </div>
       <div id="groupOverviewContainer"></div>
       <div class="detail-panel" id="detailPanel" hidden>
@@ -155,7 +156,7 @@
       <section class="toolbar-card stats-toolbar" aria-label="人员时长统计操作与筛选">
         <div class="stats-actions-row">
           <div class="stats-actions-left">
-            <button type="button" id="statsIngestBtn" class="btn btn-primary btn-sm">扫描磁盘入库</button>
+            <button type="button" id="statsIngestBtn" class="btn btn-secondary btn-sm">扫描磁盘入库</button>
             <button type="button" id="openScheduleBtn" class="btn btn-secondary btn-sm">排班配置</button>
             <button type="button" id="refreshStatsBtn" class="btn btn-secondary btn-sm">刷新统计</button>
           </div>
@@ -165,60 +166,70 @@
           </div>
         </div>
 
-        <form id="statsFilterForm" class="stats-filter-grid">
-          <label class="filter-field">
-            <span>开始日期</span>
-            <input type="date" id="statsDateFrom">
-          </label>
-          <label class="filter-field">
-            <span>结束日期</span>
-            <input type="date" id="statsDateTo">
-          </label>
-          <label class="filter-field">
-            <span>采集人员</span>
-            <select id="statsOperatorSelect">
-              <option value="">全部人员</option>
-            </select>
-          </label>
-          <label class="filter-field">
-            <span>任务编号</span>
-            <select id="statsTaskSelect">
-              <option value="">全部任务</option>
-            </select>
-          </label>
-          <label class="filter-field">
-            <span>质检状态</span>
-            <select id="statsQcSelect">
-              <option value="">全部状态</option>
-              <option value="pass">合格 (pass)</option>
-              <option value="fail">不合格 (fail)</option>
-              <option value="pending">待质检 (pending)</option>
-            </select>
-          </label>
-          <label class="filter-field">
-            <span>数据状态</span>
-            <select id="statsScanStatusSelect">
-              <option value="">全部状态</option>
-              <option value="ok">正常</option>
-              <option value="error">异常</option>
-            </select>
-          </label>
-          <label class="filter-field">
-            <span>上传状态</span>
-            <select id="statsUploadedSelect">
-              <option value="">全部</option>
-              <option value="yes">已上传</option>
-              <option value="no">未上传</option>
-            </select>
-          </label>
-          <label class="filter-field filter-field-wide">
-            <span>关键字</span>
-            <input type="search" id="statsKeywordInput" placeholder="搜索文件夹名 / 任务 / 质检员 / SN">
-          </label>
-          <div class="filter-actions">
-            <button type="submit" class="btn btn-primary btn-sm">筛选</button>
-            <button type="button" id="statsResetFilterBtn" class="btn btn-secondary btn-sm">重置</button>
+        <form id="statsFilterForm" class="stats-filter-form">
+          <div class="stats-filter-primary">
+            <label class="filter-field">
+              <span>开始日期</span>
+              <input type="date" id="statsDateFrom">
+            </label>
+            <label class="filter-field">
+              <span>结束日期</span>
+              <input type="date" id="statsDateTo">
+            </label>
+            <label class="filter-field">
+              <span>采集人员</span>
+              <select id="statsOperatorSelect">
+                <option value="">全部人员</option>
+              </select>
+            </label>
+            <label class="filter-field filter-field-wide">
+              <span>关键字</span>
+              <input type="search" id="statsKeywordInput" placeholder="搜索文件夹名 / 任务 / 质检员 / SN">
+            </label>
+            <div class="filter-actions">
+              <button type="submit" class="btn btn-secondary btn-sm">筛选</button>
+              <button type="button" id="statsResetFilterBtn" class="btn btn-ghost btn-sm">重置</button>
+            </div>
           </div>
+          <details id="statsMoreFilters" class="stats-more-filters">
+            <summary class="stats-more-filters-summary">
+              <span>高级筛选（任务 / 质检 / 数据状态 / 上传）</span>
+              <span id="statsMoreFilterBadge" class="tab-count-badge tabular" hidden>0</span>
+            </summary>
+            <div class="stats-filter-secondary">
+              <label class="filter-field">
+                <span>任务编号</span>
+                <select id="statsTaskSelect">
+                  <option value="">全部任务</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>质检状态</span>
+                <select id="statsQcSelect">
+                  <option value="">全部状态</option>
+                  <option value="pass">合格 (pass)</option>
+                  <option value="fail">不合格 (fail)</option>
+                  <option value="pending">待质检 (pending)</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>数据状态</span>
+                <select id="statsScanStatusSelect">
+                  <option value="">全部状态</option>
+                  <option value="ok">正常</option>
+                  <option value="error">异常</option>
+                </select>
+              </label>
+              <label class="filter-field">
+                <span>上传状态</span>
+                <select id="statsUploadedSelect">
+                  <option value="">全部</option>
+                  <option value="yes">已上传</option>
+                  <option value="no">未上传</option>
+                </select>
+              </label>
+            </div>
+          </details>
         </form>
         <p class="error-banner" id="statsErrorBanner" role="alert" hidden></p>
         <p class="status-notice" id="statsNoticeBanner" aria-live="polite" hidden></p>
@@ -288,7 +299,7 @@
     </div>
 
     <div id="uploadPanel" role="tabpanel" aria-labelledby="tabUploadBtn" class="tab-panel upload-panel" hidden>
-      <section class="toolbar-card upload-cloud-card" aria-label="云端账号与服务连接">
+      <section class="toolbar-card upload-control-card upload-cloud-card upload-toolbar-card" aria-label="云端连接与上传控制">
         <div class="upload-cloud-bar">
           <div class="upload-cloud-status">
             <span class="badge" id="uploadCloudBadge">连接中</span>
@@ -332,9 +343,9 @@
         <p class="error-banner" id="uploadErrorBanner" role="alert" hidden></p>
         <p class="status-notice" id="uploadNoticeBanner" aria-live="polite" hidden></p>
         <div class="warning-banner" id="uploadWarnBanner" role="status" hidden></div>
-      </section>
 
-      <section class="toolbar-card upload-toolbar-card" aria-label="上传目录与队列控制">
+        <div class="upload-control-divider" aria-hidden="true"></div>
+
         <div class="stats-actions-row upload-actions-row">
           <div class="stats-actions-left">
             <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">添加上传目录</button>
@@ -347,13 +358,13 @@
           <div class="stats-actions-right">
             <div class="upload-root-pill">
               <span class="upload-root-label">目录</span>
-              <span class="db-path-note mono" id="uploadRootNote" title="当前已挂载的上传采集根目录">尚未选择目录（支持添加多个目录，需手动点击开始上传）</span>
+              <span class="db-path-note mono" id="uploadRootNote" title="当前已挂载的上传采集根目录">尚未选择目录</span>
             </div>
           </div>
         </div>
         <div class="upload-roots-bar" id="uploadRootsList" aria-label="已挂载上传目录" hidden></div>
 
-        <div class="upload-progress-box">
+        <div class="upload-progress-box is-idle">
           <div class="upload-progress-head">
             <span id="uploadProgressLabel">等待任务</span>
             <span class="tabular mono" id="uploadProgressStats">0.0% · 0 B / 0 B</span>
@@ -423,7 +434,7 @@
         </div>
         <div id="uploadTableContainer">
           <div class="empty-state">
-            <p>请先登录 MCAP Inspector 云端账号并点击「选择上传目录」打开采集根目录（包含任务子目录的目录或 <code>data_original</code>）。</p>
+            <p>登录云端账号并添加采集根目录（如 <code>data_original</code>）后，即可核对状态并手动开始上传。</p>
           </div>
         </div>
       </section>
@@ -433,7 +444,7 @@
   <dialog id="uploadSettingsDialog" closedby="any" aria-labelledby="uploadSettingsTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="uploadSettingsTitle">数据上传设置</h1>
+        <h2 id="uploadSettingsTitle">数据上传设置</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
         </form>
@@ -482,7 +493,7 @@
   <dialog id="uploadOssConfigDialog" class="wide-dialog" closedby="any" aria-labelledby="uploadOssConfigTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="uploadOssConfigTitle">当前 OSS 上传配置与授权详情</h1>
+        <h2 id="uploadOssConfigTitle">当前 OSS 上传配置与授权详情</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
         </form>
@@ -505,7 +516,7 @@
   <dialog id="episodeDetailDialog" class="wide-dialog" closedby="any" aria-labelledby="epDetailTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="epDetailTitle">单条数据全量详情</h1>
+        <h2 id="epDetailTitle">单条数据全量详情</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
         </form>
@@ -517,7 +528,7 @@
   <dialog id="scheduleDialog" class="wide-dialog" closedby="any" aria-labelledby="scheduleDialogTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="scheduleDialogTitle">人员排班配置（未找到磁盘 人员.txt 时使用）</h1>
+        <h2 id="scheduleDialogTitle">人员排班配置（未找到磁盘 人员.txt 时使用）</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
         </form>
@@ -570,7 +581,7 @@
   <dialog id="dirDialog" closedby="any" aria-labelledby="dirDialogTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="dirDialogTitle">选择数据目录</h1>
+        <h2 id="dirDialogTitle">选择数据目录</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭目录浏览窗口">关闭</button>
         </form>
@@ -603,7 +614,7 @@
   <dialog id="deleteDialog" aria-labelledby="deleteDialogTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="deleteDialogTitle">确认删除该条数据？</h1>
+        <h2 id="deleteDialogTitle">确认删除该条数据？</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭删除确认窗口">关闭</button>
         </form>
@@ -642,7 +653,7 @@
   <dialog id="shutdownDialog" aria-labelledby="shutdownDialogTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h1 id="shutdownDialogTitle">确认安全退出？</h1>
+        <h2 id="shutdownDialogTitle">确认安全退出？</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭退出确认窗口">关闭</button>
         </form>

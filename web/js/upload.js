@@ -824,13 +824,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     renderRootsList(lib);
 
     if (dirs.length > 1) {
-      el.uploadRootNote.textContent = `已挂载 ${dirs.length} 个目录（跨盘自动去重、轮询调度）`;
+      el.uploadRootNote.textContent = `已挂载 ${dirs.length} 个目录（跨盘去重 · 轮询调度）`;
       el.uploadRootNote.title = dirs.map((d) => d.path).join("\n");
     } else if (dirs.length === 1) {
       el.uploadRootNote.textContent = dirs[0].path;
       el.uploadRootNote.title = dirs[0].path;
     } else {
-      el.uploadRootNote.textContent = lib.root || "尚未选择目录（支持添加多个目录，需手动点击开始上传）";
+      el.uploadRootNote.textContent = lib.root || "尚未选择目录";
       el.uploadRootNote.title = lib.root || "";
     }
     el.uploadRefreshLibBtn.disabled = !hasRoots;
@@ -845,10 +845,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const progressBox = el.uploadTotalProgress.closest(".upload-progress-box");
     const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
     const isActive = !snap.paused && ((sum.activeCount || 0) > 0 || (sum.queuedCount || 0) > 0);
+    const isIdle = !snap.paused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
     if (progressBox) {
       progressBox.classList.toggle("is-paused", Boolean(snap.paused));
       progressBox.classList.toggle("is-active", isActive);
       progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
+      progressBox.classList.toggle("is-idle", isIdle);
     }
     if (snap.paused) {
       el.uploadProgressLabel.textContent = "上传已全局暂停";
