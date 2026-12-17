@@ -292,8 +292,10 @@
         <div class="upload-cloud-bar">
           <div class="upload-cloud-status">
             <span class="badge" id="uploadCloudBadge">连接中</span>
-            <strong id="uploadAccountName">未登录</strong>
-            <span class="upload-cloud-meta" id="uploadCloudMeta">正在检查云端策略…</span>
+            <div class="upload-account-info">
+              <strong id="uploadAccountName">未登录</strong>
+              <span class="upload-cloud-meta" id="uploadCloudMeta">正在检查云端策略…</span>
+            </div>
           </div>
           <div class="upload-cloud-actions">
             <button type="button" id="uploadRefreshCloudBtn" class="btn btn-secondary btn-sm">刷新云端</button>
@@ -333,16 +335,20 @@
       </section>
 
       <section class="toolbar-card upload-toolbar-card" aria-label="上传目录与队列控制">
-        <div class="stats-actions-row">
+        <div class="stats-actions-row upload-actions-row">
           <div class="stats-actions-left">
             <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">选择上传目录</button>
             <button type="button" id="uploadRefreshLibBtn" class="btn btn-secondary btn-sm" disabled>刷新目录</button>
+            <span class="upload-btn-divider" aria-hidden="true"></span>
             <button type="button" id="uploadCheckOnlyBtn" class="btn btn-secondary btn-sm" disabled>核对云端状态</button>
             <button type="button" id="uploadReconcileBtn" class="btn btn-primary btn-sm" disabled>开始上传全部合格数据</button>
             <button type="button" id="uploadPauseResumeBtn" class="btn btn-secondary btn-sm" disabled>暂停上传</button>
           </div>
           <div class="stats-actions-right">
-            <span class="db-path-note mono" id="uploadRootNote" title="当前打开的上传采集根目录">尚未选择目录（选择后需手动点击开始上传）</span>
+            <div class="upload-root-pill">
+              <span class="upload-root-label">目录</span>
+              <span class="db-path-note mono" id="uploadRootNote" title="当前打开的上传采集根目录">尚未选择目录（选择后需手动点击开始上传）</span>
+            </div>
           </div>
         </div>
 
@@ -385,33 +391,33 @@
           <strong class="kpi-value tabular mono" id="upKpiPendingDuration">00:00:00</strong>
           <span class="kpi-sub tabular" id="upKpiPendingSub">0 条待传</span>
         </div>
-        <div class="kpi-card">
+        <div class="kpi-card is-speed">
           <span class="kpi-label">实时上传速率</span>
           <strong class="kpi-value tabular mono" id="upKpiSpeed">0.00 MB/s</strong>
           <span class="kpi-sub tabular" id="upKpiSpeedSub">0.0 Mbps · ETA -</span>
         </div>
-        <div class="kpi-card">
+        <div class="kpi-card is-cloud">
           <span class="kpi-label">云端账号累计合格</span>
           <strong class="kpi-value tabular mono" id="upKpiCloudDuration">00:00:00</strong>
           <span class="kpi-sub tabular" id="upKpiCloudSub">以云端验收为准</span>
         </div>
       </section>
 
-      <section class="stats-section-card" aria-label="上传数据列表">
-        <div class="detail-toolbar">
-          <div class="detail-heading-group">
+      <section class="stats-section-card upload-list-card" aria-label="上传数据列表">
+        <div class="detail-toolbar upload-list-toolbar">
+          <div class="upload-list-head">
             <h2 class="results-section-heading" id="uploadTableHeading">数据列表</h2>
-            <div class="filter-buttons" id="uploadFilterChips" role="group" aria-label="上传条目筛选">
-              <button type="button" class="chip-btn is-active" data-upload-filter="all">全部 (<span id="upCountAll">0</span>)</button>
-              <button type="button" class="chip-btn" data-upload-filter="todo">待上传 (<span id="upCountTodo">0</span>)</button>
-              <button type="button" class="chip-btn" data-upload-filter="active">上传中 (<span id="upCountActive">0</span>)</button>
-              <button type="button" class="chip-btn" data-upload-filter="done">已上传 (<span id="upCountDone">0</span>)</button>
-              <button type="button" class="chip-btn" data-upload-filter="error">异常/重试 (<span id="upCountErr">0</span>)</button>
-              <button type="button" class="chip-btn" data-upload-filter="other">待质检/不合格 (<span id="upCountOther">0</span>)</button>
+            <div class="detail-filters">
+              <input type="search" id="uploadKeywordInput" class="upload-search-input" placeholder="筛选任务目录 / UUID / 错误信息" aria-label="关键字筛选上传数据">
             </div>
           </div>
-          <div class="detail-filters">
-            <input type="search" id="uploadKeywordInput" class="upload-search-input" placeholder="筛选任务目录 / UUID / 错误信息" aria-label="关键字筛选上传数据">
+          <div class="filter-buttons upload-filter-chips" id="uploadFilterChips" role="group" aria-label="上传条目筛选">
+            <button type="button" class="chip-btn is-active" data-upload-filter="all">全部 (<span id="upCountAll">0</span>)</button>
+            <button type="button" class="chip-btn" data-upload-filter="todo">待上传 (<span id="upCountTodo">0</span>)</button>
+            <button type="button" class="chip-btn" data-upload-filter="active">上传中 (<span id="upCountActive">0</span>)</button>
+            <button type="button" class="chip-btn" data-upload-filter="done">已上传 (<span id="upCountDone">0</span>)</button>
+            <button type="button" class="chip-btn" data-upload-filter="error">异常/重试 (<span id="upCountErr">0</span>)</button>
+            <button type="button" class="chip-btn" data-upload-filter="other">待质检/不合格 (<span id="upCountOther">0</span>)</button>
           </div>
         </div>
         <div id="uploadTableContainer">

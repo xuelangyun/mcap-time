@@ -583,19 +583,35 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       return;
     }
     const modeLabel = ossCfg.useInternalEndpoint ? "内网" : "公网";
-    const parts = [
-      `OSS 桶: ${ossCfg.bucket}`,
-      `区域: ${ossCfg.region}`,
-      `端点(${modeLabel}): ${ossCfg.effectiveEndpoint}`,
-      `供应商前缀: ${ossCfg.supplierAbbr || "未配置"}`,
-      `包并发: ${ossCfg.concurrency} 包（分片按大小自适应分配 1~12 路）`
+    const items = [
+      ["OSS 桶", ossCfg.bucket || "-"],
+      ["区域", ossCfg.region || "-"],
+      [`端点 (${modeLabel})`, ossCfg.effectiveEndpoint || "-"],
+      ["供应商前缀", ossCfg.supplierAbbr || "未配置"],
+      ["并发策略", `${ossCfg.concurrency} 包 · 自适应分片 1~12 路`]
     ];
     if (ossCfg.lastPrefix) {
-      parts.push(`最近授权前缀: ${ossCfg.lastPrefix}`);
+      items.push(["最近授权前缀", ossCfg.lastPrefix]);
     }
-    const text = parts.join("  |  ");
-    el.uploadOssSummaryBar.textContent = text;
-    el.uploadOssSummaryBar.title = text;
+
+    const frag = document.createDocumentFragment();
+    for (const [label, value] of items) {
+      const chip = document.createElement("span");
+      chip.className = "upload-oss-chip";
+      const keyEl = document.createElement("span");
+      keyEl.className = "upload-oss-chip-key";
+      keyEl.textContent = label;
+      const valEl = document.createElement("span");
+      valEl.className = "upload-oss-chip-val mono";
+      valEl.textContent = value;
+      valEl.title = `${label}: ${value}`;
+      chip.append(keyEl, valEl);
+      frag.appendChild(chip);
+    }
+
+    const titleText = items.map(([k, v]) => `${k}: ${v}`).join(" | ");
+    el.uploadOssSummaryBar.replaceChildren(frag);
+    el.uploadOssSummaryBar.title = titleText;
     el.uploadOssSummaryBar.hidden = false;
   }
 
@@ -741,13 +757,21 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
     el.uploadTotalProgress.value = sum.liveProgress || 0;
     el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
+    const progressBox = el.uploadTotalProgress.closest(".upload-progress-box");
+    const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
+    const isActive = !snap.paused && ((sum.activeCount || 0) > 0 || (sum.queuedCount || 0) > 0);
+    if (progressBox) {
+      progressBox.classList.toggle("is-paused", Boolean(snap.paused));
+      progressBox.classList.toggle("is-active", isActive);
+      progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
+    }
     if (snap.paused) {
       el.uploadProgressLabel.textContent = "上传已全局暂停";
     } else if ((sum.activeCount || 0) > 0) {
       el.uploadProgressLabel.textContent = sum.partSummary ? `正在并发上传（${sum.partSummary}）` : "正在并发上传";
     } else if ((sum.queuedCount || 0) > 0) {
       el.uploadProgressLabel.textContent = "队列等待调度";
-    } else if (sum.passCount > 0 && sum.uploadedCount === sum.passCount) {
+    } else if (isAllDone) {
       el.uploadProgressLabel.textContent = "当前目录合格数据已全部上传";
     } else {
       el.uploadProgressLabel.textContent = "等待任务";
@@ -925,34 +949,51 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       } else if (task) {
         const stWrap = document.createElement("div");
         stWrap.className = "upload-row-status";
+        const head = document.createElement("div");
+        head.className = "upload-row-status-head";
         const badge = document.createElement("span");
         badge.className = `badge ${task.status === "error" ? "badge-err" : task.status === "completed" ? "badge-ok" : "badge-warn"}`;
         badge.textContent = UPLOAD_STATUS_LABELS[task.status] || task.status;
-        stWrap.appendChild(badge);
+        head.appendChild(badge);
 
         if (task.status === "uploading" || task.status === "verifying") {
-          const pct = ((task.progress || 0) * 100).toFixed(1);
+          const pctNum = Math.max(0, Math.min(100, (task.progress || 0) * 100));
+          const pct = pctNum.toFixed(1);
           const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
           const info = document.createElement("span");
-          info.className = "mono tabular";
-          info.textContent = ` ${pct}%${spd}`;
-          stWrap.appendChild(info);
+          info.className = "mono tabular upload-row-metric";
+          info.textContent = `${pct}%${spd}`;
+          head.appendChild(info);
+          stWrap.appendChild(head);
+
+          const track = document.createElement("div");
+          track.className = "upload-row-progress";
+          const fill = document.createElement("div");
+          fill.className = "upload-row-progress-fill";
+          fill.style.width = `${pct}%`;
+          track.appendChild(fill);
+          stWrap.appendChild(track);
+
           if (task.currentFile) {
             const cur = document.createElement("div");
-            cur.className = "upload-row-sub mono";
+            cur.className = "upload-row-sub upload-ep-file mono";
             cur.textContent = task.currentFile;
+            cur.title = task.currentFile;
             stWrap.appendChild(cur);
           }
-        } else if (task.error) {
-          const msg = document.createElement("div");
-          msg.className = "upload-row-err";
-          msg.textContent = task.error;
-          stWrap.appendChild(msg);
-        } else if (task.recoveryNote) {
-          const note = document.createElement("div");
-          note.className = "upload-row-sub";
-          note.textContent = task.recoveryNote;
-          stWrap.appendChild(note);
+        } else {
+          stWrap.appendChild(head);
+          if (task.error) {
+            const msg = document.createElement("div");
+            msg.className = "upload-row-err";
+            msg.textContent = task.error;
+            stWrap.appendChild(msg);
+          } else if (task.recoveryNote) {
+            const note = document.createElement("div");
+            note.className = "upload-row-sub";
+            note.textContent = task.recoveryNote;
+            stWrap.appendChild(note);
+          }
         }
         cStatus.appendChild(stWrap);
       } else {
@@ -963,6 +1004,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
 
       const cAct = createTableCell(tr, "操作", "actions-cell upload-col-actions");
+      const actGroup = document.createElement("div");
+      actGroup.className = "upload-actions-group";
       if (!ep.uploaded && !ep.error && ep.status === "pass") {
         if (task && ["queued", "preparing", "uploading"].includes(task.status)) {
           const cancelBtn = document.createElement("button");
@@ -971,16 +1014,16 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           cancelBtn.dataset.upAction = "cancel";
           cancelBtn.dataset.upId = ep.id;
           cancelBtn.textContent = "撤销";
-          cAct.appendChild(cancelBtn);
+          actGroup.appendChild(cancelBtn);
         } else {
           const actBtn = document.createElement("button");
           actBtn.type = "button";
-          actBtn.className = "action-btn";
+          actBtn.className = "action-btn action-btn-primary";
           actBtn.disabled = !canAct;
           actBtn.dataset.upAction = task?.status === "error" || task?.status === "paused" ? "retry" : "enqueue";
           actBtn.dataset.upId = ep.id;
           actBtn.textContent = task?.status === "error" || task?.status === "paused" ? "重试" : "上传";
-          cAct.appendChild(actBtn);
+          actGroup.appendChild(actBtn);
         }
       }
       const openBtn = document.createElement("button");
@@ -989,7 +1032,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       openBtn.dataset.upAction = "open";
       openBtn.dataset.upPath = ep.directory;
       openBtn.textContent = "打开目录";
-      cAct.appendChild(openBtn);
+      actGroup.appendChild(openBtn);
+      cAct.appendChild(actGroup);
 
       frag.appendChild(tr);
     }
