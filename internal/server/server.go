@@ -17,18 +17,20 @@ import (
 	"mcap-time/internal/scanner"
 	"mcap-time/internal/schedule"
 	"mcap-time/internal/statsdb"
+	"mcap-time/internal/uploader"
 )
 
 const maxScanReqBytes = 1 << 20 // 限制扫描请求 JSON 体为 1 MiB
 
 // Config 定义 HTTP 服务的启动配置
 type Config struct {
-	DefaultRoot     string         // 界面自动填充的默认目录路径
-	DefaultWorkers  int            // 扫描并发度（<=1 为单线程顺序扫描）
-	WebFS           fs.FS          // 嵌入的静态资源文件系统
-	Store           *statsdb.Store // SQLite 统计存储（可为 nil）
-	DBPath          string         // 数据库文件路径展示文本
-	RequestShutdown func()         // 收到本机安全退出请求时触发
+	DefaultRoot     string            // 界面自动填充的默认目录路径
+	DefaultWorkers  int               // 扫描并发度（<=1 为单线程顺序扫描）
+	WebFS           fs.FS             // 嵌入的静态资源文件系统
+	Store           *statsdb.Store    // SQLite 统计存储（可为 nil）
+	DBPath          string            // 数据库文件路径展示文本
+	Uploader        *uploader.Manager // 独立数据上传管理器（可为 nil）
+	RequestShutdown func()            // 收到本机安全退出请求时触发
 }
 
 // configResponse 描述 /api/config 接口返回结构体
@@ -40,6 +42,7 @@ type configResponse struct {
 	DBEnabled          bool   `json:"dbEnabled"`          // 是否启用 SQLite 统计入库
 	DBPath             string `json:"dbPath"`             // 数据库文件路径
 	TotalSavedEpisodes int    `json:"totalSavedEpisodes"` // 数据库已记录总条数
+	UploadActiveCount  int    `json:"uploadActiveCount"`  // 当前活跃上传任务数
 }
 
 // scanRequest 描述 /api/scan 请求结构体
@@ -109,6 +112,10 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				savedCount = c
 			}
 		}
+		uploadActive := 0
+		if cfg.Uploader != nil {
+			uploadActive = cfg.Uploader.State().Summary.ActiveCount
+		}
 		writeJSON(w, http.StatusOK, configResponse{
 			DefaultRoot:        cfg.DefaultRoot,
 			OS:                 runtime.GOOS,
@@ -117,6 +124,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			DBEnabled:          cfg.Store != nil,
 			DBPath:             cfg.DBPath,
 			TotalSavedEpisodes: savedCount,
+			UploadActiveCount:  uploadActive,
 		})
 	})
 
@@ -360,6 +368,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	registerVideoPlayback(mux)
 	registerStatsRoutes(mux, cfg.Store)
+	registerUploadRoutes(mux, cfg.Uploader)
 
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("GET /", fileServer)

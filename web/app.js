@@ -7,6 +7,8 @@ import { createDirectoryBrowser } from "./js/app/directory-browser.js";
 let noticeTimer = null;
 let statsController = null;
 let statsControllerPromise = null;
+let uploadController = null;
+let uploadControllerPromise = null;
 let detailRenderPending = false;
 
 const videoController = createVideoController({ el, showError });
@@ -36,6 +38,8 @@ async function init() {
   setupDialogLightDismissFallback(el.dirDialog);
   setupDialogLightDismissFallback(el.episodeDetailDialog);
   setupDialogLightDismissFallback(el.scheduleDialog);
+  setupDialogLightDismissFallback(el.uploadSettingsDialog);
+  setupDialogLightDismissFallback(el.uploadOssConfigDialog);
 
   let shouldRunDefaultScan = false;
   try {
@@ -49,6 +53,9 @@ async function init() {
     el.exitBtn.hidden = !cfg.canShutdown;
     if (typeof cfg.totalSavedEpisodes === "number") {
       el.savedCountBadge.textContent = String(cfg.totalSavedEpisodes);
+    }
+    if (typeof cfg.uploadActiveCount === "number") {
+      state.uploadActiveCount = cfg.uploadActiveCount;
     }
     if (cfg.dbPath) {
       el.dbPathNote.textContent = `SQLite: ${cfg.dbPath}`;
@@ -71,10 +78,18 @@ async function init() {
 
 function bindEvents() {
   directoryBrowser.bindEvents();
-  el.exitBtn.addEventListener("click", () => {
+  el.exitBtn.addEventListener("click", async () => {
     if (el.scanBtn.disabled) {
       showNotice("当前仍在扫描，请等待扫描完成后再安全退出。");
       return;
+    }
+    const cfg = await fetch("/api/config", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+    const activeUploads = cfg?.uploadActiveCount ?? state.uploadActiveCount ?? 0;
+    if (activeUploads > 0) {
+      el.shutdownUploadWarn.textContent = `当前仍有 ${activeUploads} 条数据正在上传，退出将安全暂停传输并保留断点，下次可自动续传。`;
+      el.shutdownUploadWarn.hidden = false;
+    } else {
+      el.shutdownUploadWarn.hidden = true;
     }
     el.shutdownError.hidden = true;
     el.shutdownError.textContent = "";
@@ -194,6 +209,11 @@ function bindEvents() {
     if (state.dirBrowsePurpose === "stats_ingest") {
       const stats = await ensureStatsController();
       await stats.runDirectIngest(picked);
+      return;
+    }
+    if (state.dirBrowsePurpose === "upload_root") {
+      const upload = await ensureUploadController();
+      await upload.openRoot(picked);
       return;
     }
     addPath(picked);
@@ -522,6 +542,9 @@ async function refreshSavedEpisodeCount() {
     if (typeof cfg.totalSavedEpisodes === "number") {
       el.savedCountBadge.textContent = String(cfg.totalSavedEpisodes);
     }
+    if (typeof cfg.uploadActiveCount === "number") {
+      state.uploadActiveCount = cfg.uploadActiveCount;
+    }
   } catch (_) {
     // 忽略刷新徽标时的瞬时网络错误
   }
@@ -553,34 +576,69 @@ async function ensureStatsController() {
   return statsControllerPromise;
 }
 
+// 首次进入数据上传页签时才下载并初始化上传模块。
+async function ensureUploadController() {
+  if (!uploadControllerPromise) {
+    uploadControllerPromise = import("./js/upload.js")
+      .then(async ({ createUploadController }) => {
+        uploadController = createUploadController({
+          state,
+          el,
+          loadDirectory,
+          formatHMS,
+          formatBytes,
+          QC_LABELS
+        });
+        await uploadController.init();
+        return uploadController;
+      })
+      .catch((err) => {
+        uploadControllerPromise = null;
+        throw err;
+      });
+  }
+  return uploadControllerPromise;
+}
+
 function bindTabEvents() {
+  const tabBtns = [el.tabScanBtn, el.tabStatsBtn, el.tabUploadBtn];
   el.tabScanBtn.addEventListener("click", () => switchTab("scan"));
   el.tabStatsBtn.addEventListener("click", () => switchTab("stats"));
-  for (const tabBtn of [el.tabScanBtn, el.tabStatsBtn]) {
+  el.tabUploadBtn.addEventListener("click", () => switchTab("upload"));
+  tabBtns.forEach((tabBtn, index) => {
     tabBtn.addEventListener("keydown", (evt) => {
       if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
         evt.preventDefault();
-        const next = tabBtn === el.tabScanBtn ? el.tabStatsBtn : el.tabScanBtn;
+        const delta = evt.key === "ArrowRight" ? 1 : -1;
+        const next = tabBtns[(index + delta + tabBtns.length) % tabBtns.length];
         next.focus();
       }
     });
-  }
+  });
 }
 
 async function switchTab(tab) {
   state.activeTab = tab;
-  const isScan = tab === "scan";
-  el.tabScanBtn.setAttribute("aria-selected", String(isScan));
-  el.tabStatsBtn.setAttribute("aria-selected", String(!isScan));
-  el.scanPanel.hidden = !isScan;
-  el.statsPanel.hidden = isScan;
-  if (!isScan) {
+  el.tabScanBtn.setAttribute("aria-selected", String(tab === "scan"));
+  el.tabStatsBtn.setAttribute("aria-selected", String(tab === "stats"));
+  el.tabUploadBtn.setAttribute("aria-selected", String(tab === "upload"));
+  el.scanPanel.hidden = tab !== "scan";
+  el.statsPanel.hidden = tab !== "stats";
+  el.uploadPanel.hidden = tab !== "upload";
+  if (tab === "stats") {
     try {
       const stats = await ensureStatsController();
       await stats.loadDashboard();
     } catch (err) {
       el.statsErrorBanner.textContent = err.message || "加载统计模块失败";
       el.statsErrorBanner.hidden = false;
+    }
+  } else if (tab === "upload") {
+    try {
+      await ensureUploadController();
+    } catch (err) {
+      el.uploadErrorBanner.textContent = err.message || "加载上传模块失败";
+      el.uploadErrorBanner.hidden = false;
     }
   }
 }

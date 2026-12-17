@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -17,6 +18,7 @@ import (
 
 	"mcap-time/internal/server"
 	"mcap-time/internal/statsdb"
+	"mcap-time/internal/uploader"
 )
 
 //go:embed web/*
@@ -48,6 +50,38 @@ func main() {
 		}
 	}()
 
+	uploadStateDir := filepath.Join(filepath.Dir(dbPath), "mcap-time-upload")
+	uploadMgr, err := uploader.NewManager(uploader.ManagerOptions{
+		StateDir: uploadStateDir,
+		OnUploaded: func(episodeID string, receipt uploader.UploadReceipt) {
+			if store == nil || episodeID == "" {
+				return
+			}
+			rawBytes, _ := json.Marshal(receipt)
+			var recSHA string
+			if receipt.Identity.RecordSHA256 != nil {
+				recSHA = *receipt.Identity.RecordSHA256
+			}
+			if uErr := store.MarkEpisodeUploaded(statsdb.UploadReceiptUpdate{
+				EpisodeID:          episodeID,
+				UploadStatus:       receipt.Status,
+				UploadID:           receipt.UploadID,
+				UploadPrefix:       receipt.Prefix,
+				UploadCompletedAt:  receipt.CompletedAt,
+				UploadFinalFile:    receipt.Identity.FinalFile,
+				UploadFinalSize:    receipt.Identity.Size,
+				UploadRecordSHA256: recSHA,
+				UploadReceiptRaw:   string(rawBytes),
+			}); uErr != nil {
+				log.Printf("同步更新 SQLite 上传状态失败（%s）: %v", episodeID, uErr)
+			}
+		},
+	})
+	if err != nil {
+		log.Fatalf("初始化数据上传模块失败（%s）: %v", uploadStateDir, err)
+	}
+	defer uploadMgr.Close()
+
 	shutdownRequested := make(chan struct{}, 1)
 	handler, err := server.NewHandler(server.Config{
 		DefaultRoot:    *defaultRoot,
@@ -55,6 +89,7 @@ func main() {
 		WebFS:          webFS,
 		Store:          store,
 		DBPath:         dbPath,
+		Uploader:       uploadMgr,
 		RequestShutdown: func() {
 			select {
 			case shutdownRequested <- struct{}{}:

@@ -1,0 +1,1227 @@
+package uploader
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var reSemver3 = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
+
+// compareSemver 比较三段式语义版本号（返回 -1/0/1）
+func compareSemver(left, right string) (int, error) {
+	m1 := reSemver3.FindStringSubmatch(strings.TrimSpace(left))
+	m2 := reSemver3.FindStringSubmatch(strings.TrimSpace(right))
+	if m1 == nil || m2 == nil {
+		return 0, fmt.Errorf("云端版本号格式无效")
+	}
+	for i := 1; i <= 3; i++ {
+		a, _ := strconv.Atoi(m1[i])
+		b, _ := strconv.Atoi(m2[i])
+		if a < b {
+			return -1, nil
+		}
+		if a > b {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func clientPlatformHeader() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "win32"
+	default:
+		return runtime.GOOS
+	}
+}
+
+func clientArchHeader() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x64"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+// CloudLocalState 描述本地落盘的账号质检与上传队列状态（对齐 cloud-state.json）
+type CloudLocalState struct {
+	OwnerID            string                          `json:"ownerId,omitempty"`
+	ReviewCount        int                             `json:"reviewCount"`
+	Uploads            map[string]UploadTaskState      `json:"uploads"`
+	PendingReviews     []ReviewSubmission              `json:"pendingReviews"`
+	Reviews            map[string]CloudReviewRecord    `json:"reviews,omitempty"`
+	ReviewSyncFailures map[string]PendingReviewFailure `json:"reviewSyncFailures,omitempty"`
+}
+
+type storedDeviceFile struct {
+	Credential string `json:"credential"`
+}
+
+type progressThrottleEntry struct {
+	status string
+	at     time.Time
+}
+
+// CloudClientOptions 描述 CloudClient 初始化参数
+type CloudClientOptions struct {
+	StateDir   string        // 本地状态持久化目录
+	APIURL     string        // 云端服务根地址
+	AppVersion string        // 客户端版本号（默认 1.2.16）
+	HTTPClient *http.Client  // 可选自定义 HTTP 客户端（供测试注入）
+	OnChange   func()        // 状态发生变化时触发通知
+}
+
+// CloudClient 封装 MCAP Inspector 云端认证、租约刷新、质检同步与上传授权接口
+type CloudClient struct {
+	mu                sync.Mutex
+	stateDir          string
+	apiURL            string
+	appVersion        string
+	httpClient        *http.Client
+	onChange          func()
+	device            *DeviceCredential
+	local             CloudLocalState
+	policy            *CloudPolicy
+	statistics        *CloudStatistics
+	tasks             []CloudTask
+	items             []CloudItem
+	metaDefaults      json.RawMessage
+	online            bool
+	locked            bool
+	lockReason        string
+	connectionWarning string
+	syncError         string
+	updateRequired    bool
+	leaseMs           int64
+	lastVerified      time.Time
+	bootstrappedAt    time.Time
+	sessionEpoch      uint64
+	authorityEpoch    uint64
+	signedOut         bool
+	loggingOut        bool
+	refreshing        bool
+	flushing          bool
+	inventorySyncing  bool
+	inventorySig      string
+	progressReports   map[string]progressThrottleEntry
+}
+
+// NewCloudClient 创建并初始化云端客户端（从磁盘加载已有凭据与任务状态）
+func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
+	dir := strings.TrimSpace(opts.StateDir)
+	if dir == "" {
+		return nil, fmt.Errorf("云端状态目录不能为空")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建云端状态目录失败: %w", err)
+	}
+	ver := strings.TrimSpace(opts.AppVersion)
+	if ver == "" {
+		ver = ClientVersion
+	}
+	apiURL, err := normalizeCloudAPIURL(opts.APIURL)
+	if err != nil {
+		return nil, err
+	}
+
+	httpCli := opts.HTTPClient
+	if httpCli == nil {
+		httpCli = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		}
+	}
+
+	c := &CloudClient{
+		stateDir:        dir,
+		apiURL:          apiURL,
+		appVersion:      ver,
+		httpClient:      httpCli,
+		onChange:        opts.OnChange,
+		locked:          true,
+		lockReason:      "正在连接云端…",
+		leaseMs:         25000,
+		progressReports: make(map[string]progressThrottleEntry),
+		local: CloudLocalState{
+			Uploads:            make(map[string]UploadTaskState),
+			Reviews:            make(map[string]CloudReviewRecord),
+			ReviewSyncFailures: make(map[string]PendingReviewFailure),
+		},
+	}
+	if apiURL == "" {
+		c.lockReason = "尚未配置云端服务地址。"
+	}
+	c.loadPersistedLocked()
+	return c, nil
+}
+
+func normalizeCloudAPIURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("后端地址格式无效")
+	}
+	if u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("后端地址格式无效")
+	}
+	return trimmed, nil
+}
+
+func encodeLocalCredential(plain []byte) string {
+	return "local:" + base64.StdEncoding.EncodeToString(plain)
+}
+
+func decodeLocalCredential(encoded string) ([]byte, error) {
+	if strings.HasPrefix(encoded, "local:") {
+		return base64.StdEncoding.DecodeString(strings.TrimPrefix(encoded, "local:"))
+	}
+	return nil, fmt.Errorf("不支持的凭据编码格式")
+}
+
+func (c *CloudClient) loadPersistedLocked() {
+	devPath := filepath.Join(c.stateDir, "device.json")
+	if raw, err := os.ReadFile(devPath); err == nil {
+		var sf storedDeviceFile
+		if jErr := json.Unmarshal(raw, &sf); jErr == nil && sf.Credential != "" {
+			if plain, dErr := decodeLocalCredential(sf.Credential); dErr == nil {
+				var dev DeviceCredential
+				if json.Unmarshal(plain, &dev) == nil && dev.Token != "" && dev.User.ID != "" {
+					c.device = &dev
+				}
+			} else {
+				c.lockReason = "本机账号凭据无法读取，请重新登录。"
+			}
+		}
+	}
+
+	statePath := filepath.Join(c.stateDir, "cloud-state.json")
+	if raw, err := os.ReadFile(statePath); err == nil {
+		var st CloudLocalState
+		if json.Unmarshal(raw, &st) == nil {
+			c.local = st
+		}
+	}
+	c.normalizeLocalMapsLocked()
+	c.updateSyncWarningLocked()
+}
+
+func (c *CloudClient) normalizeLocalMapsLocked() {
+	if c.local.Uploads == nil {
+		c.local.Uploads = make(map[string]UploadTaskState)
+	}
+	if c.local.Reviews == nil {
+		c.local.Reviews = make(map[string]CloudReviewRecord)
+	}
+	if c.local.ReviewSyncFailures == nil {
+		c.local.ReviewSyncFailures = make(map[string]PendingReviewFailure)
+	}
+}
+
+func (c *CloudClient) updateSyncWarningLocked() {
+	if len(c.local.ReviewSyncFailures) > 0 {
+		c.syncError = fmt.Sprintf("%d 条质检记录同步异常，已保留本机，其他数据可继续上传。", len(c.local.ReviewSyncFailures))
+	} else {
+		c.syncError = ""
+	}
+}
+
+func (c *CloudClient) persistLocalSnapshot() error {
+	c.mu.Lock()
+	copyState := CloudLocalState{
+		OwnerID:            c.local.OwnerID,
+		ReviewCount:        c.local.ReviewCount,
+		Uploads:            make(map[string]UploadTaskState, len(c.local.Uploads)),
+		PendingReviews:     append([]ReviewSubmission(nil), c.local.PendingReviews...),
+		Reviews:            make(map[string]CloudReviewRecord, len(c.local.Reviews)),
+		ReviewSyncFailures: make(map[string]PendingReviewFailure, len(c.local.ReviewSyncFailures)),
+	}
+	for k, v := range c.local.Uploads {
+		copyState.Uploads[k] = v
+	}
+	for k, v := range c.local.Reviews {
+		copyState.Reviews[k] = v
+	}
+	for k, v := range c.local.ReviewSyncFailures {
+		copyState.ReviewSyncFailures[k] = v
+	}
+	stateDir := c.stateDir
+	c.mu.Unlock()
+	return AtomicWriteJSON(filepath.Join(stateDir, "cloud-state.json"), copyState)
+}
+
+func (c *CloudClient) emitChange() {
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+// SetAPIURL 更新云端服务地址并触发重连刷新
+func (c *CloudClient) SetAPIURL(raw string) error {
+	norm, err := normalizeCloudAPIURL(raw)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.apiURL == norm {
+		c.mu.Unlock()
+		return nil
+	}
+	c.apiURL = norm
+	c.lastVerified = time.Time{}
+	c.bootstrappedAt = time.Time{}
+	c.locked = true
+	if norm == "" {
+		c.lockReason = "尚未配置云端服务地址。"
+	} else {
+		c.lockReason = "正在连接云端…"
+	}
+	c.mu.Unlock()
+	c.emitChange()
+	return nil
+}
+
+// Snapshot 返回线程安全的云端状态快照
+func (c *CloudClient) Snapshot() CloudStateSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var sess *CloudUser
+	if c.device != nil {
+		u := c.device.User
+		if c.statistics != nil {
+			u.TotalPassDurationSeconds = c.statistics.TotalPassDurationSeconds
+		}
+		sess = &u
+	}
+	var pol *CloudPolicy
+	if c.policy != nil {
+		p := *c.policy
+		if len(c.policy.Suppliers) > 0 {
+			p.Suppliers = append([]CloudSupplier(nil), c.policy.Suppliers...)
+		}
+		pol = &p
+	}
+	var stats *CloudStatistics
+	if c.statistics != nil {
+		s := *c.statistics
+		stats = &s
+	}
+	return CloudStateSnapshot{
+		Configured:        c.apiURL != "",
+		APIURL:            c.apiURL,
+		Online:            c.online,
+		LoggedIn:          c.device != nil && c.device.Token != "",
+		Locked:            c.locked,
+		LockReason:        c.lockReason,
+		ConnectionWarning: c.connectionWarning,
+		SyncError:         c.syncError,
+		AppVersion:        c.appVersion,
+		Session:           sess,
+		Policy:            pol,
+		Statistics:        stats,
+		TasksCount:        len(c.tasks),
+		ItemsCount:        len(c.items),
+		PendingReviews:    len(c.local.PendingReviews),
+		ReviewFailures:    len(c.local.ReviewSyncFailures),
+	}
+}
+
+// CurrentSessionCopy 返回当前登录用户信息与 Token 副本
+func (c *CloudClient) CurrentSessionCopy() (DeviceCredential, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.device == nil || c.device.Token == "" {
+		return DeviceCredential{}, false
+	}
+	return *c.device, true
+}
+
+// TasksAndDefaults 返回当前缓存的云端任务列表、物品列表与默认元数据
+func (c *CloudClient) TasksAndDefaults() ([]CloudTask, []CloudItem, json.RawMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tasks := append([]CloudTask(nil), c.tasks...)
+	items := append([]CloudItem(nil), c.items...)
+	defs := append(json.RawMessage(nil), c.metaDefaults...)
+	return tasks, items, defs
+}
+
+// CheckLease 检查当前租约是否仍在有效期内；若已过期则锁定客户端
+func (c *CloudClient) CheckLease() {
+	c.mu.Lock()
+	if c.signedOut || c.loggingOut || c.device == nil || c.locked {
+		c.mu.Unlock()
+		return
+	}
+	valid := !c.lastVerified.IsZero() && time.Since(c.lastVerified) < time.Duration(c.leaseMs)*time.Millisecond
+	if !valid {
+		c.locked = true
+		c.online = false
+		c.lockReason = "云端连接校验已过期，正在自动重新连接。本地数据和传输断点均已保留。"
+		c.mu.Unlock()
+		c.emitChange()
+		return
+	}
+	c.mu.Unlock()
+}
+
+// AssertAllowed 验证当前账号与云端租约是否处于允许执行操作的状态
+func (c *CloudClient) AssertAllowed() error {
+	c.CheckLease()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.device == nil || c.device.Token == "" {
+		return fmt.Errorf("请先登录 MCAP Inspector 云端账号")
+	}
+	if c.locked {
+		if c.lockReason != "" {
+			return errors.New(c.lockReason)
+		}
+		return fmt.Errorf("云端连接暂不可用，请稍后重试")
+	}
+	return nil
+}
+
+// HasReview 检查指定条目是否已存在合格云端 review 记录
+func (c *CloudClient) HasReview(sourceID, uuid string) (CloudReviewRecord, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	normID := strings.ReplaceAll(sourceID, "\\", "/")
+	if rec, ok := c.local.Reviews[normID]; ok {
+		return rec, true
+	}
+	if uuid != "" {
+		if rec, ok := c.local.Reviews[uuid]; ok {
+			return rec, true
+		}
+	}
+	return CloudReviewRecord{}, false
+}
+
+// SaveReviewCache 保存云端已确认的 review 记录并清除同步失败告警
+func (c *CloudClient) SaveReviewCache(sourceID string, rec CloudReviewRecord) {
+	normID := strings.ReplaceAll(sourceID, "\\", "/")
+	c.mu.Lock()
+	c.normalizeLocalMapsLocked()
+	c.local.Reviews[normID] = rec
+	delete(c.local.ReviewSyncFailures, normID)
+	var kept []ReviewSubmission
+	for _, item := range c.local.PendingReviews {
+		key := item.SourceID
+		if key == "" {
+			key = item.EpisodeID
+		}
+		if key != normID {
+			kept = append(kept, item)
+		}
+	}
+	c.local.PendingReviews = kept
+	c.updateSyncWarningLocked()
+	c.mu.Unlock()
+	_ = c.persistLocalSnapshot()
+}
+
+// UploadStateSnapshots 返回所有本地记录的上传任务状态副本
+func (c *CloudClient) UploadStateSnapshots() []UploadTaskState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]UploadTaskState, 0, len(c.local.Uploads))
+	for _, st := range c.local.Uploads {
+		out = append(out, st)
+	}
+	return out
+}
+
+// GetUploadState 获取单条上传状态快照
+func (c *CloudClient) GetUploadState(id string) (UploadTaskState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.local.Uploads[id]
+	return st, ok
+}
+
+// UpdateUploadState 更新并持久化单条上传状态
+func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskState), persist bool) UploadTaskState {
+	c.mu.Lock()
+	c.normalizeLocalMapsLocked()
+	st := c.local.Uploads[id]
+	st.ID = id
+	mutator(&st)
+	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	c.local.Uploads[id] = st
+	c.mu.Unlock()
+	if persist {
+		_ = c.persistLocalSnapshot()
+	}
+	c.emitChange()
+	c.reportUploadProgressAsync(st)
+	return st
+}
+
+// AssertReviewSynced 确认指定条目不存在未修复的质检同步失败
+func (c *CloudClient) AssertReviewSynced(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fail, ok := c.local.ReviewSyncFailures[id]; ok {
+		return fmt.Errorf("此条质检记录尚未同步：%s 其他数据可继续上传。", fail.Error)
+	}
+	return nil
+}
+
+// RecordReview 将质检记录加入待同步队列并尝试立刻同步到云端
+func (c *CloudClient) RecordReview(ctx context.Context, record ReviewSubmission) error {
+	key := record.SourceID
+	if key == "" {
+		key = record.EpisodeID
+	}
+	c.mu.Lock()
+	c.normalizeLocalMapsLocked()
+	if fail, ok := c.local.ReviewSyncFailures[key]; ok && fail.Code == "REVIEW_UPLOAD_LOCKED" {
+		c.mu.Unlock()
+		return fmt.Errorf("此条数据已申请云端上传，不能修改；其他数据可继续操作")
+	}
+	delete(c.local.ReviewSyncFailures, key)
+	filtered := make([]ReviewSubmission, 0, len(c.local.PendingReviews)+1)
+	for _, it := range c.local.PendingReviews {
+		k := it.SourceID
+		if k == "" {
+			k = it.EpisodeID
+		}
+		if k != key {
+			filtered = append(filtered, it)
+		}
+	}
+	filtered = append(filtered, record)
+	c.local.PendingReviews = filtered
+	c.mu.Unlock()
+	_ = c.persistLocalSnapshot()
+	return c.FlushReviews(ctx)
+}
+
+// FlushReviews 顺序同步本地待提交质检记录至云端
+func (c *CloudClient) FlushReviews(ctx context.Context) error {
+	c.mu.Lock()
+	if c.flushing || c.locked || len(c.local.PendingReviews) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	c.flushing = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.flushing = false
+		c.mu.Unlock()
+		c.emitChange()
+	}()
+
+	for {
+		c.mu.Lock()
+		if c.locked || len(c.local.PendingReviews) == 0 {
+			c.mu.Unlock()
+			return nil
+		}
+		rec := c.local.PendingReviews[0]
+		c.mu.Unlock()
+
+		key := rec.SourceID
+		if key == "" {
+			key = rec.EpisodeID
+		}
+		var resp ReviewSubmitResponse
+		err := c.doJSON(ctx, http.MethodPost, "/api/reviews", rec, true, &resp)
+		if err != nil {
+			var apiErr *CloudAPIError
+			if errors.As(err, &apiErr) && (apiErr.Status == 400 || apiErr.Status == 409 || apiErr.Status == 422) {
+				c.mu.Lock()
+				if !c.locked {
+					c.local.ReviewSyncFailures[key] = PendingReviewFailure{
+						Record:   rec,
+						Code:     apiErr.Code,
+						Error:    apiErr.Message,
+						FailedAt: time.Now().UTC().Format(time.RFC3339Nano),
+					}
+					c.removePendingReviewLocked(key)
+					c.updateSyncWarningLocked()
+					c.mu.Unlock()
+					_ = c.persistLocalSnapshot()
+					continue
+				}
+				c.mu.Unlock()
+			}
+			return err
+		}
+
+		c.mu.Lock()
+		if resp.Statistics != nil {
+			c.statistics = resp.Statistics
+		}
+		c.local.Reviews[key] = resp.Review
+		delete(c.local.ReviewSyncFailures, key)
+		c.removePendingReviewLocked(key)
+		c.updateSyncWarningLocked()
+		c.mu.Unlock()
+		_ = c.persistLocalSnapshot()
+	}
+}
+
+func (c *CloudClient) removePendingReviewLocked(key string) {
+	kept := c.local.PendingReviews[:0]
+	for _, item := range c.local.PendingReviews {
+		k := item.SourceID
+		if k == "" {
+			k = item.EpisodeID
+		}
+		if k != key {
+			kept = append(kept, item)
+		}
+	}
+	c.local.PendingReviews = kept
+}
+
+func requestTimeoutForRoute(route string) time.Duration {
+	if route == "/api/uploads/authorize" || (strings.HasPrefix(route, "/api/uploads/") && strings.HasSuffix(route, "/complete")) {
+		return 60 * time.Second
+	}
+	if route == "/api/policy" {
+		return 12 * time.Second
+	}
+	return 15 * time.Second
+}
+
+func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody any, authenticated bool, respOut any) error {
+	c.mu.Lock()
+	baseURL := c.apiURL
+	epoch := c.sessionEpoch
+	var token string
+	if c.device != nil {
+		token = c.device.Token
+	}
+	ver := c.appVersion
+	c.mu.Unlock()
+
+	if baseURL == "" {
+		return fmt.Errorf("尚未配置云端服务地址。")
+	}
+	if authenticated && token == "" {
+		return fmt.Errorf("请先登录云端账号。")
+	}
+
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, requestTimeoutForRoute(route))
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, method, baseURL+route, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	req.Header.Set("X-Client-Version", ver)
+	req.Header.Set("X-Client-Platform", clientPlatformHeader())
+	req.Header.Set("X-Client-Arch", clientArchHeader())
+	if authenticated {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.mu.Lock()
+		if epoch != c.sessionEpoch {
+			c.mu.Unlock()
+			return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号已切换，忽略上一会话的响应。"}
+		}
+		c.connectionWarning = "云端请求暂时中断，已保留本地数据、传输断点和队列，将自动重试。"
+		if c.lastVerified.IsZero() && !c.updateRequired {
+			c.locked = true
+			c.online = false
+			c.lockReason = "与云端的连接已中断，请恢复网络。所有本地数据和传输断点均已保留。"
+		}
+		c.mu.Unlock()
+		c.CheckLease()
+		return &CloudAPIError{Code: "SERVICE_UNAVAILABLE", Message: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return &CloudAPIError{Status: resp.StatusCode, Code: "REDIRECT_REJECTED", Message: "云端请求拒绝重定向。"}
+	}
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if epoch != c.sessionEpoch {
+		c.mu.Unlock()
+		return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号已切换，忽略上一会话的响应。"}
+	}
+	c.mu.Unlock()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errPayload struct {
+			Error   string          `json:"error"`
+			Code    string          `json:"code"`
+			Details json.RawMessage `json:"details"`
+		}
+		_ = json.Unmarshal(rawResp, &errPayload)
+		msg := strings.TrimSpace(errPayload.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("云端请求失败（%d）。", resp.StatusCode)
+		}
+		c.mu.Lock()
+		if resp.StatusCode == http.StatusUnauthorized && authenticated {
+			c.authorityEpoch++
+			c.locked = true
+			c.online = true
+			c.lockReason = "设备账号验证失败，请重新登录或联系管理员恢复设备凭据。"
+		}
+		if resp.StatusCode == http.StatusUpgradeRequired || errPayload.Code == "CLIENT_OUTDATED" {
+			c.authorityEpoch++
+			c.updateRequired = true
+			c.locked = true
+			c.online = true
+			c.lockReason = "当前版本已停用，请升级或配置兼容客户端版本。"
+		}
+		c.mu.Unlock()
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusUpgradeRequired || errPayload.Code == "CLIENT_OUTDATED" {
+			c.emitChange()
+		}
+		return &CloudAPIError{
+			Status:  resp.StatusCode,
+			Code:    errPayload.Code,
+			Message: msg,
+			Details: errPayload.Details,
+		}
+	}
+
+	if respOut != nil && len(bytes.TrimSpace(rawResp)) > 0 {
+		if err := json.Unmarshal(rawResp, respOut); err != nil {
+			return fmt.Errorf("解析云端响应失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// Refresh 刷新云端策略、租约与（已登录时）任务清单 bootstrap
+func (c *CloudClient) Refresh(ctx context.Context) error {
+	c.mu.Lock()
+	if c.refreshing || c.apiURL == "" || c.signedOut || c.loggingOut {
+		c.mu.Unlock()
+		return nil
+	}
+	c.refreshing = true
+	epoch := c.sessionEpoch
+	authority := c.authorityEpoch
+	hasToken := c.device != nil && c.device.Token != ""
+	ver := c.appVersion
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		c.refreshing = false
+		c.mu.Unlock()
+	}()
+
+	var policy CloudPolicy
+	if err := c.doJSON(ctx, http.MethodGet, "/api/policy", nil, hasToken, &policy); err != nil {
+		c.mu.Lock()
+		if epoch == c.sessionEpoch && c.bootstrappedAt.IsZero() && !c.updateRequired && authority == c.authorityEpoch {
+			c.locked = true
+			c.lockReason = err.Error()
+		}
+		c.mu.Unlock()
+		c.emitChange()
+		return err
+	}
+
+	reqVer := policy.RequiredVersion
+	if reqVer == "" {
+		reqVer = policy.MinimumVersion
+	}
+	if reqVer == "" {
+		return fmt.Errorf("云端策略响应无效，将自动重试。")
+	}
+	latestVer := policy.LatestVersion
+	if latestVer == "" && policy.Release != nil {
+		latestVer = policy.Release.Version
+	}
+	if latestVer == "" {
+		latestVer = reqVer
+	}
+	cmpReq, err1 := compareSemver(ver, reqVer)
+	cmpLatest, err2 := compareSemver(ver, latestVer)
+	outdated := (err1 == nil && cmpReq < 0) || (err2 == nil && cmpLatest < 0)
+
+	c.mu.Lock()
+	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut {
+		c.mu.Unlock()
+		return nil
+	}
+	c.policy = &policy
+	if policy.Statistics != nil {
+		c.statistics = policy.Statistics
+	}
+	c.online = true
+	if policy.Locked || outdated {
+		c.updateRequired = outdated || policy.Reason == "UPDATE_REQUIRED"
+		c.locked = true
+		if c.updateRequired {
+			c.lockReason = fmt.Sprintf("当前版本(%s)低于云端要求(%s)，请更新客户端版本。", ver, latestVer)
+		} else {
+			c.lockReason = "云端已停用当前设备，请联系管理员。"
+		}
+		c.mu.Unlock()
+		c.emitChange()
+		return nil
+	}
+
+	c.updateRequired = false
+	leaseSec := policy.LeaseSeconds
+	if leaseSec < 10 {
+		if leaseSec <= 0 {
+			leaseSec = 25
+		} else {
+			leaseSec = 10
+		}
+	} else if leaseSec > 60 {
+		leaseSec = 60
+	}
+	c.leaseMs = int64(leaseSec * 1000)
+	c.lastVerified = time.Now()
+	c.connectionWarning = ""
+	if c.device == nil {
+		c.locked = true
+		c.lockReason = "请登录或注册质检账号后继续。"
+		c.mu.Unlock()
+		c.emitChange()
+		return nil
+	}
+	needBootstrap := c.bootstrappedAt.IsZero() || time.Since(c.bootstrappedAt) > 60*time.Second
+	c.mu.Unlock()
+
+	if needBootstrap {
+		if err := c.bootstrap(ctx, epoch); err != nil {
+			c.mu.Lock()
+			if epoch == c.sessionEpoch {
+				c.connectionWarning = err.Error()
+			}
+			c.mu.Unlock()
+			c.emitChange()
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	if epoch == c.sessionEpoch && authority == c.authorityEpoch && !c.signedOut && !c.loggingOut {
+		c.locked = false
+		c.lockReason = ""
+	}
+	c.mu.Unlock()
+	c.emitChange()
+	go func() {
+		_ = c.FlushReviews(ctx)
+	}()
+	return nil
+}
+
+type bootstrapResponse struct {
+	User         *CloudUser       `json:"user"`
+	Tasks        []CloudTask      `json:"tasks"`
+	Items        []CloudItem      `json:"items"`
+	MetaDefaults json.RawMessage  `json:"metaDefaults"`
+	Statistics   *CloudStatistics `json:"statistics"`
+}
+
+func (c *CloudClient) bootstrap(ctx context.Context, epoch uint64) error {
+	var data bootstrapResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/bootstrap", nil, true, &data); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.sessionEpoch || c.signedOut || c.loggingOut || c.device == nil {
+		return nil
+	}
+	if data.User == nil || data.User.ID != c.device.User.ID {
+		return fmt.Errorf("云端任务清单响应无效，将自动重试。")
+	}
+	c.device.User = *data.User
+	c.tasks = data.Tasks
+	c.items = data.Items
+	c.metaDefaults = data.MetaDefaults
+	if data.Statistics != nil {
+		c.statistics = data.Statistics
+	}
+	c.bootstrappedAt = time.Now()
+	return nil
+}
+
+type authResponse struct {
+	Token      string           `json:"token"`
+	User       *CloudUser       `json:"user"`
+	Statistics *CloudStatistics `json:"statistics"`
+}
+
+// Login 使用账号密码登录 MCAP Inspector 云端服务并保存本地凭据
+func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
+	c.mu.Lock()
+	if c.device != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("请先退出当前账号。")
+	}
+	c.mu.Unlock()
+
+	var resp authResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/login", req, false, &resp); err != nil {
+		return err
+	}
+	if resp.Token == "" || resp.User == nil {
+		return fmt.Errorf("云端登录响应不完整。")
+	}
+
+	dev := DeviceCredential{Token: resp.Token, User: *resp.User}
+	plain, _ := json.Marshal(dev)
+	if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
+		Credential: encodeLocalCredential(plain),
+	}); err != nil {
+		return err
+	}
+
+	var restored CloudLocalState
+	acctPath := filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", resp.User.ID))
+	if raw, err := os.ReadFile(acctPath); err == nil {
+		_ = json.Unmarshal(raw, &restored)
+	}
+
+	c.mu.Lock()
+	c.sessionEpoch++
+	c.lastVerified = time.Time{}
+	c.bootstrappedAt = time.Time{}
+	c.signedOut = false
+	c.device = &dev
+	c.local = restored
+	c.local.OwnerID = resp.User.ID
+	c.normalizeLocalMapsLocked()
+	c.updateSyncWarningLocked()
+	if resp.Statistics != nil {
+		c.statistics = resp.Statistics
+	}
+	c.mu.Unlock()
+
+	_ = c.persistLocalSnapshot()
+	return c.Refresh(ctx)
+}
+
+// Register 注册新账号并自动登录
+func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
+	c.mu.Lock()
+	if c.device != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("此设备已有账号，请先退出当前账号。")
+	}
+	c.mu.Unlock()
+
+	var resp authResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/register", req, false, &resp); err != nil {
+		return err
+	}
+	if resp.Token == "" || resp.User == nil {
+		return fmt.Errorf("云端注册响应不完整。")
+	}
+
+	dev := DeviceCredential{Token: resp.Token, User: *resp.User}
+	plain, _ := json.Marshal(dev)
+	if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
+		Credential: encodeLocalCredential(plain),
+	}); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	c.sessionEpoch++
+	c.lastVerified = time.Time{}
+	c.bootstrappedAt = time.Time{}
+	c.signedOut = false
+	c.device = &dev
+	c.local = CloudLocalState{OwnerID: resp.User.ID}
+	c.normalizeLocalMapsLocked()
+	c.updateSyncWarningLocked()
+	c.mu.Unlock()
+
+	_ = c.persistLocalSnapshot()
+	return c.Refresh(ctx)
+}
+
+// Logout 安全退出当前云端账号（备份账号状态并清除本地登录凭据）
+func (c *CloudClient) Logout(ctx context.Context) error {
+	c.mu.Lock()
+	if c.device == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	userID := c.device.User.ID
+	c.loggingOut = true
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		c.loggingOut = false
+		c.mu.Unlock()
+	}()
+
+	_ = c.FlushReviews(ctx)
+	c.mu.Lock()
+	pendingN := len(c.local.PendingReviews)
+	c.mu.Unlock()
+	if pendingN > 0 {
+		return fmt.Errorf("仍有 %d 条质检记录尚未同步，请联网后再退出。", pendingN)
+	}
+
+	var logoutResp struct {
+		Statistics *CloudStatistics `json:"statistics"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/logout", struct{}{}, true, &logoutResp); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if logoutResp.Statistics != nil {
+		c.statistics = logoutResp.Statistics
+	}
+	acctCopy := c.local
+	c.mu.Unlock()
+
+	_ = AtomicWriteJSON(filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", userID)), acctCopy)
+	_ = os.Remove(filepath.Join(c.stateDir, "device.json"))
+
+	c.mu.Lock()
+	c.signedOut = true
+	c.sessionEpoch++
+	c.lastVerified = time.Time{}
+	c.bootstrappedAt = time.Time{}
+	c.device = nil
+	c.tasks = nil
+	c.items = nil
+	c.statistics = nil
+	c.local = CloudLocalState{}
+	c.normalizeLocalMapsLocked()
+	c.updateSyncWarningLocked()
+	c.locked = true
+	c.online = true
+	c.lockReason = "已退出登录，请输入账号和密码。"
+	c.mu.Unlock()
+
+	_ = c.persistLocalSnapshot()
+	c.emitChange()
+	return nil
+}
+
+// CheckUploadsStatus 批量向云端查询已上传状态与质检记录
+func (c *CloudClient) CheckUploadsStatus(ctx context.Context, req UploadStatusRequest) (UploadStatusResponse, error) {
+	var resp UploadStatusResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/uploads/status", req, true, &resp)
+	return resp, err
+}
+
+// AuthorizeUpload 向云端申请单条数据包的 OSS 上传授权与 STS 凭据
+func (c *CloudClient) AuthorizeUpload(ctx context.Context, req UploadAuthorizeRequest) (UploadAuthorizeResponse, error) {
+	var resp UploadAuthorizeResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/uploads/authorize", req, true, &resp)
+	return resp, err
+}
+
+// CompleteUpload 通知云端校验并完成上传任务
+func (c *CloudClient) CompleteUpload(ctx context.Context, uploadID string, resumed bool) (UploadCompleteResponse, error) {
+	body := struct {
+		Resume bool `json:"resume,omitempty"`
+	}{Resume: resumed}
+	var resp UploadCompleteResponse
+	route := fmt.Sprintf("/api/uploads/%s/complete", url.PathEscape(uploadID))
+	err := c.doJSON(ctx, http.MethodPost, route, body, true, &resp)
+	return resp, err
+}
+
+// RecoverCloudRecord 当本地缺失或异常时向云端拉取原质检记录用于恢复
+func (c *CloudClient) RecoverCloudRecord(ctx context.Context, req RecoverRecordRequest) (RecoverRecordResponse, error) {
+	var resp RecoverRecordResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/uploads/recover-record", req, true, &resp)
+	return resp, err
+}
+
+// AcceptAutomatically 自动验收模式下提交一条合格记录至云端
+func (c *CloudClient) AcceptAutomatically(ctx context.Context, rec ReviewSubmission) (CloudReviewRecord, error) {
+	rec.Method = "automatic"
+	var resp ReviewSubmitResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/reviews", rec, true, &resp); err != nil {
+		return CloudReviewRecord{}, err
+	}
+	c.mu.Lock()
+	if resp.Statistics != nil {
+		c.statistics = resp.Statistics
+	}
+	c.normalizeLocalMapsLocked()
+	c.local.Reviews[rec.SourceID] = resp.Review
+	delete(c.local.ReviewSyncFailures, rec.SourceID)
+	c.removePendingReviewLocked(rec.SourceID)
+	c.updateSyncWarningLocked()
+	c.mu.Unlock()
+	_ = c.persistLocalSnapshot()
+	return resp.Review, nil
+}
+
+// SyncPackages 按 500 条分批向云端同步本地磁盘目录包清单（基于 SHA-256 去重避免重复上传）
+func (c *CloudClient) SyncPackages(ctx context.Context, root string, episodes []EpisodeRow) error {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	c.mu.Lock()
+	if c.inventorySyncing || c.locked || c.device == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	owner := c.device.User.ID
+	c.inventorySyncing = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.inventorySyncing = false
+		c.mu.Unlock()
+	}()
+
+	diskSum := sha256.Sum256([]byte(root))
+	diskID := hex.EncodeToString(diskSum[:])
+	pkgs := make([]SyncPackageItem, 0, len(episodes))
+	for _, ep := range episodes {
+		pkgs = append(pkgs, SyncPackageItem{
+			SourceID:                  strings.ReplaceAll(ep.ID, "\\", "/"),
+			FileName:                  ep.FileName,
+			Status:                    ep.Status,
+			CollectionDurationSeconds: ep.DurationSeconds,
+			CollectionStartUnix:       ep.StartTimeUnix,
+			CollectionEndUnix:         ep.EndTimeUnix,
+		})
+	}
+	sigPayload, _ := json.Marshal(struct {
+		Owner    string            `json:"o"`
+		DiskID   string            `json:"d"`
+		Packages []SyncPackageItem `json:"p"`
+	}{Owner: owner, DiskID: diskID, Packages: pkgs})
+	sigSum := sha256.Sum256(sigPayload)
+	sig := hex.EncodeToString(sigSum[:])
+
+	c.mu.Lock()
+	if c.inventorySig == sig {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	for offset := 0; offset < len(pkgs); offset += 500 {
+		end := offset + 500
+		if end > len(pkgs) {
+			end = len(pkgs)
+		}
+		c.mu.Lock()
+		stillValid := !c.locked && c.device != nil && c.device.User.ID == owner
+		c.mu.Unlock()
+		if !stillValid {
+			return nil
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/api/packages", SyncPackagesRequest{
+			DiskID:   diskID,
+			Packages: pkgs[offset:end],
+		}, true, nil); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	c.inventorySig = sig
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *CloudClient) reportUploadProgressAsync(st UploadTaskState) {
+	normID := strings.ReplaceAll(st.ID, "\\", "/")
+	if !strings.Contains(normID, "/") || st.UploadID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.locked || c.device == nil {
+		c.mu.Unlock()
+		return
+	}
+	prev, ok := c.progressReports[st.ID]
+	if ok && prev.status == st.Status && time.Since(prev.at) < 5*time.Second {
+		c.mu.Unlock()
+		return
+	}
+	c.progressReports[st.ID] = progressThrottleEntry{status: st.Status, at: time.Now()}
+	c.mu.Unlock()
+
+	prog := st.Progress
+	if prog < 0 {
+		prog = 0
+	} else if prog > 1 {
+		prog = 1
+	}
+	var errPtr *string
+	if st.Error != "" {
+		msg := st.Error
+		if len([]rune(msg)) > 2048 {
+			msg = string([]rune(msg)[:2048])
+		}
+		errPtr = &msg
+	}
+	report := UploadProgressReport{
+		SourceID:         normID,
+		UploadID:         st.UploadID,
+		Status:           st.Status,
+		Progress:         prog,
+		TransferredBytes: st.TransferredBytes,
+		TotalBytes:       st.TotalBytes,
+		Error:            errPtr,
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = c.doJSON(ctx, http.MethodPost, "/api/uploads/progress", report, true, nil)
+	}()
+}

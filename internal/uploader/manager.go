@@ -1,0 +1,2168 @@
+package uploader
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ManagerOptions 描述上传总控管理器的初始化参数
+type ManagerOptions struct {
+	StateDir          string                                         // 状态持久化根目录
+	CloudHTTPClient   *http.Client                                   // 可选自定义云端 HTTP 客户端（测试用）
+	OSSHTTPClient     *http.Client                                   // 可选自定义 OSS HTTP 客户端（测试用）
+	OverrideOSSEndpoint string                                       // 测试用：覆盖 OSS 上传地址
+	UseOSSPathStyle   bool                                           // 测试用：启用 OSS PathStyle
+	OnUploaded        func(episodeID string, receipt UploadReceipt)  // 单条上传完成回调（同步更新 SQLite）
+}
+
+type activeTaskHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	plan   UploadPartPlan
+}
+
+type lastOSSAuthSummary struct {
+	UserID          string `json:"userId,omitempty"`          // 归属云端账号 ID
+	EpisodeID       string `json:"episodeId,omitempty"`       // 对应数据条目 ID
+	AuthorizedAt    string `json:"authorizedAt,omitempty"`    // 获取授权时间
+	UploadID        string `json:"uploadId,omitempty"`        // 授权 uploadId
+	Prefix          string `json:"prefix,omitempty"`          // 授权 OSS 前缀
+	AccessKeyID     string `json:"accessKeyId,omitempty"`     // STS 临时 AccessKeyId
+	AccessKeySecret string `json:"accessKeySecret,omitempty"` // STS 临时 AccessKeySecret
+	SecurityToken   string `json:"securityToken,omitempty"`   // STS 临时 SecurityToken
+}
+
+type episodeAuthResult struct {
+	authResp  UploadAuthorizeResponse
+	manifest  []ManifestEntry
+	metaRaw   json.RawMessage
+	completed bool
+}
+
+// Manager 协调云端认证、目录对账、并发传输、按需 STS 凭据获取与 SSE 推送
+type Manager struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	opts       ManagerOptions
+	stateDir   string
+	settingsMu sync.RWMutex
+	settings   UploadSettings
+
+	cloud       *CloudClient
+	library     *UploadLibrary
+	hashCache   *HashCache
+	meter       *Meter
+	fileLimiter *DynamicLimiter
+	sse         *SSEHub
+
+	mu              sync.Mutex
+	queue           map[string]EpisodeRow
+	active          map[string]*activeTaskHandle
+	cancelled       map[string]bool
+	paused          bool
+	reconciling     bool
+	lastReconcile   *ReconcileResult
+	lastAuth        lastOSSAuthSummary
+	netWaitNotice   string
+	logs            []string
+	logSeq          uint64
+	reconcileMu     sync.Mutex
+	bgWG            sync.WaitGroup
+}
+
+func defaultUploadSettings() UploadSettings {
+	return UploadSettings{
+		APIURL:              DefaultCloudAPIURL,
+		UseInternalEndpoint: false,
+		Concurrency:         DefaultUploadConcurrency,
+		NetWaitMinutes:      30,
+	}
+}
+
+func normalizeUploadSettings(in UploadSettings) UploadSettings {
+	def := defaultUploadSettings()
+	if strings.TrimSpace(in.APIURL) == "" {
+		in.APIURL = def.APIURL
+	}
+	in.APIURL = strings.TrimRight(strings.TrimSpace(in.APIURL), "/")
+	if in.Concurrency < 1 || in.Concurrency > MaxUploadConcurrency {
+		in.Concurrency = DefaultUploadConcurrency
+	}
+	if in.NetWaitMinutes < 0 {
+		in.NetWaitMinutes = 0
+	}
+	return in
+}
+
+func fileConcurrencyForPackages(pkgConcurrency int) int {
+	if pkgConcurrency < 1 {
+		pkgConcurrency = DefaultUploadConcurrency
+	}
+	n := pkgConcurrency * 2
+	if n < 4 {
+		n = 4
+	}
+	if n > 12 {
+		n = 12
+	}
+	return n
+}
+
+// NewManager 创建并启动独立数据上传总控管理器
+func NewManager(opts ManagerOptions) (*Manager, error) {
+	dir := strings.TrimSpace(opts.StateDir)
+	if dir == "" {
+		return nil, fmt.Errorf("上传状态目录不能为空")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建上传状态目录失败: %w", err)
+	}
+	cleanupCredentialDirs(dir)
+
+	settings := loadUploadSettings(filepath.Join(dir, "upload-settings.json"))
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m := &Manager{
+		ctx:       ctx,
+		cancel:    cancel,
+		opts:      opts,
+		stateDir:  dir,
+		settings:  settings,
+		library:   NewUploadLibrary(),
+		hashCache: NewHashCache(2048),
+		meter:     NewMeter(),
+		queue:     make(map[string]EpisodeRow),
+		active:    make(map[string]*activeTaskHandle),
+		cancelled: make(map[string]bool),
+	}
+	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
+	m.sse = newSSEHub(m.captureSnapshotForSSE)
+
+	cloudCli, err := NewCloudClient(CloudClientOptions{
+		StateDir:   filepath.Join(dir, "cloud"),
+		APIURL:     settings.APIURL,
+		AppVersion: ClientVersion,
+		HTTPClient: opts.CloudHTTPClient,
+		OnChange: func() {
+			m.onCloudStateChanged()
+		},
+	})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	m.cloud = cloudCli
+	if cSnap := m.cloud.Snapshot(); cSnap.Session != nil {
+		m.lastAuth = loadLastOSSAuth(dir, cSnap.Session.ID)
+	}
+
+	// 将上次中断时的在途任务恢复为 paused，避免启动后未经确认自动续传
+	for _, st := range m.cloud.UploadStateSnapshots() {
+		switch st.Status {
+		case "queued", "preparing", "uploading", "verifying":
+			m.cloud.UpdateUploadState(st.ID, func(cur *UploadTaskState) {
+				cur.Status = "paused"
+				cur.SpeedBytesPerSecond = 0
+			}, false)
+		}
+	}
+
+	m.bgWG.Add(1)
+	go m.backgroundLoop()
+
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		_ = m.cloud.Refresh(m.ctx)
+	}()
+
+	return m, nil
+}
+
+func cleanupCredentialDirs(baseDir string) {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "credentials-") {
+			_ = os.RemoveAll(filepath.Join(baseDir, e.Name()))
+		}
+	}
+}
+
+func loadUploadSettings(path string) UploadSettings {
+	def := defaultUploadSettings()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return def
+	}
+	var loaded UploadSettings
+	if json.Unmarshal(raw, &loaded) != nil {
+		return def
+	}
+	return normalizeUploadSettings(loaded)
+}
+
+func lastOSSAuthPath(stateDir string) string {
+	return filepath.Join(stateDir, "last-oss-auth.json")
+}
+
+// loadLastOSSAuth 从本地缓存读取与当前账号匹配的最近一次 OSS STS 凭据
+func loadLastOSSAuth(stateDir, expectedUserID string) lastOSSAuthSummary {
+	expectedUserID = strings.TrimSpace(expectedUserID)
+	if expectedUserID == "" {
+		return lastOSSAuthSummary{}
+	}
+	raw, err := os.ReadFile(lastOSSAuthPath(stateDir))
+	if err != nil {
+		return lastOSSAuthSummary{}
+	}
+	var loaded lastOSSAuthSummary
+	if json.Unmarshal(raw, &loaded) != nil {
+		return lastOSSAuthSummary{}
+	}
+	if loaded.UserID != expectedUserID || loaded.AccessKeyID == "" || loaded.AccessKeySecret == "" {
+		return lastOSSAuthSummary{}
+	}
+	return loaded
+}
+
+func saveLastOSSAuth(stateDir string, auth lastOSSAuthSummary) {
+	if auth.UserID == "" || auth.AccessKeyID == "" || auth.AccessKeySecret == "" {
+		return
+	}
+	_ = AtomicWriteJSON(lastOSSAuthPath(stateDir), auth)
+}
+
+func clearLastOSSAuth(stateDir string) {
+	_ = os.Remove(lastOSSAuthPath(stateDir))
+}
+
+func (m *Manager) recordLastOSSAuth(episodeID string, authResp UploadAuthorizeResponse) {
+	if authResp.Credentials == nil {
+		return
+	}
+	userID := ""
+	if sess, ok := m.cloud.CurrentSessionCopy(); ok {
+		userID = sess.User.ID
+	}
+	summary := lastOSSAuthSummary{
+		UserID:          userID,
+		EpisodeID:       episodeID,
+		AuthorizedAt:    time.Now().Format("2006-01-02 15:04:05"),
+		UploadID:        authResp.UploadID,
+		Prefix:          authResp.Prefix,
+		AccessKeyID:     authResp.Credentials.AccessKeyID,
+		AccessKeySecret: authResp.Credentials.AccessKeySecret,
+		SecurityToken:   authResp.Credentials.SecurityToken,
+	}
+	m.mu.Lock()
+	m.lastAuth = summary
+	m.mu.Unlock()
+	saveLastOSSAuth(m.stateDir, summary)
+	m.sse.Notify()
+}
+
+// Close 优雅停止上传管理器，取消在途传输并保留断点文件
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.cancel()
+	m.stopActiveTasks()
+	m.bgWG.Wait()
+	_ = m.cloud.persistLocalSnapshot()
+}
+
+func (m *Manager) appendLog(msg string) {
+	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)
+	m.mu.Lock()
+	m.logs = append(m.logs, line)
+	m.logSeq++
+	if len(m.logs) > sseMaxLogHistory {
+		m.logs = append([]string(nil), m.logs[len(m.logs)-sseMaxLogHistory:]...)
+	}
+	m.mu.Unlock()
+	m.sse.Notify()
+}
+
+// ClearLogs 清空内存中的实时上传日志
+func (m *Manager) ClearLogs() {
+	m.mu.Lock()
+	m.logs = nil
+	m.logSeq++
+	m.mu.Unlock()
+	m.sse.Notify()
+}
+
+// Settings 返回当前生效的上传配置
+func (m *Manager) Settings() UploadSettings {
+	m.settingsMu.RLock()
+	defer m.settingsMu.RUnlock()
+	return m.settings
+}
+
+// UpdateSettings 校验、持久化并热应用新的上传设置
+func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
+	if next.Concurrency < 1 || next.Concurrency > MaxUploadConcurrency {
+		return UploadSettings{}, fmt.Errorf("数据包并发数必须在 1 至 %d 之间", MaxUploadConcurrency)
+	}
+	if next.NetWaitMinutes < 0 {
+		return UploadSettings{}, fmt.Errorf("断网等待分钟数不能为负数")
+	}
+	norm := normalizeUploadSettings(next)
+	if err := m.cloud.SetAPIURL(norm.APIURL); err != nil {
+		return UploadSettings{}, err
+	}
+	if err := AtomicWriteJSON(filepath.Join(m.stateDir, "upload-settings.json"), norm); err != nil {
+		return UploadSettings{}, err
+	}
+	m.settingsMu.Lock()
+	m.settings = norm
+	m.settingsMu.Unlock()
+	m.fileLimiter.SetLimit(fileConcurrencyForPackages(norm.Concurrency))
+	m.appendLog(fmt.Sprintf("已更新上传设置（同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
+	m.wake()
+	m.sse.Notify()
+	if snap := m.cloud.Snapshot(); snap.Configured && !snap.Online {
+		go func() { _ = m.cloud.Refresh(m.ctx) }()
+	}
+	return norm, nil
+}
+
+// Login 登录 MCAP Inspector 云端账号并仅同步核对已打开目录状态（不自动开传）
+func (m *Manager) Login(ctx context.Context, req LoginRequest) (LiveStateSnapshot, error) {
+	if err := m.cloud.Login(ctx, req); err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	if sess, ok := m.cloud.CurrentSessionCopy(); ok {
+		restored := loadLastOSSAuth(m.stateDir, sess.User.ID)
+		m.mu.Lock()
+		m.lastAuth = restored
+		m.mu.Unlock()
+		if restored.AccessKeyID == "" {
+			clearLastOSSAuth(m.stateDir)
+		}
+	}
+	m.appendLog(fmt.Sprintf("已登录云端账号：%s", req.Username))
+	if m.library.Snapshot().Root != "" {
+		go func() {
+			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+		}()
+	}
+	return m.State(), nil
+}
+
+// Register 注册并登录 MCAP Inspector 云端账号
+func (m *Manager) Register(ctx context.Context, req RegisterRequest) (LiveStateSnapshot, error) {
+	if err := m.cloud.Register(ctx, req); err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	m.mu.Lock()
+	m.lastAuth = lastOSSAuthSummary{}
+	m.mu.Unlock()
+	clearLastOSSAuth(m.stateDir)
+	m.appendLog(fmt.Sprintf("已注册并登录云端账号：%s（%s）", req.Username, req.Supplier))
+	if m.library.Snapshot().Root != "" {
+		go func() {
+			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+		}()
+	}
+	return m.State(), nil
+}
+
+// Logout 安全退出当前云端账号（暂停并等待活跃上传释放，保留断点）
+func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
+	m.stopActiveTasks()
+	m.mu.Lock()
+	m.queue = make(map[string]EpisodeRow)
+	m.lastAuth = lastOSSAuthSummary{}
+	m.mu.Unlock()
+	clearLastOSSAuth(m.stateDir)
+	if err := m.cloud.Logout(ctx); err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	m.appendLog("已安全退出当前云端账号")
+	return m.State(), nil
+}
+
+// RefreshCloud 主动刷新云端租约与策略
+func (m *Manager) RefreshCloud(ctx context.Context) (LiveStateSnapshot, error) {
+	err := m.cloud.Refresh(ctx)
+	m.sse.Notify()
+	return m.State(), err
+}
+
+// OpenRoot 打开并扫描上传根目录，仅只读核对云端状态，不自动开始上传
+func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	snap, err := m.library.Open(rootPath)
+	if err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，已就绪待手动上传）", snap.Root, len(snap.Episodes)))
+	m.sse.Notify()
+	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
+		go func() {
+			_ = m.cloud.SyncPackages(m.ctx, snap.Root, snap.Episodes)
+			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+		}()
+	}
+	return m.State(), nil
+}
+
+// RefreshLibrary 重新扫描当前已打开的上传目录（仅核对云端状态，不自动上传）
+func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error) {
+	snap, err := m.library.Scan()
+	if err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	m.appendLog(fmt.Sprintf("已刷新目录：%d 条数据", len(snap.Episodes)))
+	m.sse.Notify()
+	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
+		go func() {
+			_ = m.cloud.SyncPackages(m.ctx, snap.Root, snap.Episodes)
+			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+		}()
+	}
+	return m.State(), nil
+}
+
+// PauseAll 全局暂停上传队列并停止当前正在执行的传输（保留断点）
+func (m *Manager) PauseAll() LiveStateSnapshot {
+	m.mu.Lock()
+	m.paused = true
+	m.mu.Unlock()
+	m.stopActiveTasks()
+	m.appendLog("已暂停全部上传任务（已保留续传断点）")
+	m.sse.Notify()
+	return m.State()
+}
+
+// ResumeAll 恢复全局上传并唤醒队列
+func (m *Manager) ResumeAll() LiveStateSnapshot {
+	m.mu.Lock()
+	m.paused = false
+	m.mu.Unlock()
+	m.appendLog("已恢复上传调度")
+	m.wake()
+	m.sse.Notify()
+	return m.State()
+}
+
+// CancelID 撤销指定条目的上传（停止其活跃传输并从队列移除）
+func (m *Manager) CancelID(id string) LiveStateSnapshot {
+	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
+	m.mu.Lock()
+	m.cancelled[normID] = true
+	delete(m.queue, normID)
+	handle := m.active[normID]
+	m.mu.Unlock()
+	if handle != nil {
+		handle.cancel()
+		<-handle.done
+	}
+	m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
+		st.Status = "cancelled"
+		st.Error = ""
+		st.RetryAtUnixMs = 0
+		st.SpeedBytesPerSecond = 0
+	}, true)
+	m.appendLog(fmt.Sprintf("已撤销上传：%s", normID))
+	m.sse.Notify()
+	return m.State()
+}
+
+// EnqueueIDs 手动将指定条目的合格数据核对质检记录后加入上传队列
+func (m *Manager) EnqueueIDs(ids []string) (ReconcileResult, error) {
+	if err := m.cloud.AssertAllowed(); err != nil {
+		return ReconcileResult{}, err
+	}
+	sess, ok := m.cloud.CurrentSessionCopy()
+	if !ok {
+		return ReconcileResult{}, fmt.Errorf("请先登录云端账号")
+	}
+
+	res := ReconcileResult{}
+	for _, rawID := range ids {
+		row, err := m.library.Locate(rawID)
+		if err != nil {
+			res.Errors = append(res.Errors, ReconcileError{ID: rawID, Error: err.Error()})
+			continue
+		}
+		if row.Status != "pass" {
+			res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: "只有已标为 pass 的合格数据可以上传"})
+			continue
+		}
+		sourceID := strings.ReplaceAll(row.ID, "\\", "/")
+		if _, cached := m.cloud.HasReview(sourceID, row.UUID); !cached {
+			ident, ierr := ComputeRecordingIdentity(row.Directory, row.File)
+			if ierr != nil {
+				res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: ierr.Error()})
+				continue
+			}
+			stResp, serr := m.cloud.CheckUploadsStatus(m.ctx, UploadStatusRequest{
+				Sources: []UploadStatusSource{{SourceID: sourceID, Identity: ident}},
+			})
+			if serr != nil {
+				res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: serr.Error()})
+				continue
+			}
+			res.Checked++
+			if len(stResp.Uploads) > 0 {
+				conf := stResp.Uploads[0]
+				receipt, cerr := m.library.ConfirmUploaded(row.ID, UploadConfirmation{
+					UploadID:    conf.UploadID,
+					Prefix:      conf.Prefix,
+					CompletedAt: conf.CompletedAt,
+				})
+				if cerr != nil {
+					res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: cerr.Error()})
+					continue
+				}
+				if receipt != nil && m.opts.OnUploaded != nil {
+					m.opts.OnUploaded(row.UUID, *receipt)
+				}
+				res.Confirmed++
+				continue
+			}
+			if len(stResp.Reviews) > 0 && stResp.Reviews[0].Status == "pass" && (stResp.Reviews[0].UserID == sess.User.ID || stResp.Reviews[0].Resumable) {
+				m.cloud.SaveReviewCache(sourceID, stResp.Reviews[0])
+			} else {
+				metaBundle, loadErr := LoadEpisodeMetadata(filepath.Join(m.stateDir, "metadata-recovery"), row.Directory)
+				if loadErr == nil && len(metaBundle.Meta) > 0 && metaBundle.Inspection != nil && metaBundle.Inspection.Status == "pass" {
+					insp := metaBundle.Inspection.Inspector
+					if insp == nil || (insp.ID != "" && insp.ID != sess.User.ID) || (insp.ID == "" && insp.Username != sess.User.Username) {
+						name := "（未知）"
+						if insp != nil && insp.Username != "" {
+							name = insp.Username
+						}
+						res.Errors = append(res.Errors, ReconcileError{
+							ID:    row.ID,
+							Error: fmt.Sprintf("此条尚未上传，请使用原质检账号 %s 恢复上传；不会将旧质检时长计入当前账号。", name),
+						})
+						continue
+					}
+					if syncErr := m.cloud.RecordReview(m.ctx, buildReviewSubmission(row, metaBundle, "pass")); syncErr != nil {
+						res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: syncErr.Error()})
+						continue
+					}
+				}
+			}
+		}
+
+		queued, err := m.enqueueRow(row)
+		if err != nil {
+			res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: err.Error()})
+			continue
+		}
+		if queued {
+			res.Queued++
+		} else {
+			res.Confirmed++
+		}
+	}
+	m.wake()
+	m.sse.Notify()
+	return res, nil
+}
+
+// RetryID 立即重试指定失败或暂停条目
+func (m *Manager) RetryID(id string) (ReconcileResult, error) {
+	return m.EnqueueIDs([]string{id})
+}
+
+func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
+	if row.Status != "pass" {
+		return false, fmt.Errorf("只有已标为 pass 的合格数据可以上传")
+	}
+	if err := ValidateEpisodeForUpload(row); err != nil {
+		return false, err
+	}
+	if rec, err := ReadUploadReceipt(row.Directory, row.File); err == nil && rec != nil {
+		return false, nil
+	}
+
+	m.mu.Lock()
+	delete(m.cancelled, row.ID)
+	if _, isActive := m.active[row.ID]; isActive {
+		m.mu.Unlock()
+		return false, nil
+	}
+	if _, inQ := m.queue[row.ID]; inQ {
+		st, _ := m.cloud.GetUploadState(row.ID)
+		if st.Status != "error" && st.Status != "paused" {
+			m.mu.Unlock()
+			return false, nil
+		}
+	}
+	m.queue[row.ID] = row
+	m.mu.Unlock()
+
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.UUID = row.UUID
+		st.Status = "queued"
+		st.Error = ""
+		st.RetryAtUnixMs = 0
+	}, true)
+	return true, nil
+}
+
+func (m *Manager) isReserved(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.active[id]; ok {
+		return true
+	}
+	_, ok := m.queue[id]
+	return ok
+}
+
+func (m *Manager) onCloudStateChanged() {
+	snap := m.cloud.Snapshot()
+	if snap.Locked {
+		m.stopActiveTasks()
+	} else {
+		m.wake()
+	}
+	m.sse.Notify()
+}
+
+func (m *Manager) stopActiveTasks() {
+	m.mu.Lock()
+	handles := make([]*activeTaskHandle, 0, len(m.active))
+	for _, h := range m.active {
+		handles = append(handles, h)
+	}
+	m.mu.Unlock()
+	for _, h := range handles {
+		h.cancel()
+	}
+	for _, h := range handles {
+		<-h.done
+	}
+}
+
+func (m *Manager) wake() {
+	cSnap := m.cloud.Snapshot()
+	if cSnap.Locked || !cSnap.LoggedIn || m.ctx.Err() != nil {
+		return
+	}
+	settings := m.Settings()
+
+	m.mu.Lock()
+	if m.paused {
+		m.mu.Unlock()
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	ids := make([]string, 0, len(m.queue))
+	for id := range m.queue {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		if len(m.active) >= settings.Concurrency {
+			break
+		}
+		if _, isActive := m.active[id]; isActive {
+			continue
+		}
+		st, _ := m.cloud.GetUploadState(id)
+		if st.RetryAtUnixMs > nowMs {
+			continue
+		}
+		if st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
+			delete(m.queue, id)
+			continue
+		}
+		row := m.queue[id]
+		delete(m.queue, id)
+
+		taskCtx, cancel := context.WithCancel(m.ctx)
+		handle := &activeTaskHandle{
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		m.active[id] = handle
+		m.bgWG.Add(1)
+		go func(ep EpisodeRow, tctx context.Context, h *activeTaskHandle) {
+			defer m.bgWG.Done()
+			defer func() {
+				h.cancel()
+				close(h.done)
+				m.mu.Lock()
+				if cur, ok := m.active[ep.ID]; ok && cur == h {
+					delete(m.active, ep.ID)
+				}
+				m.mu.Unlock()
+				m.wake()
+				m.sse.Notify()
+			}()
+			m.processEpisode(tctx, ep, h)
+		}(row, taskCtx, handle)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) backgroundLoop() {
+	defer m.bgWG.Done()
+	leaseTicker := time.NewTicker(3 * time.Second)
+	wakeTicker := time.NewTicker(5 * time.Second)
+	syncTicker := time.NewTicker(15 * time.Second)
+	defer leaseTicker.Stop()
+	defer wakeTicker.Stop()
+	defer syncTicker.Stop()
+
+	var leaseTickCount int
+
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-leaseTicker.C:
+			leaseTickCount++
+			cSnap := m.cloud.Snapshot()
+			if cSnap.Configured && (cSnap.LoggedIn || m.sse.hasClients() || leaseTickCount%5 == 0) {
+				_ = m.cloud.Refresh(m.ctx)
+			}
+		case <-wakeTicker.C:
+			m.wake()
+		case <-syncTicker.C:
+			libSnap := m.library.Snapshot()
+			cSnap := m.cloud.Snapshot()
+			m.mu.Lock()
+			paused := m.paused
+			m.mu.Unlock()
+			if libSnap.Root != "" && cSnap.LoggedIn && !cSnap.Locked && !paused {
+				_ = m.cloud.SyncPackages(m.ctx, libSnap.Root, libSnap.Episodes)
+				// 后台仅做只读状态对账与清单同步，不自动入队触发上传
+				_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+			}
+		}
+	}
+}
+
+// Reconcile 与云端核对已上传状态；当 opts.Enqueue 为 true 时才同步/恢复质检记录并将合格数据入队上传
+func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (ReconcileResult, error) {
+	if err := m.cloud.AssertAllowed(); err != nil {
+		return ReconcileResult{}, err
+	}
+	libSnap := m.library.Snapshot()
+	if libSnap.Root == "" {
+		return ReconcileResult{}, fmt.Errorf("请先打开包含任务目录的采集根目录")
+	}
+
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
+	cSnap := m.cloud.Snapshot()
+	sess, ok := m.cloud.CurrentSessionCopy()
+	if !ok {
+		return ReconcileResult{}, fmt.Errorf("请先登录云端账号")
+	}
+	automatic := cSnap.Policy != nil && cSnap.Policy.AutomaticAcceptance
+
+	m.mu.Lock()
+	m.reconciling = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.reconciling = false
+		m.mu.Unlock()
+		m.sse.Notify()
+	}()
+
+	result := ReconcileResult{}
+	candidates := m.library.UploadCandidates(automatic)
+
+	for offset := 0; offset < len(candidates); offset += 100 {
+		if ctx.Err() != nil || m.cloud.AssertAllowed() != nil {
+			break
+		}
+		end := offset + 100
+		if end > len(candidates) {
+			end = len(candidates)
+		}
+		batch := candidates[offset:end]
+
+		var available []UploadCandidate
+		for _, cand := range batch {
+			if cand.Error != "" {
+				result.Errors = append(result.Errors, ReconcileError{ID: cand.Row.ID, Error: cand.Error})
+				if opts.Enqueue {
+					m.cloud.UpdateUploadState(cand.Row.ID, func(st *UploadTaskState) {
+						st.Status = "error"
+						st.Error = cand.Error
+						st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+					}, true)
+				}
+				continue
+			}
+			available = append(available, cand)
+		}
+		if len(available) == 0 {
+			continue
+		}
+
+		sources := make([]UploadStatusSource, 0, len(available))
+		for _, cand := range available {
+			sources = append(sources, UploadStatusSource{
+				SourceID: strings.ReplaceAll(cand.Row.ID, "\\", "/"),
+				Identity: cand.Identity,
+			})
+		}
+		statusResp, err := m.cloud.CheckUploadsStatus(ctx, UploadStatusRequest{Sources: sources})
+		if err != nil {
+			for _, cand := range available {
+				result.Errors = append(result.Errors, ReconcileError{ID: cand.Row.ID, Error: err.Error()})
+			}
+			continue
+		}
+
+		confirmedMap := make(map[string]UploadStatusConfirmed, len(statusResp.Uploads))
+		for _, u := range statusResp.Uploads {
+			confirmedMap[u.SourceID] = u
+		}
+		reviewMap := make(map[string]CloudReviewRecord, len(statusResp.Reviews))
+		for _, r := range statusResp.Reviews {
+			reviewMap[r.SourceID] = r
+		}
+
+		for _, cand := range available {
+			if ctx.Err() != nil || m.cloud.AssertAllowed() != nil {
+				break
+			}
+			result.Checked++
+			sourceID := strings.ReplaceAll(cand.Row.ID, "\\", "/")
+
+			if conf, ok := confirmedMap[sourceID]; ok {
+				if automatic {
+					_ = m.library.MarkAccepted(cand.Row.ID)
+				}
+				receipt, err := m.library.ConfirmUploaded(cand.Row.ID, UploadConfirmation{
+					UploadID:    conf.UploadID,
+					Prefix:      conf.Prefix,
+					CompletedAt: conf.CompletedAt,
+					Persisted:   false,
+				})
+				if err != nil {
+					result.Errors = append(result.Errors, ReconcileError{ID: cand.Row.ID, Error: err.Error()})
+					continue
+				}
+				if receipt != nil && m.opts.OnUploaded != nil {
+					m.opts.OnUploaded(cand.Row.UUID, *receipt)
+				}
+				result.Confirmed++
+				continue
+			}
+
+			rev, hasRev := reviewMap[sourceID]
+			if hasRev && rev.Status == "pass" && (rev.UserID == sess.User.ID || rev.Resumable) {
+				m.cloud.SaveReviewCache(sourceID, rev)
+			}
+
+			// 仅核对模式不触发自动验收、不入队、不自动开始上传
+			if !opts.Enqueue {
+				continue
+			}
+
+			row, err := m.library.Locate(cand.Row.ID)
+			if err != nil || row.Status == "fail" || row.Uploaded || row.Error != "" {
+				continue
+			}
+
+			prevState, hasPrev := m.cloud.GetUploadState(row.ID)
+			if !opts.Retry && hasPrev && prevState.RetryAtUnixMs > time.Now().UnixMilli() {
+				continue
+			}
+
+			if automatic && row.Status == "pending" {
+				m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+					st.Status = "preparing"
+					st.Error = ""
+				}, true)
+				if hasRev && rev.UploadStatus != "" {
+					metaBundle, recErr := m.recoverCloudRecord(ctx, row)
+					if recErr != nil {
+						result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: recErr.Error()})
+						continue
+					}
+					if metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
+						continue
+					}
+					_ = m.library.MarkAccepted(row.ID)
+				} else {
+					if accErr := m.acceptAutomatically(ctx, row, sess.User); accErr != nil {
+						result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: accErr.Error()})
+						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+							st.Status = "error"
+							st.Error = accErr.Error()
+							st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+						}, true)
+						continue
+					}
+				}
+				row, err = m.library.Locate(cand.Row.ID)
+				if err != nil {
+					continue
+				}
+			}
+
+			if row.Status != "pass" {
+				continue
+			}
+
+			if hasRev && rev.Status == "pass" && (rev.UserID == sess.User.ID || rev.Resumable) {
+				m.cloud.SaveReviewCache(sourceID, rev)
+			} else if _, cached := m.cloud.HasReview(sourceID, row.UUID); !cached {
+				metaBundle, loadErr := LoadEpisodeMetadata(filepath.Join(m.stateDir, "metadata-recovery"), row.Directory)
+				if loadErr != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
+					if m.isReserved(row.ID) {
+						if opts.Retry {
+							_, _ = m.enqueueRow(row)
+						}
+						continue
+					}
+					recovered, recErr := m.recoverCloudRecord(ctx, row)
+					if recErr != nil {
+						result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: recErr.Error()})
+						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+							st.Status = "error"
+							st.Error = recErr.Error()
+							st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+						}, true)
+						continue
+					}
+					if recovered.Inspection == nil || recovered.Inspection.Status != "pass" {
+						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+							st.Status = "cancelled"
+							st.Error = ""
+							st.RetryAtUnixMs = 0
+						}, true)
+						continue
+					}
+					if q, qerr := m.enqueueRow(row); qerr == nil && q {
+						result.Queued++
+					}
+					continue
+				}
+
+				insp := metaBundle.Inspection.Inspector
+				if insp == nil || (insp.ID != "" && insp.ID != sess.User.ID) || (insp.ID == "" && insp.Username != sess.User.Username) {
+					name := "（未知）"
+					if insp != nil && insp.Username != "" {
+						name = insp.Username
+					}
+					errMsg := fmt.Sprintf("此条尚未上传，请使用原质检账号 %s 恢复上传；不会将旧质检时长计入当前账号。", name)
+					result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: errMsg})
+					m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+						st.Status = "error"
+						st.Error = errMsg
+						st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+					}, true)
+					continue
+				}
+
+				sub := buildReviewSubmission(row, metaBundle, "pass")
+				if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
+					result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: syncErr.Error()})
+					continue
+				}
+			}
+
+			if m.isReserved(row.ID) {
+				if opts.Retry {
+					if q, _ := m.enqueueRow(row); q {
+						result.Queued++
+					}
+				}
+				continue
+			}
+			if q, qerr := m.enqueueRow(row); qerr != nil {
+				result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: qerr.Error()})
+			} else if q {
+				result.Queued++
+			}
+		}
+	}
+
+	m.mu.Lock()
+	resCopy := result
+	m.lastReconcile = &resCopy
+	m.mu.Unlock()
+
+	if result.Queued > 0 || result.Confirmed > 0 {
+		if opts.Enqueue {
+			m.appendLog(fmt.Sprintf("核对与入队：检查 %d 条，云端已确认 %d 条，加入上传队列 %d 条", result.Checked, result.Confirmed, result.Queued))
+		} else {
+			m.appendLog(fmt.Sprintf("云端核对：检查 %d 条，已确认完成 %d 条", result.Checked, result.Confirmed))
+		}
+	}
+	if opts.Enqueue {
+		m.wake()
+	}
+	m.sse.Notify()
+	return result, nil
+}
+
+func buildReviewSubmission(row EpisodeRow, metaBundle EpisodeMetadataBundle, status string) ReviewSubmission {
+	var tp ReviewTimingPayload
+	if metaBundle.Timing != nil {
+		tp = ReviewTimingPayload{
+			StartTimeNs:               metaBundle.Timing.StartTimeNs,
+			EndTimeNs:                 metaBundle.Timing.EndTimeNs,
+			StartTimeUnix:             metaBundle.Timing.StartTimeUnix,
+			EndTimeUnix:               metaBundle.Timing.EndTimeUnix,
+			DurationSeconds:           metaBundle.Timing.DurationSeconds,
+			Source:                    metaBundle.Timing.Source,
+			CollectionStartUnix:       metaBundle.Timing.StartTimeUnix,
+			CollectionEndUnix:         metaBundle.Timing.EndTimeUnix,
+			CollectionDurationSeconds: metaBundle.Timing.DurationSeconds,
+		}
+	}
+	if metaBundle.Inspection != nil {
+		tp.ReviewStartedAt = metaBundle.Inspection.InspectionStartedAt
+		if metaBundle.Inspection.InspectionEndedAt != nil {
+			tp.ReviewEndedAt = *metaBundle.Inspection.InspectionEndedAt
+		}
+	}
+	return ReviewSubmission{
+		EpisodeID: row.UUID,
+		SourceID:  strings.ReplaceAll(row.ID, "\\", "/"),
+		Status:    status,
+		TaskID:    metaBundle.TaskID,
+		Meta:      metaBundle.Meta,
+		Timing:    tp,
+	}
+}
+
+func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user CloudUser) error {
+	if user.SupplierAbbr == "" {
+		return fmt.Errorf("供应商未配置 OSS 目录")
+	}
+	if st, err := ReadEpisodeStatus(row.Directory, "pending"); err == nil && st == "fail" {
+		return fmt.Errorf("历史不合格数据已保留")
+	}
+	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	existing, _ := LoadEpisodeMetadata(recRoot, row.Directory)
+	tasks, _, defaults := m.cloud.TasksAndDefaults()
+	inferred := InferCollection(row.Task, tasks)
+
+	var matchedTask *CloudTask
+	for i := range tasks {
+		if taskIdent(tasks[i]) == inferred.TaskID && inferred.TaskID != "" {
+			matchedTask = &tasks[i]
+			break
+		}
+	}
+	if matchedTask == nil && !strings.HasPrefix(strings.ToUpper(inferred.TaskQuery), "PRT-") && existing.TaskID != "" {
+		for i := range tasks {
+			if taskIdent(tasks[i]) == existing.TaskID {
+				matchedTask = &tasks[i]
+				break
+			}
+		}
+	}
+	if matchedTask == nil {
+		return fmt.Errorf("任务目录无法唯一匹配本供应商的云端任务")
+	}
+	if existing.EpisodeID != "" && existing.EpisodeID != row.UUID {
+		return fmt.Errorf("目录 UUID 与原 meta.json 不一致，请核对数据目录")
+	}
+	envID := existing.EnvID
+	if envID == "" {
+		envID = inferred.EnvironmentID
+	}
+	opID := existing.OperatorID
+	if opID == "" && existing.Collector != nil {
+		opID = existing.Collector.Username
+	}
+	if opID == "" {
+		opID = inferred.OperatorID
+	}
+	if envID == "" || opID == "" {
+		return fmt.Errorf("缺少场景编号或采集员，请在 meta.json 或任务目录名中补齐")
+	}
+
+	beforeStat, err := os.Stat(row.File)
+	if err != nil {
+		return err
+	}
+	timing, err := ReadRecordingTiming(row.File)
+	if err != nil {
+		return err
+	}
+	if timing.DurationSeconds <= 0 || timing.DurationSeconds > 604800 {
+		return fmt.Errorf("FIN.mcap 采集时间无效")
+	}
+
+	_, err = SaveAutoAcceptMetadata(SaveAutoAcceptMetadataRequest{
+		RecoveryRoot: recRoot,
+		Row:          row,
+		Task:         *matchedTask,
+		EnvID:        envID,
+		OperatorID:   opID,
+		User:         user,
+		Timing:       timing,
+		Defaults:     defaults,
+		BeforeSave: func(bundle EpisodeMetadataBundle) error {
+			afterStat, serr := os.Stat(row.File)
+			if serr != nil || afterStat.Size() != beforeStat.Size() || !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+				return fmt.Errorf("FIN.mcap 仍在写入，请稍后重试")
+			}
+			sub := buildReviewSubmission(row, bundle, "pass")
+			sub.Timing.ReviewStartedAt = ""
+			sub.Timing.ReviewEndedAt = ""
+			_, accErr := m.cloud.AcceptAutomatically(ctx, sub)
+			return accErr
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return m.library.MarkAccepted(row.ID)
+}
+
+func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (EpisodeMetadataBundle, error) {
+	if err := m.cloud.AssertAllowed(); err != nil {
+		return EpisodeMetadataBundle{}, err
+	}
+	manifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
+	if err != nil {
+		return EpisodeMetadataBundle{}, err
+	}
+	var finPath string
+	finCount := 0
+	for _, entry := range manifest {
+		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+			finPath = entry.Path
+			finCount++
+		}
+	}
+	if finCount != 1 {
+		return EpisodeMetadataBundle{}, fmt.Errorf("恢复云端质检记录需要唯一 FIN.mcap")
+	}
+	var rt RecoverTiming
+	if timing, terr := ReadRecordingTiming(filepath.Join(row.Directory, filepath.FromSlash(finPath))); terr == nil {
+		rt.CollectionStartUnix = timing.StartTimeUnix
+		rt.CollectionEndUnix = timing.EndTimeUnix
+	}
+
+	resp, err := m.cloud.RecoverCloudRecord(ctx, RecoverRecordRequest{
+		SourceID: strings.ReplaceAll(row.ID, "\\", "/"),
+		Manifest: manifest,
+		Timing:   rt,
+	})
+	if err != nil {
+		return EpisodeMetadataBundle{}, err
+	}
+	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	if err := RestoreCloudQuality(RestoreQualityRequest{
+		RecoveryRoot: recRoot,
+		Directory:    row.Directory,
+		Reference:    resp.Reference,
+		Manifest:     manifest,
+	}); err != nil {
+		return EpisodeMetadataBundle{}, err
+	}
+	sourceID := strings.ReplaceAll(row.ID, "\\", "/")
+	m.cloud.SaveReviewCache(sourceID, resp.Reference.Review)
+	m.library.ApplyCloudStatus(row.ID, resp.Reference.Review.Status)
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.RecoveryNote = "已按云端原质检记录恢复采集信息、质检文件和标记，原文件已备份。"
+		st.Error = ""
+	}, true)
+	m.appendLog(fmt.Sprintf("已恢复云端质检记录：%s（%s）", row.ID, resp.Reference.Review.Status))
+	return LoadEpisodeMetadata(recRoot, row.Directory)
+}
+
+func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *activeTaskHandle) {
+	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	checkActive := func() error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("上传已暂停，将在恢复后继续")
+		}
+		m.mu.Lock()
+		isCancelled := m.cancelled[row.ID]
+		m.mu.Unlock()
+		if isCancelled {
+			return fmt.Errorf("此条数据已撤销，传输已取消")
+		}
+		return m.cloud.AssertAllowed()
+	}
+
+	var metaBundle EpisodeMetadataBundle
+	var err error
+	if err = checkActive(); err == nil {
+		metaBundle, err = LoadEpisodeMetadata(recRoot, row.Directory)
+		if err != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" || (metaBundle.Inspection.EpisodeUUID != "" && metaBundle.Inspection.EpisodeUUID != row.UUID) {
+			metaBundle, err = m.recoverCloudRecord(ctx, row)
+		}
+	}
+	if err == nil {
+		err = checkActive()
+	}
+	if err == nil && (metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass") {
+		m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+			st.Status = "cancelled"
+			st.Error = "质检结果已改变，此条不会上传。"
+			st.SpeedBytesPerSecond = 0
+		}, true)
+		return
+	}
+
+	if err == nil {
+		err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
+		var apiErr *CloudAPIError
+		if errors.As(err, &apiErr) && (apiErr.Code == "PASS_REQUIRED" || apiErr.Code == "REVIEW_NOT_FOUND" || apiErr.Code == "RESUME_METADATA_MISMATCH") {
+			metaBundle, err = m.recoverCloudRecord(ctx, row)
+			if err == nil {
+				if metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
+					m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+						st.Status = "cancelled"
+						st.Error = "已同步云端质检结果，此条不属于合格数据，不会上传。"
+					}, true)
+					return
+				}
+				err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
+			}
+		}
+	}
+
+	if err != nil {
+		m.mu.Lock()
+		isCancelled := m.cancelled[row.ID]
+		paused := m.paused
+		m.mu.Unlock()
+		cSnap := m.cloud.Snapshot()
+
+		nextStatus := "error"
+		if isCancelled {
+			nextStatus = "cancelled"
+		} else if paused || cSnap.Locked || m.ctx.Err() != nil {
+			nextStatus = "paused"
+		}
+
+		if nextStatus == "error" {
+			m.mu.Lock()
+			m.queue[row.ID] = row
+			m.mu.Unlock()
+			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+				st.Status = "error"
+				st.Error = err.Error()
+				st.SpeedBytesPerSecond = 0
+				st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+			}, true)
+			m.appendLog(fmt.Sprintf("✘ %s 失败（30 秒后自动重试）：%v", row.ID, err))
+		} else if nextStatus == "paused" {
+			m.mu.Lock()
+			m.queue[row.ID] = row
+			m.mu.Unlock()
+			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+				st.Status = "paused"
+				st.Error = err.Error()
+				st.SpeedBytesPerSecond = 0
+			}, true)
+		} else {
+			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+				st.Status = "cancelled"
+				st.Error = ""
+				st.SpeedBytesPerSecond = 0
+			}, true)
+		}
+	}
+}
+
+func allowedCloudOSSEndpoint(ep string) bool {
+	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(ep)), "/")
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	return trimmed == PublicOSSEndpoint || trimmed == InternalOSSEndpoint
+}
+
+func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, handle *activeTaskHandle, checkActive func() error) error {
+	if err := ValidateEpisodeForUpload(row); err != nil {
+		return err
+	}
+	if row.Status != "pass" {
+		return fmt.Errorf("只有已标为 pass 的合格数据可以上传")
+	}
+
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.UUID = row.UUID
+		st.Status = "preparing"
+		st.Progress = 0
+		st.TransferredBytes = 0
+		st.TotalBytes = 0
+		st.SpeedBytesPerSecond = 0
+		st.Error = ""
+	}, true)
+
+	if err := m.cloud.AssertReviewSynced(row.ID); err != nil {
+		return err
+	}
+	diskManifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
+	if err != nil {
+		return err
+	}
+	if err := checkActive(); err != nil {
+		return err
+	}
+
+	finCount := 0
+	var hasMeta, hasQC bool
+	for _, entry := range diskManifest {
+		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+			finCount++
+		}
+		if entry.Path == metaJSONFile {
+			hasMeta = true
+		}
+		if entry.Path == qcRecordFile {
+			hasQC = true
+		}
+	}
+	if finCount != 1 {
+		return fmt.Errorf("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合")
+	}
+	if !hasMeta || !hasQC {
+		return fmt.Errorf("数据目录缺少 meta.json 或 qc_record.json")
+	}
+
+	authRes, err := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive)
+	if err != nil {
+		return err
+	}
+	if authRes.completed {
+		return nil
+	}
+	authResp := authRes.authResp
+	diskManifest = authRes.manifest
+	metaBundle.Meta = authRes.metaRaw
+
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.UploadID = authResp.UploadID
+		st.Prefix = authResp.Prefix
+	}, true)
+
+	settings := m.Settings()
+	ckptSum := sha256.Sum256([]byte(row.Directory + "/" + authResp.UploadID))
+	ckptDir := filepath.Join(m.stateDir, "checkpoints", hex.EncodeToString(ckptSum[:]))
+	if err := os.MkdirAll(ckptDir, 0o700); err != nil {
+		return err
+	}
+
+	var totalBytes int64
+	for _, entry := range diskManifest {
+		totalBytes += entry.Size
+	}
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.TotalBytes = totalBytes
+		st.TransferredBytes = 0
+		st.Status = "uploading"
+	}, true)
+
+	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s）", row.ID, len(diskManifest), formatByteSize(totalBytes)))
+
+	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID)
+	if err != nil {
+		return err
+	}
+
+	var progMu sync.Mutex
+	var pkgTransferred int64
+	pkgMeter := NewMeter()
+	lastReportAt := time.Now()
+	cleanPrefix := strings.TrimSuffix(authResp.Prefix, "/")
+
+	updatePkgProgress := func(delta int64, traffic bool, fileRel string, plan *UploadPartPlan, force bool) {
+		if delta != 0 {
+			progMu.Lock()
+			pkgTransferred += delta
+			if pkgTransferred < 0 {
+				pkgTransferred = 0
+			}
+			if totalBytes > 0 && pkgTransferred > totalBytes {
+				pkgTransferred = totalBytes
+			}
+			curBytes := pkgTransferred
+			shouldEmit := force || time.Since(lastReportAt) >= 250*time.Millisecond
+			if shouldEmit {
+				lastReportAt = time.Now()
+			}
+			progMu.Unlock()
+
+			if traffic && delta > 0 {
+				pkgMeter.Add(delta)
+				m.meter.Add(delta)
+			}
+			if shouldEmit {
+				prog := 0.0
+				if totalBytes > 0 {
+					prog = float64(curBytes) / float64(totalBytes)
+				}
+				spd := pkgMeter.Speed()
+				m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+					st.Status = "uploading"
+					st.TransferredBytes = curBytes
+					st.TotalBytes = totalBytes
+					st.Progress = prog
+					st.SpeedBytesPerSecond = spd
+					if fileRel != "" {
+						st.CurrentFile = fileRel
+					}
+					if plan != nil {
+						st.PartSize = plan.PartSize
+						st.PartCount = plan.PartCount
+						st.PartParallel = plan.Parallel
+					}
+				}, false)
+			}
+		}
+	}
+
+	// 包内文件并行受全局 DynamicLimiter 控制，按文件大小自动计算分片与并发计划
+	fileLimiter := m.fileLimiter
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+
+	for _, entry := range diskManifest {
+		if err := checkActive(); err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
+			break
+		}
+		if err := fileLimiter.Acquire(ctx); err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
+			break
+		}
+		errMu.Lock()
+		failed := firstErr != nil
+		errMu.Unlock()
+		if failed {
+			fileLimiter.Release()
+			break
+		}
+
+		wg.Add(1)
+		go func(item ManifestEntry) {
+			defer wg.Done()
+			defer fileLimiter.Release()
+
+			if err := checkActive(); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			if _, ferr := os.Stat(filepath.Join(row.Directory, failMarkerFile)); ferr == nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("发现不合格标记，上传已停止")
+				}
+				errMu.Unlock()
+				return
+			}
+			validatedPath, verr := ValidateUploadPath(row.Directory, item.Path)
+			if verr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = verr
+				}
+				errMu.Unlock()
+				return
+			}
+			stInfo, serr := os.Stat(validatedPath)
+			if serr != nil || stInfo.Size() != item.Size {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("上传前文件已改变，请重新质检后上传")
+				}
+				errMu.Unlock()
+				return
+			}
+			curSHA, herr := ComputeFileSHA256(ctx, validatedPath, m.hashCache)
+			if herr != nil || curSHA != item.SHA256 {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("上传前文件已改变，请重新质检后上传")
+				}
+				errMu.Unlock()
+				return
+			}
+
+			objectKey := cleanPrefix + "/" + item.Path
+			// 续传/重试时先检查 OSS 远端对象是否已存在且大小、x-oss-meta-sha256 一致，命中直接跳过
+			if matched, headErr := ossCli.CheckRemoteFileMatches(ctx, objectKey, item.Size, item.SHA256); headErr == nil && matched {
+				updatePkgProgress(item.Size, false, item.Path, nil, true)
+				return
+			}
+
+			uerr := ossCli.UploadFile(ctx, UploadFileRequest{
+				LocalPath:     validatedPath,
+				Key:           objectKey,
+				Size:          item.Size,
+				SHA256:        item.SHA256,
+				CheckpointDir: ckptDir,
+				ParallelLimit: MaxPartParallel,
+				OnPlan: func(plan UploadPartPlan) {
+					m.mu.Lock()
+					handle.plan = plan
+					m.mu.Unlock()
+				},
+				OnProgress: func(delta int64) {
+					updatePkgProgress(delta, false, item.Path, &handle.plan, false)
+				},
+				OnTraffic: func(delta int64) {
+					if delta > 0 {
+						pkgMeter.Add(delta)
+						m.meter.Add(delta)
+					}
+				},
+			})
+
+			// 若遇 STS 临时凭据过期，自动刷新授权并重试一次当前文件
+			if errors.Is(uerr, ErrCredentialsExpired) {
+				if refreshedRes, rerr := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive); rerr == nil && !refreshedRes.completed && refreshedRes.authResp.Credentials != nil {
+					if newCli, cerr := m.newOSSClientForAuth(refreshedRes.authResp, m.Settings(), row.ID); cerr == nil {
+						uerr = newCli.UploadFile(ctx, UploadFileRequest{
+							LocalPath:     validatedPath,
+							Key:           objectKey,
+							Size:          item.Size,
+							SHA256:        item.SHA256,
+							CheckpointDir: ckptDir,
+							ParallelLimit: MaxPartParallel,
+							OnPlan: func(plan UploadPartPlan) {
+								m.mu.Lock()
+								handle.plan = plan
+								m.mu.Unlock()
+							},
+							OnProgress: func(delta int64) {
+								updatePkgProgress(delta, false, item.Path, &handle.plan, false)
+							},
+							OnTraffic: func(delta int64) {
+								if delta > 0 {
+									pkgMeter.Add(delta)
+									m.meter.Add(delta)
+								}
+							},
+						})
+					}
+				}
+			}
+
+			if uerr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = uerr
+				}
+				errMu.Unlock()
+				return
+			}
+		}(entry)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := checkActive(); err != nil {
+		return err
+	}
+
+	afterManifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
+	if err != nil {
+		return err
+	}
+	if !ManifestEqual(afterManifest, diskManifest) {
+		return fmt.Errorf("上传期间目录发生变化，云端不会确认完成，请重新质检")
+	}
+
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.Status = "verifying"
+		st.Progress = 1
+		st.TransferredBytes = totalBytes
+		st.SpeedBytesPerSecond = 0
+	}, true)
+
+	if err := checkActive(); err != nil {
+		return err
+	}
+	compResp, err := m.cloud.CompleteUpload(ctx, authResp.UploadID, authResp.Resumed)
+	if err != nil {
+		return err
+	}
+	completedAt := ""
+	if compResp.Upload != nil {
+		completedAt = compResp.Upload.CompletedAt
+	}
+	return m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, completedAt)
+}
+
+func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, diskManifest []ManifestEntry, checkActive func() error) (episodeAuthResult, error) {
+	if err := m.cloud.FlushReviews(ctx); err != nil {
+		return episodeAuthResult{}, err
+	}
+	if err := m.cloud.AssertReviewSynced(row.ID); err != nil {
+		return episodeAuthResult{}, err
+	}
+	review, ok := m.cloud.HasReview(row.ID, row.UUID)
+	if !ok || review.Status != "pass" {
+		return episodeAuthResult{}, fmt.Errorf("云端尚未确认合格质检记录，请恢复网络后重试")
+	}
+
+	authorize := func(metaRaw json.RawMessage) (UploadAuthorizeResponse, error) {
+		return m.cloud.AuthorizeUpload(ctx, UploadAuthorizeRequest{
+			ReviewID:          review.ID,
+			RelativeDirectory: row.ID,
+			Manifest:          diskManifest,
+			Resume:            true,
+			Meta:              metaRaw,
+			MetadataPolicy:    "cloud-original",
+		})
+	}
+
+	authResp, err := authorize(metaBundle.Meta)
+	if err != nil {
+		var apiErr *CloudAPIError
+		if errors.As(err, &apiErr) && apiErr.Code == "RESUME_METADATA_MISMATCH" {
+			var details struct {
+				Recovery *ResumeMetadataRecovery `json:"recovery"`
+			}
+			_ = json.Unmarshal(apiErr.Details, &details)
+			rec := details.Recovery
+			if rec != nil && rec.Kind == "original-pass-metadata" && len(rec.Meta) > 0 {
+				var metaUUID struct {
+					EpisodeUUID string `json:"episode-uuid"`
+				}
+				_ = json.Unmarshal(rec.Meta, &metaUUID)
+				if metaUUID.EpisodeUUID == row.UUID {
+					if err := checkActive(); err != nil {
+						return episodeAuthResult{}, err
+					}
+					var metaExpected *ManifestEntry
+					for i := range diskManifest {
+						if diskManifest[i].Path == metaJSONFile {
+							cp := diskManifest[i]
+							metaExpected = &cp
+							break
+						}
+					}
+					if restErr := RestoreCloudMetadata(RestoreMetadataRequest{
+						Directory: row.Directory,
+						MetaRaw:   rec.Meta,
+						Expected:  metaExpected,
+						ReviewID:  review.ID,
+						Fields:    rec.Fields,
+					}); restErr != nil {
+						return episodeAuthResult{}, restErr
+					}
+					newManifest, merr := CreateManifest(ctx, row.Directory, m.hashCache)
+					if merr != nil {
+						return episodeAuthResult{}, merr
+					}
+					if !manifestEqualIgnoringMeta(diskManifest, newManifest) {
+						return episodeAuthResult{}, fmt.Errorf("修复采集信息期间原始文件发生变化，已保留备份，请重试")
+					}
+					diskManifest = newManifest
+					metaBundle.Meta = rec.Meta
+					authResp, err = authorize(rec.Meta)
+					if err == nil {
+						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+							st.RecoveryNote = "已按云端原合格记录修正本地采集信息，原文件已备份；继续恢复上传。"
+						}, true)
+					}
+				}
+			}
+		}
+		if err != nil {
+			return episodeAuthResult{}, err
+		}
+	}
+
+	if err := checkActive(); err != nil {
+		return episodeAuthResult{}, err
+	}
+
+	if authResp.Status == "complete" {
+		if err := m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, authResp.CompletedAt); err != nil {
+			return episodeAuthResult{}, err
+		}
+		return episodeAuthResult{authResp: authResp, manifest: diskManifest, metaRaw: metaBundle.Meta, completed: true}, nil
+	}
+
+	if authResp.Bucket != AllowedBucket || authResp.Region != AllowedRegion || !allowedCloudOSSEndpoint(authResp.Endpoint) || !ValidUploadPrefix(authResp.Prefix) {
+		return episodeAuthResult{}, fmt.Errorf("云端上传目标配置无效")
+	}
+	if authResp.Credentials == nil || authResp.Credentials.AccessKeyID == "" || authResp.Credentials.AccessKeySecret == "" {
+		return episodeAuthResult{}, fmt.Errorf("上传凭据无效")
+	}
+	if strings.ContainsAny(authResp.Credentials.AccessKeyID+authResp.Credentials.AccessKeySecret+authResp.Credentials.SecurityToken, "\r\n") {
+		return episodeAuthResult{}, fmt.Errorf("上传凭据无效")
+	}
+
+	m.recordLastOSSAuth(row.ID, authResp)
+	return episodeAuthResult{
+		authResp: authResp,
+		manifest: diskManifest,
+		metaRaw:  metaBundle.Meta,
+	}, nil
+}
+
+// FetchOSSCredentials 按需向云端申请临时 OSS STS 凭据并缓存（仅获取凭据，不上传任何文件）
+func (m *Manager) FetchOSSCredentials(ctx context.Context, episodeID string) (LiveStateSnapshot, error) {
+	if err := m.cloud.AssertAllowed(); err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	sess, ok := m.cloud.CurrentSessionCopy()
+	if !ok {
+		return LiveStateSnapshot{}, fmt.Errorf("请先登录云端账号")
+	}
+
+	targetID := strings.ReplaceAll(strings.TrimSpace(episodeID), "\\", "/")
+	pickCandidates := func() ([]EpisodeRow, error) {
+		libSnap := m.library.Snapshot()
+		if libSnap.Root == "" {
+			return nil, fmt.Errorf("尚未选择上传目录，请先打开包含待传合格数据的目录")
+		}
+		if targetID != "" {
+			row, err := m.library.Locate(targetID)
+			if err != nil {
+				return nil, err
+			}
+			if row.Status != "pass" {
+				return nil, fmt.Errorf("只有已标为 pass 的合格数据才能申请 OSS 上传凭据")
+			}
+			if row.Uploaded {
+				return nil, fmt.Errorf("该条数据已完成上传，请刷新目录或选择未上传的合格数据")
+			}
+			return []EpisodeRow{row}, nil
+		}
+		var out []EpisodeRow
+		for _, ep := range libSnap.Episodes {
+			if ep.Status == "pass" && !ep.Uploaded && ep.Error == "" {
+				out = append(out, ep)
+			}
+		}
+		return out, nil
+	}
+
+	candidates, err := pickCandidates()
+	if err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	if len(candidates) == 0 {
+		return LiveStateSnapshot{}, fmt.Errorf("当前目录暂无待上传的合格数据，无法向云端申请临时 OSS 凭据（请先选择包含合格数据的目录，或发起一次上传）")
+	}
+
+	// 若首个候选条目尚无云端合格 review 缓存，先执行一次只读核对（不入队、不自动上传）
+	firstID := strings.ReplaceAll(candidates[0].ID, "\\", "/")
+	if _, hasRev := m.cloud.HasReview(firstID, candidates[0].UUID); !hasRev {
+		if _, recErr := m.Reconcile(ctx, ReconcileOptions{Retry: false, Enqueue: false}); recErr == nil {
+			candidates, err = pickCandidates()
+			if err != nil {
+				return LiveStateSnapshot{}, err
+			}
+			if len(candidates) == 0 {
+				return LiveStateSnapshot{}, fmt.Errorf("当前目录的合格数据已全部完成上传，无待授权条目可签发新的 STS 凭据")
+			}
+		}
+	}
+
+	checkActive := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return m.cloud.AssertAllowed()
+	}
+
+	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	var lastErr error
+	allAlreadyCompleted := true
+
+	for _, row := range candidates {
+		if err := checkActive(); err != nil {
+			return LiveStateSnapshot{}, err
+		}
+		if err := ValidateEpisodeForUpload(row); err != nil {
+			allAlreadyCompleted = false
+			lastErr = err
+			continue
+		}
+
+		metaBundle, merr := LoadEpisodeMetadata(recRoot, row.Directory)
+		if merr != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" || (metaBundle.Inspection.EpisodeUUID != "" && metaBundle.Inspection.EpisodeUUID != row.UUID) {
+			metaBundle, merr = m.recoverCloudRecord(ctx, row)
+		}
+		if merr != nil {
+			allAlreadyCompleted = false
+			lastErr = merr
+			continue
+		}
+		if metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
+			allAlreadyCompleted = false
+			lastErr = fmt.Errorf("云端质检状态非 pass：%s", row.ID)
+			continue
+		}
+
+		sourceID := strings.ReplaceAll(row.ID, "\\", "/")
+		if _, hasRev := m.cloud.HasReview(sourceID, row.UUID); !hasRev {
+			insp := metaBundle.Inspection.Inspector
+			if insp == nil || (insp.ID != "" && insp.ID != sess.User.ID) || (insp.ID == "" && insp.Username != sess.User.Username) {
+				name := "（未知）"
+				if insp != nil && insp.Username != "" {
+					name = insp.Username
+				}
+				allAlreadyCompleted = false
+				lastErr = fmt.Errorf("条目 %s 需使用原质检账号 %s 才能授权 OSS 凭据", row.ID, name)
+				continue
+			}
+			if syncErr := m.cloud.RecordReview(ctx, buildReviewSubmission(row, metaBundle, "pass")); syncErr != nil {
+				allAlreadyCompleted = false
+				lastErr = syncErr
+				continue
+			}
+		}
+
+		diskManifest, manErr := CreateManifest(ctx, row.Directory, m.hashCache)
+		if manErr != nil {
+			allAlreadyCompleted = false
+			lastErr = manErr
+			continue
+		}
+		finCount := 0
+		var hasMeta, hasQC bool
+		for _, entry := range diskManifest {
+			if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+				finCount++
+			}
+			if entry.Path == metaJSONFile {
+				hasMeta = true
+			}
+			if entry.Path == qcRecordFile {
+				hasQC = true
+			}
+		}
+		if finCount != 1 || !hasMeta || !hasQC {
+			allAlreadyCompleted = false
+			lastErr = fmt.Errorf("条目 %s 缺少唯一 FIN.mcap、meta.json 或 qc_record.json", row.ID)
+			continue
+		}
+
+		authRes, aerr := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive)
+		var apiErr *CloudAPIError
+		if errors.As(aerr, &apiErr) && (apiErr.Code == "PASS_REQUIRED" || apiErr.Code == "REVIEW_NOT_FOUND" || apiErr.Code == "RESUME_METADATA_MISMATCH") {
+			if recBundle, recErr := m.recoverCloudRecord(ctx, row); recErr == nil && recBundle.Inspection != nil && recBundle.Inspection.Status == "pass" {
+				if freshManifest, ferr := CreateManifest(ctx, row.Directory, m.hashCache); ferr == nil {
+					authRes, aerr = m.authorizeEpisodeUpload(ctx, row, recBundle, freshManifest, checkActive)
+				}
+			}
+		}
+		if aerr != nil {
+			allAlreadyCompleted = false
+			lastErr = aerr
+			continue
+		}
+		if authRes.completed {
+			continue
+		}
+
+		m.appendLog(fmt.Sprintf("已按需获取 OSS 临时凭据（参考条目：%s）", row.ID))
+		return m.State(), nil
+	}
+
+	if allAlreadyCompleted && lastErr == nil {
+		return LiveStateSnapshot{}, fmt.Errorf("当前目录的合格数据已全部完成上传，无待授权条目可签发新的 STS 凭据")
+	}
+	if lastErr != nil {
+		return LiveStateSnapshot{}, lastErr
+	}
+	return LiveStateSnapshot{}, fmt.Errorf("未能从云端获取到有效 OSS 凭据")
+}
+
+func (m *Manager) newOSSClientForAuth(auth UploadAuthorizeResponse, settings UploadSettings, episodeID string) (*OSSTransferClient, error) {
+	endpoint := "https://" + PublicOSSEndpoint
+	if settings.UseInternalEndpoint {
+		endpoint = "https://" + InternalOSSEndpoint
+	}
+	if m.opts.OverrideOSSEndpoint != "" {
+		endpoint = m.opts.OverrideOSSEndpoint
+	}
+	return NewOSSTransferClient(OSSClientOptions{
+		Endpoint:        endpoint,
+		Region:          AllowedRegion,
+		Bucket:          auth.Bucket,
+		AccessKeyID:     auth.Credentials.AccessKeyID,
+		AccessKeySecret: auth.Credentials.AccessKeySecret,
+		SecurityToken:   auth.Credentials.SecurityToken,
+		NetWaitMinutes:  settings.NetWaitMinutes,
+		UsePathStyle:    m.opts.UseOSSPathStyle,
+		HTTPClient:      m.opts.OSSHTTPClient,
+		NetWaitCallback: func(ev string, waited float64, errText string) {
+			switch ev {
+			case "down":
+				m.mu.Lock()
+				m.netWaitNotice = fmt.Sprintf("网络中断（%s），等待恢复后自动续传…", episodeID)
+				m.mu.Unlock()
+				m.appendLog(fmt.Sprintf("⚠ [%s] 网络中断，等待恢复后自动续传：%s", episodeID, errText))
+			case "tick":
+				m.mu.Lock()
+				m.netWaitNotice = fmt.Sprintf("网络中断，已等待 %d 秒（恢复后自动续传）", int(waited))
+				m.mu.Unlock()
+			default:
+				m.mu.Lock()
+				m.netWaitNotice = ""
+				m.mu.Unlock()
+				if ev == "up" {
+					m.appendLog(fmt.Sprintf("✔ [%s] 网络已恢复（等待 %d 秒），继续传输", episodeID, int(waited)))
+				} else {
+					m.appendLog(fmt.Sprintf("✘ [%s] 网络等待超时，已保留断点", episodeID))
+				}
+			}
+			m.sse.Notify()
+		},
+	})
+}
+
+func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, completedAt string) error {
+	if completedAt == "" {
+		completedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	receipt, err := m.library.ConfirmUploaded(row.ID, UploadConfirmation{
+		UploadID:    uploadID,
+		Prefix:      prefix,
+		CompletedAt: completedAt,
+		Persisted:   false,
+	})
+	if err != nil {
+		return err
+	}
+	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		st.Status = "completed"
+		st.Progress = 1
+		st.CompletedAt = completedAt
+		st.CurrentFile = ""
+		st.Error = ""
+		st.SpeedBytesPerSecond = 0
+	}, true)
+	if receipt != nil && m.opts.OnUploaded != nil {
+		m.opts.OnUploaded(row.UUID, *receipt)
+	}
+	m.appendLog(fmt.Sprintf("✔ 上传完成并写入回执：%s", row.ID))
+	return nil
+}
+
+func manifestEqualIgnoringMeta(a, b []ManifestEntry) bool {
+	filter := func(in []ManifestEntry) []ManifestEntry {
+		out := make([]ManifestEntry, 0, len(in))
+		for _, item := range in {
+			if item.Path != metaJSONFile {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	return ManifestEqual(filter(a), filter(b))
+}
+
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2f MiB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+// State 返回当前上传面板全量状态快照（含最近日志尾）
+func (m *Manager) State() LiveStateSnapshot {
+	snap, logs, _ := m.captureSnapshotForSSE()
+	snap.Logs = tailLines(logs, sseInitialLogLimit)
+	snap.LogsReset = true
+	return snap
+}
+
+func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, lastAuth lastOSSAuthSummary) OSSConfigSnapshot {
+	effEndpoint := PublicOSSEndpoint
+	if settings.UseInternalEndpoint {
+		effEndpoint = InternalOSSEndpoint
+	}
+	var supplier, abbr string
+	if cSnap.Session != nil {
+		supplier = cSnap.Session.Supplier
+		abbr = cSnap.Session.SupplierAbbr
+	}
+	autoAccept := cSnap.Policy != nil && cSnap.Policy.AutomaticAcceptance
+	return OSSConfigSnapshot{
+		LoggedIn:                cSnap.LoggedIn,
+		CloudAPIURL:             cSnap.APIURL,
+		Bucket:                  AllowedBucket,
+		Region:                  AllowedRegion,
+		EffectiveEndpoint:       effEndpoint,
+		PublicEndpoint:          PublicOSSEndpoint,
+		InternalEndpoint:        InternalOSSEndpoint,
+		UseInternalEndpoint:     settings.UseInternalEndpoint,
+		Supplier:                supplier,
+		SupplierAbbr:            abbr,
+		AuthMode:                "云端下发临时 STS Token（x-oss-meta-sha256 校验）",
+		AutomaticAcceptance:     autoAccept,
+		Concurrency:             settings.Concurrency,
+		MultipartThresholdBytes: MultipartThreshold,
+		PartAllocationRule:  "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB（1 MiB 对齐）自适应分片并按分片数阶梯分配 1~12 路并发",
+		NetWaitMinutes:      settings.NetWaitMinutes,
+		LastAuthorizedAt:    lastAuth.AuthorizedAt,
+		LastEpisodeID:       lastAuth.EpisodeID,
+		LastUploadID:        lastAuth.UploadID,
+		LastPrefix:          lastAuth.Prefix,
+		LastAccessKeyID:     lastAuth.AccessKeyID,
+		LastAccessKeySecret: lastAuth.AccessKeySecret,
+		LastSecurityToken:   lastAuth.SecurityToken,
+	}
+}
+
+func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
+	cSnap := m.cloud.Snapshot()
+	libSnap := m.library.Snapshot()
+	settings := m.Settings()
+	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
+	taskStates := m.cloud.UploadStateSnapshots()
+	stateByID := make(map[string]UploadTaskState, len(taskStates))
+	for _, st := range taskStates {
+		stateByID[st.ID] = st
+	}
+
+	m.mu.Lock()
+	activeCount := len(m.active)
+	queuedCount := len(m.queue)
+	paused := m.paused
+	netNotice := m.netWaitNotice
+	lastAuth := m.lastAuth
+	var lastRec *ReconcileResult
+	if m.lastReconcile != nil {
+		cp := *m.lastReconcile
+		lastRec = &cp
+	}
+	var partPlans []UploadPartPlan
+	for _, h := range m.active {
+		if h.plan.PartSize > 0 {
+			partPlans = append(partPlans, h.plan)
+		}
+	}
+	logsCopy := append([]string(nil), m.logs...)
+	logSeq := m.logSeq
+	m.mu.Unlock()
+
+	var sum UploadSummaryStats
+	sum.TotalCount = len(libSnap.Episodes)
+	var batchTransferred, batchTotal int64
+
+	for _, ep := range libSnap.Episodes {
+		switch ep.Status {
+		case "pass":
+			sum.PassCount++
+			sum.PassDurationSeconds += ep.DurationSeconds
+			if ep.Uploaded {
+				sum.UploadedCount++
+				sum.UploadedDurationSeconds += ep.DurationSeconds
+			} else {
+				sum.PendingUploadDuration += ep.DurationSeconds
+				st, hasSt := stateByID[ep.ID]
+				if hasSt && st.TotalBytes > 0 {
+					batchTotal += st.TotalBytes
+					batchTransferred += st.TransferredBytes
+				} else if ep.Size > 0 {
+					batchTotal += ep.Size
+				}
+			}
+		case "fail":
+			sum.FailCount++
+		default:
+			sum.PendingCount++
+		}
+	}
+
+	retrying := 0
+	for _, st := range taskStates {
+		if st.Status == "error" || st.Status == "paused" {
+			retrying++
+		}
+	}
+
+	sum.ActiveCount = activeCount
+	sum.QueuedCount = queuedCount
+	sum.RetryingCount = retrying
+	sum.ActiveFileSlots = activeFileSlots
+	sum.FileSlotLimit = fileSlotLimit
+	sum.TransferredBytes = batchTransferred
+	sum.TotalBatchBytes = batchTotal
+	if batchTotal > 0 {
+		p := float64(batchTransferred) / float64(batchTotal)
+		if p < 0 {
+			p = 0
+		} else if p > 1 {
+			p = 1
+		}
+		sum.LiveProgress = p
+	} else if sum.PassCount > 0 && sum.UploadedCount == sum.PassCount {
+		sum.LiveProgress = 1
+	}
+
+	spd := m.meter.Speed()
+	sum.SpeedBytesPerSecond = spd
+	sum.SpeedMbps = spd * 8 / 1e6
+	if spd > 0 && batchTotal > batchTransferred {
+		sum.ETASeconds = float64(batchTotal-batchTransferred) / spd
+	}
+	if len(partPlans) > 0 {
+		best := partPlans[0]
+		for _, p := range partPlans[1:] {
+			if p.PartCount > best.PartCount {
+				best = p
+			}
+		}
+		sum.PartSummary = fmt.Sprintf("分片 %s × %d 片（单文件并发 %d）", formatByteSize(best.PartSize), best.PartCount, best.Parallel)
+	}
+	sum.NetworkWaitNotice = netNotice
+
+	sort.Slice(taskStates, func(i, j int) bool {
+		return taskStates[i].ID < taskStates[j].ID
+	})
+
+	return LiveStateSnapshot{
+		Cloud:     cSnap,
+		Settings:  settings,
+		OSSConfig: buildOSSConfigSnapshot(cSnap, settings, lastAuth),
+		Library:   libSnap,
+		Summary:   sum,
+		Tasks:     taskStates,
+		Paused:    paused,
+		Reconcile: lastRec,
+		LogSeq:    logSeq,
+	}, logsCopy, activeCount > 0
+}

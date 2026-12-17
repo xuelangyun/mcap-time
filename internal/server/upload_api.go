@@ -1,0 +1,301 @@
+package server
+
+import (
+	"net/http"
+	"strings"
+
+	"mcap-time/internal/uploader"
+)
+
+type uploadRootRequest struct {
+	Path string `json:"path"` // 待打开的上传采集根目录
+}
+
+type uploadEnqueueRequest struct {
+	IDs []string `json:"ids"` // 待加入上传队列的数据条目 ID 列表
+}
+
+type uploadIDRequest struct {
+	ID string `json:"id"` // 单条数据 ID（task/uuid）
+}
+
+type uploadReconcileRequest struct {
+	Retry   bool  `json:"retry"`   // 是否强制重试处于退避期的失败条目
+	Enqueue *bool `json:"enqueue"` // 是否加入队列并立即开始上传（nil 时默认 true）
+}
+
+type uploadOSSCredentialsRequest struct {
+	EpisodeID string `json:"episodeId,omitempty"` // 可选：指定用于申请 STS 凭据的合格条目 ID
+}
+
+// registerUploadRoutes 注册独立「数据上传」模块的 HTTP 接口与 SSE 事件流
+func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
+	unavailable := func(w http.ResponseWriter) {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "上传模块未初始化"})
+	}
+
+	mux.HandleFunc("GET /api/upload/state", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.State())
+	})
+
+	mux.HandleFunc("GET /api/upload/events", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		mgr.ServeSSE(w, r)
+	})
+
+	mux.HandleFunc("POST /api/upload/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploader.LoginRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		req.Username = strings.TrimSpace(req.Username)
+		if req.Username == "" || req.Password == "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请输入账号和密码"})
+			return
+		}
+		state, err := mgr.Login(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/auth/register", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploader.RegisterRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		req.Username = strings.TrimSpace(req.Username)
+		req.Supplier = strings.TrimSpace(req.Supplier)
+		if req.Username == "" || req.Password == "" || req.Supplier == "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请完整填写账号、密码和所属供应商"})
+			return
+		}
+		state, err := mgr.Register(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		state, err := mgr.Logout(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		state, err := mgr.RefreshCloud(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/settings", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploader.UploadSettings
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		saved, err := mgr.UpdateSettings(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	})
+
+	mux.HandleFunc("POST /api/upload/root", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadRootRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		state, err := mgr.OpenRoot(r.Context(), req.Path)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		state, err := mgr.RefreshLibrary(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadReconcileRequest
+		if r.ContentLength != 0 {
+			_ = decodeJSONBody(r, &req)
+		}
+		enqueue := true
+		if req.Enqueue != nil {
+			enqueue = *req.Enqueue
+		}
+		res, err := mgr.Reconcile(r.Context(), uploader.ReconcileOptions{
+			Retry:   req.Retry,
+			Enqueue: enqueue,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/oss/credentials", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadOSSCredentialsRequest
+		if r.ContentLength != 0 {
+			_ = decodeJSONBody(r, &req)
+		}
+		state, err := mgr.FetchOSSCredentials(r.Context(), req.EpisodeID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/enqueue", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadEnqueueRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if len(req.IDs) == 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请选择至少一条合格数据"})
+			return
+		}
+		res, err := mgr.EnqueueIDs(req.IDs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/retry", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadIDRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.ID) == "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "缺少数据条目 ID"})
+			return
+		}
+		res, err := mgr.RetryID(req.ID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/pause", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.PauseAll())
+	})
+
+	mux.HandleFunc("POST /api/upload/resume", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.ResumeAll())
+	})
+
+	mux.HandleFunc("POST /api/upload/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadIDRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.ID) == "" {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "缺少数据条目 ID"})
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.CancelID(req.ID))
+	})
+
+	mux.HandleFunc("POST /api/upload/logs/clear", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		mgr.ClearLogs()
+		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "日志已清空"})
+	})
+}

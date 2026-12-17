@@ -10,6 +10,7 @@
   - `github.com/foxglove/mcap/go/mcap`：MCAP 底层协议支持。
   - `modernc.org/sqlite`：纯 Go SQLite 驱动（驱动名 `"sqlite"`，严禁引入需要 CGO 的 `go-sqlite3`）。
   - `github.com/xuri/excelize/v2`：纯 Go Excel `.xlsx` 导出与图表生成。
+  - `github.com/aliyun/alibabacloud-oss-go-sdk-v2`：纯 Go 阿里云 OSS SDK，用于独立「数据上传」模块的直传与分片断点续传。
 - **前端**：原生 HTML / CSS / JavaScript（位于 `web/`），通过 `//go:embed web/*` 嵌入可执行文件，无前端构建步骤。
 
 ## 2. 目录结构与模块职责
@@ -23,8 +24,10 @@
 - `internal/schedule/`：解析 `人员.txt`（支持默认时段、按日期排班与跨午夜时段），按优先规则匹配采集人员，提供 `StripDriveToRelativePath` 剥离盘符生成相对路径。
 - `internal/statsdb/`：SQLite 持久化与统计查询导出（`store.go`、`ingest.go`、`query.go`、`export.go`），含全量 DDL 中文注释、增量 Upsert、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
-- `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理及视频流/MP4 播放。
-- `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染，明细表分批构建并采用行级事件委托；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
+- `internal/uploader/`：独立「数据上传」业务引擎与高效纯 Go OSS 传输器，业务逻辑对齐 MCAP Inspector 1.2.16（云端账号登录/注册/租约、两级目录与清单 SHA-256 校验、`/api/uploads/status` 对账、`/api/uploads/authorize` 授权与 `RESUME_METADATA_MISMATCH` / `PASS_REQUIRED` / `REVIEW_NOT_FOUND` 自动恢复、`.qc_upload.json` 原子回执、自动验收、定时 `/api/packages` 清单同步与进度上报；选择目录后仅核对状态、由用户手动触发上传，已登录状态可查看完整 OSS 配置与授权凭据，支持未开传前按需获取并持久化 AK/SK/SecurityToken 与一键复制），传输层采用共享 Keep-Alive 连接池、自适应分片（4~64 MiB）与分片并发阶梯分配（1~12 路）、`.ucp` 断点续传、`HeadObject` 完整校验秒跳、`DynamicLimiter` 并发控制、断网等待恢复及无进展看门狗。
+- `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`upload_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理、独立数据上传及视频流/MP4 播放。
+- `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染，明细表分批构建并采用行级事件委托；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/upload.js` 按需加载独立「数据上传」页签与 SSE 实时看板；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
+- `docs/upload-architecture.md`：记录三大功能模块划分、读写权限边界、MCAP-Inspector 1.2.16 对齐规则（MCAP 合格判定、元数据维护、云端接口、五层查重）、纯 Go OSS 上传流转及对应 Mermaid 流程图。
 
 ## 3. 核心业务规则与防回归红线
 
@@ -65,17 +68,21 @@
 - **常用验证命令**：
   ```powershell
   Get-Content -Raw web/app.js | node --check --input-type=module
+  Get-Content -Raw web/js/app/context.js | node --check --input-type=module
   Get-Content -Raw web/js/core/format.js | node --check --input-type=module
   Get-Content -Raw web/js/core/dom.js | node --check --input-type=module
   Get-Content -Raw web/js/scan.js | node --check --input-type=module
   Get-Content -Raw web/js/video.js | node --check --input-type=module
   Get-Content -Raw web/js/stats.js | node --check --input-type=module
+  Get-Content -Raw web/js/upload.js | node --check --input-type=module
   go test -count=1 ./...
   $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
   $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time .
   ```
 
 ## 5. 持续改进记录
+
+- **2026-12-17**：新增独立「数据上传」页签与 `internal/uploader` 纯 Go 高效上传引擎：完整对齐 MCAP Inspector 1.2.16 业务逻辑（云端登录/注册/租约、两级目录校验与 SHA-256 清单、`/api/uploads/status` 对账、STS 授权与 `x-oss-meta-sha256` 元数据透传、`RESUME_METADATA_MISMATCH`/质检记录云端恢复、`.qc_upload.json` 原子回执与 SQLite 同步更新），支持已登录后查看 OSS 配置与完整 STS 授权凭据（含按需申请凭据接口、本地持久化恢复与前端弹框直接查看/复制 AK、SK、SecurityToken 及 ossutil 片段），选择目录后不自动开传（由用户手动触发单条或批量上传）；底层采用 `alibabacloud-oss-go-sdk-v2` 共享 Keep-Alive 连接池、按文件大小自适应分片（4~64 MiB）与 1~12 路并发分配、`.ucp` 断点续传与 SSE 实时看板；并在 [docs/upload-architecture.md](docs/upload-architecture.md) 中明确模块划分与全流程说明。
 
 - **2026-12-17**：在「选择目录」按钮右侧新增行内「统计日期」标签区（仅展示日期与天数，悬停显示当天条数/时长/质检分布，支持点击按天过滤下方明细，日期较多时工具栏内自然折行）。
 - **2026-12-17**：将「目录扫描」顶部汇总栏统一为与「人员时长统计」一致的五卡片 KPI 布局（总采集时长、合格时长、不合格时长、待质检时长、已上传时长，含各自条数与已质检合格率）。

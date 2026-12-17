@@ -368,3 +368,51 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 	}
 	return summary, nil
 }
+
+// UploadReceiptUpdate 描述上传完成后回写 SQLite 已上传状态的具名请求
+type UploadReceiptUpdate struct {
+	EpisodeID          string // 文件夹名主键
+	UploadStatus       string // 上传状态（complete）
+	UploadID           string // 云端上传任务 ID
+	UploadPrefix       string // OSS 目标前缀
+	UploadCompletedAt  string // 完成时间（ISO8601）
+	UploadFinalFile    string // 回执校验的主 FIN 文件名
+	UploadFinalSize    int64  // 回执校验的文件大小（字节）
+	UploadRecordSHA256 string // 回执校验的 qc_record.json SHA-256
+	UploadReceiptRaw   string // .qc_upload.json 原始 JSON 文本
+}
+
+// MarkEpisodeUploaded 当 SQLite 中已存在对应 episode_id 时同步更新其上传回执字段
+func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
+	if s == nil || s.db == nil || req.EpisodeID == "" {
+		return nil
+	}
+	now := time.Now().Format(time.RFC3339)
+	_, err := s.db.Exec(`
+		UPDATE episodes
+		SET has_upload_receipt = 1,
+		    uploaded = 1,
+		    upload_status = ?,
+		    upload_id = ?,
+		    upload_prefix = ?,
+		    upload_completed_at = ?,
+		    upload_final_file = ?,
+		    upload_final_size = ?,
+		    upload_record_sha256 = ?,
+		    upload_receipt_raw = ?,
+		    last_seen_at = ?
+		WHERE episode_id = ?
+	`,
+		req.UploadStatus,
+		req.UploadID,
+		req.UploadPrefix,
+		req.UploadCompletedAt,
+		req.UploadFinalFile,
+		req.UploadFinalSize,
+		req.UploadRecordSHA256,
+		req.UploadReceiptRaw,
+		now,
+		req.EpisodeID,
+	)
+	return err
+}

@@ -17,6 +17,10 @@
           人员时长统计
           <span id="savedCountBadge" class="tab-count-badge tabular" title="SQLite 已记录总条数">0</span>
         </button>
+        <button type="button" id="tabUploadBtn" role="tab" aria-selected="false" class="main-tab-btn">
+          数据上传
+          <span id="uploadActiveBadge" class="tab-count-badge tabular" title="当前队列与活跃上传数" hidden>0</span>
+        </button>
       </div>
       <div class="header-actions">
         <div class="env-badge" id="envBadge">就绪</div>
@@ -282,7 +286,206 @@
         </div>
       </section>
     </div>
+
+    <div id="uploadPanel" role="tabpanel" aria-labelledby="tabUploadBtn" class="tab-panel upload-panel" hidden>
+      <section class="toolbar-card upload-cloud-card" aria-label="云端账号与服务连接">
+        <div class="upload-cloud-bar">
+          <div class="upload-cloud-status">
+            <span class="badge" id="uploadCloudBadge">连接中</span>
+            <strong id="uploadAccountName">未登录</strong>
+            <span class="upload-cloud-meta" id="uploadCloudMeta">正在检查云端策略…</span>
+          </div>
+          <div class="upload-cloud-actions">
+            <button type="button" id="uploadRefreshCloudBtn" class="btn btn-secondary btn-sm">刷新云端</button>
+            <button type="button" id="uploadViewOssBtn" class="btn btn-secondary btn-sm" hidden>查看 OSS 配置</button>
+            <button type="button" id="uploadOpenSettingsBtn" class="btn btn-secondary btn-sm">上传设置</button>
+            <button type="button" id="uploadLogoutBtn" class="btn btn-ghost btn-sm" hidden>退出账号</button>
+          </div>
+        </div>
+        <div class="upload-oss-summary mono" id="uploadOssSummaryBar" hidden></div>
+
+        <form id="uploadAuthForm" class="upload-auth-form" hidden>
+          <div class="upload-auth-fields">
+            <label class="filter-field">
+              <span>账号</span>
+              <input type="text" id="uploadAuthUsername" maxlength="80" autocomplete="username" placeholder="MCAP Inspector 账号" required>
+            </label>
+            <label class="filter-field">
+              <span>密码</span>
+              <input type="password" id="uploadAuthPassword" minlength="8" maxlength="128" autocomplete="current-password" placeholder="8 至 128 位密码" required>
+            </label>
+            <label class="filter-field" id="uploadAuthSupplierField" hidden>
+              <span>所属供应商</span>
+              <select id="uploadAuthSupplier">
+                <option value="">请选择所属供应商</option>
+              </select>
+            </label>
+            <div class="upload-auth-btns">
+              <button type="submit" id="uploadAuthSubmitBtn" class="btn btn-primary btn-sm">登录</button>
+              <button type="button" id="uploadAuthToggleBtn" class="btn btn-secondary btn-sm">注册新账号</button>
+            </div>
+          </div>
+        </form>
+
+        <p class="error-banner" id="uploadErrorBanner" role="alert" hidden></p>
+        <p class="status-notice" id="uploadNoticeBanner" aria-live="polite" hidden></p>
+        <div class="warning-banner" id="uploadWarnBanner" role="status" hidden></div>
+      </section>
+
+      <section class="toolbar-card upload-toolbar-card" aria-label="上传目录与队列控制">
+        <div class="stats-actions-row">
+          <div class="stats-actions-left">
+            <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">选择上传目录</button>
+            <button type="button" id="uploadRefreshLibBtn" class="btn btn-secondary btn-sm" disabled>刷新目录</button>
+            <button type="button" id="uploadCheckOnlyBtn" class="btn btn-secondary btn-sm" disabled>核对云端状态</button>
+            <button type="button" id="uploadReconcileBtn" class="btn btn-primary btn-sm" disabled>开始上传全部合格数据</button>
+            <button type="button" id="uploadPauseResumeBtn" class="btn btn-secondary btn-sm" disabled>暂停上传</button>
+          </div>
+          <div class="stats-actions-right">
+            <span class="db-path-note mono" id="uploadRootNote" title="当前打开的上传采集根目录">尚未选择目录（选择后需手动点击开始上传）</span>
+          </div>
+        </div>
+
+        <div class="upload-progress-box">
+          <div class="upload-progress-head">
+            <span id="uploadProgressLabel">等待任务</span>
+            <span class="tabular mono" id="uploadProgressStats">0.0% · 0 B / 0 B</span>
+          </div>
+          <progress id="uploadTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="当前目录传输总进度"></progress>
+          <div class="upload-progress-sub">
+            <span id="uploadQueueDetail">活跃 0 · 等待 0 · 暂停或重试 0</span>
+            <span class="mono" id="uploadTuneDetail">分片自动分配（4~64 MiB，1~12 路）</span>
+          </div>
+          <details id="uploadLogDetails" class="upload-log-inline">
+            <summary class="upload-log-summary">
+              <span class="upload-log-title">实时上传日志（<span id="uploadLogCount">0</span> 条）</span>
+              <span class="upload-log-actions">
+                <button type="button" id="uploadCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
+                <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
+              </span>
+            </summary>
+            <pre id="uploadLogBox" class="upload-log-box mono" aria-live="off"></pre>
+          </details>
+        </div>
+      </section>
+
+      <section class="stats-kpi-grid" aria-label="上传时长与速率统计">
+        <div class="kpi-card is-primary">
+          <span class="kpi-label">当前目录合格时长</span>
+          <strong class="kpi-value tabular mono" id="upKpiPassDuration">00:00:00</strong>
+          <span class="kpi-sub tabular" id="upKpiPassSub">0 条合格</span>
+        </div>
+        <div class="kpi-card is-ok">
+          <span class="kpi-label">已上传合格时长</span>
+          <strong class="kpi-value tabular mono" id="upKpiUploadedDuration">00:00:00</strong>
+          <span class="kpi-sub tabular" id="upKpiUploadedSub">0 条已完成</span>
+        </div>
+        <div class="kpi-card is-warn">
+          <span class="kpi-label">待上传合格时长</span>
+          <strong class="kpi-value tabular mono" id="upKpiPendingDuration">00:00:00</strong>
+          <span class="kpi-sub tabular" id="upKpiPendingSub">0 条待传</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">实时上传速率</span>
+          <strong class="kpi-value tabular mono" id="upKpiSpeed">0.00 MB/s</strong>
+          <span class="kpi-sub tabular" id="upKpiSpeedSub">0.0 Mbps · ETA -</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">云端账号累计合格</span>
+          <strong class="kpi-value tabular mono" id="upKpiCloudDuration">00:00:00</strong>
+          <span class="kpi-sub tabular" id="upKpiCloudSub">以云端验收为准</span>
+        </div>
+      </section>
+
+      <section class="stats-section-card" aria-label="上传数据列表">
+        <div class="detail-toolbar">
+          <div class="detail-heading-group">
+            <h2 class="results-section-heading" id="uploadTableHeading">数据列表</h2>
+            <div class="filter-buttons" id="uploadFilterChips" role="group" aria-label="上传条目筛选">
+              <button type="button" class="chip-btn is-active" data-upload-filter="all">全部 (<span id="upCountAll">0</span>)</button>
+              <button type="button" class="chip-btn" data-upload-filter="todo">待上传 (<span id="upCountTodo">0</span>)</button>
+              <button type="button" class="chip-btn" data-upload-filter="active">上传中 (<span id="upCountActive">0</span>)</button>
+              <button type="button" class="chip-btn" data-upload-filter="done">已上传 (<span id="upCountDone">0</span>)</button>
+              <button type="button" class="chip-btn" data-upload-filter="error">异常/重试 (<span id="upCountErr">0</span>)</button>
+              <button type="button" class="chip-btn" data-upload-filter="other">待质检/不合格 (<span id="upCountOther">0</span>)</button>
+            </div>
+          </div>
+          <div class="detail-filters">
+            <input type="search" id="uploadKeywordInput" class="upload-search-input" placeholder="筛选任务目录 / UUID / 错误信息" aria-label="关键字筛选上传数据">
+          </div>
+        </div>
+        <div id="uploadTableContainer">
+          <div class="empty-state">
+            <p>请先登录 MCAP Inspector 云端账号并点击「选择上传目录」打开采集根目录（包含任务子目录的目录或 <code>data_original</code>）。</p>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
+
+  <dialog id="uploadSettingsDialog" closedby="any" aria-labelledby="uploadSettingsTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="uploadSettingsTitle">数据上传设置</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
+        </form>
+      </div>
+      <form id="uploadSettingsForm" class="upload-settings-body">
+        <label class="filter-field">
+          <span>云端服务地址</span>
+          <input type="url" id="upSetApiUrl" required placeholder="http://8.141.26.175">
+        </label>
+        <label class="scan-option upload-switch-row">
+          <input type="checkbox" id="upSetInternalEndpoint">
+          <span>使用阿里云北京 OSS 内网上传（<code id="upSetEndpointPreview">oss-cn-beijing.aliyuncs.com</code>）</span>
+        </label>
+        <div class="upload-settings-grid">
+          <label class="filter-field">
+            <span>同时上传的数据包数（1-6）</span>
+            <input type="number" id="upSetConcurrency" min="1" max="6" required>
+          </label>
+          <label class="filter-field">
+            <span>断网自动等待恢复上限（分钟，0 表示不等待）</span>
+            <input type="number" id="upSetNetWaitMinutes" min="0" max="1440" step="1" required>
+          </label>
+        </div>
+        <p class="dialog-hint">分片大小（4~64 MiB）与单文件分片并发（1~12 路）按文件大小自动计算分配，无需手动调优。</p>
+        <p class="error-banner" id="upSetError" role="alert" hidden></p>
+        <div class="dialog-footer dialog-footer-end">
+          <div class="dialog-actions">
+            <form method="dialog">
+              <button type="submit" class="btn btn-secondary btn-sm" value="cancel">取消</button>
+            </form>
+            <button type="submit" id="upSetSaveBtn" class="btn btn-primary btn-sm">保存设置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="uploadOssConfigDialog" class="wide-dialog" closedby="any" aria-labelledby="uploadOssConfigTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="uploadOssConfigTitle">当前 OSS 上传配置与授权详情</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
+        </form>
+      </div>
+      <p id="uploadOssConfigStatus" class="upload-oss-status" role="status" aria-live="polite" hidden></p>
+      <div id="uploadOssConfigBody" class="ep-detail-body"></div>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <button type="button" id="uploadOssFetchCredBtn" class="btn btn-primary btn-sm">获取 / 刷新 OSS 凭据</button>
+          <button type="button" id="uploadOssCopyConfigBtn" class="btn btn-secondary btn-sm" disabled>复制 ossutil 配置</button>
+          <button type="button" id="uploadOssEditBtn" class="btn btn-secondary btn-sm">修改上传设置</button>
+          <form method="dialog">
+            <button type="submit" class="btn btn-secondary btn-sm" value="cancel">关闭</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="episodeDetailDialog" class="wide-dialog" closedby="any" aria-labelledby="epDetailTitle">
     <div class="dialog-shell">
@@ -430,7 +633,8 @@
         </form>
       </div>
       <div class="delete-body">
-        <p class="exit-warning">退出后将停止本机 MCAP Time 服务，当前页面将无法继续扫描或播放。</p>
+        <p class="exit-warning">退出后将停止本机 MCAP Time 服务，当前页面将无法继续扫描、播放或上传。</p>
+        <p class="exit-note" id="shutdownUploadWarn" hidden></p>
         <p class="exit-note">不会删除或修改已扫描的数据，也不会删除磁盘上的任何文件。</p>
         <p class="error-banner" id="shutdownError" role="alert" hidden></p>
       </div>

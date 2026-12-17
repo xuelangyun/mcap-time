@@ -1,0 +1,1005 @@
+import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
+
+const PUBLIC_ENDPOINT = "oss-cn-beijing.aliyuncs.com";
+const INTERNAL_ENDPOINT = "oss-cn-beijing-internal.aliyuncs.com";
+const MAX_LOG_LINES = 1500;
+
+const UPLOAD_STATUS_LABELS = {
+  queued: "排队中",
+  preparing: "校验/授权中",
+  uploading: "上传中",
+  verifying: "云端确认中",
+  completed: "已完成",
+  paused: "已暂停",
+  error: "失败/重试",
+  cancelled: "已撤销"
+};
+
+/**
+ * 创建独立「数据上传」页签控制器（按需延迟加载）。
+ */
+export function createUploadController({ state, el, loadDirectory, formatHMS, formatBytes, QC_LABELS }) {
+  let bound = false;
+  let registerMode = false;
+  let liveState = null;
+  let logLines = [];
+  let filterMode = "all";
+  let keyword = "";
+  let eventSource = null;
+  let reconnectTimer = null;
+  let noticeTimer = null;
+  let renderPending = false;
+  let supplierKeyCache = "";
+  let fetchingOssCred = false;
+
+  function setOssDialogStatus(msg, isError = false) {
+    if (!el.uploadOssConfigStatus) return;
+    el.uploadOssConfigStatus.textContent = msg || "";
+    el.uploadOssConfigStatus.classList.toggle("is-error", Boolean(isError));
+    el.uploadOssConfigStatus.hidden = !msg;
+  }
+
+  function showError(msg) {
+    el.uploadErrorBanner.textContent = msg || "";
+    el.uploadErrorBanner.hidden = !msg;
+  }
+
+  function showNotice(msg) {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    el.uploadNoticeBanner.textContent = msg || "";
+    el.uploadNoticeBanner.hidden = !msg;
+    if (msg) {
+      noticeTimer = setTimeout(() => {
+        el.uploadNoticeBanner.hidden = true;
+      }, 4500);
+    }
+  }
+
+  async function apiJSON(url, method = "GET", body) {
+    const opts = {
+      method,
+      cache: "no-store",
+      headers: {}
+    };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `请求失败 (${resp.status})`);
+    }
+    return data;
+  }
+
+  function formatSecHMS(sec) {
+    return formatHMS(Math.max(0, Number(sec || 0)) * 1e9);
+  }
+
+  function formatETA(sec) {
+    if (!Number.isFinite(sec) || sec <= 0) return "-";
+    const total = Math.ceil(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+    if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+    return `${s}s`;
+  }
+
+  function bindEvents() {
+    if (bound) return;
+    bound = true;
+
+    el.uploadAuthToggleBtn.addEventListener("click", () => {
+      registerMode = !registerMode;
+      syncAuthFormMode();
+    });
+
+    el.uploadAuthForm.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      showError("");
+      const username = el.uploadAuthUsername.value.trim();
+      const password = el.uploadAuthPassword.value;
+      const supplier = el.uploadAuthSupplier.value;
+      if (!username || !password) {
+        showError("请填写账号和密码");
+        return;
+      }
+      if (registerMode && !supplier) {
+        showError("请选择所属供应商");
+        return;
+      }
+      el.uploadAuthSubmitBtn.disabled = true;
+      el.uploadAuthSubmitBtn.textContent = registerMode ? "注册中..." : "登录中...";
+      try {
+        const snap = registerMode
+          ? await apiJSON("/api/upload/auth/register", "POST", { username, password, supplier })
+          : await apiJSON("/api/upload/auth/login", "POST", { username, password });
+        el.uploadAuthPassword.value = "";
+        applySnapshot(snap);
+        showNotice(registerMode ? "注册并登录成功" : "云端账号已登录");
+      } catch (err) {
+        showError(err.message || "登录失败");
+      } finally {
+        el.uploadAuthSubmitBtn.disabled = false;
+        syncAuthFormMode();
+      }
+    });
+
+    el.uploadLogoutBtn.addEventListener("click", async () => {
+      showError("");
+      el.uploadLogoutBtn.disabled = true;
+      try {
+        const snap = await apiJSON("/api/upload/auth/logout", "POST", {});
+        applySnapshot(snap);
+        showNotice("已退出云端账号");
+      } catch (err) {
+        showError(err.message || "退出失败");
+      } finally {
+        el.uploadLogoutBtn.disabled = false;
+      }
+    });
+
+    el.uploadRefreshCloudBtn.addEventListener("click", async () => {
+      showError("");
+      el.uploadRefreshCloudBtn.disabled = true;
+      try {
+        const snap = await apiJSON("/api/upload/auth/refresh", "POST", {});
+        applySnapshot(snap);
+      } catch (err) {
+        applySnapshot(await apiJSON("/api/upload/state").catch(() => liveState));
+        showError(err.message || "刷新云端状态失败");
+      } finally {
+        el.uploadRefreshCloudBtn.disabled = false;
+      }
+    });
+
+    el.uploadChooseRootBtn.addEventListener("click", async () => {
+      state.dirBrowsePurpose = "upload_root";
+      el.dirConfirmBtn.textContent = "选择此目录作为上传根目录";
+      el.dirDialog.showModal();
+      const startPath = liveState?.library?.root || "";
+      await loadDirectory(startPath, true);
+    });
+
+    el.uploadRefreshLibBtn.addEventListener("click", async () => {
+      showError("");
+      el.uploadRefreshLibBtn.disabled = true;
+      try {
+        const snap = await apiJSON("/api/upload/refresh", "POST", {});
+        applySnapshot(snap);
+        showNotice("已刷新上传目录");
+      } catch (err) {
+        showError(err.message || "刷新目录失败");
+      } finally {
+        el.uploadRefreshLibBtn.disabled = false;
+      }
+    });
+
+    el.uploadCheckOnlyBtn.addEventListener("click", async () => {
+      showError("");
+      el.uploadCheckOnlyBtn.disabled = true;
+      el.uploadCheckOnlyBtn.textContent = "核对中...";
+      try {
+        const res = await apiJSON("/api/upload/reconcile", "POST", { retry: false, enqueue: false });
+        showNotice(`云端核对完成：检查 ${res.checked || 0} 条，已确认上传 ${res.confirmed || 0} 条（未触发上传）${res.errors?.length ? `，${res.errors.length} 条异常` : ""}`);
+        if (res.errors?.length) {
+          showError(res.errors.slice(0, 6).map((e) => `${e.id}: ${e.error}`).join("；"));
+        }
+      } catch (err) {
+        showError(err.message || "核对云端状态失败");
+      } finally {
+        el.uploadCheckOnlyBtn.disabled = false;
+        el.uploadCheckOnlyBtn.textContent = "核对云端状态";
+      }
+    });
+
+    el.uploadReconcileBtn.addEventListener("click", async () => {
+      showError("");
+      el.uploadReconcileBtn.disabled = true;
+      el.uploadReconcileBtn.textContent = "入队中...";
+      try {
+        const res = await apiJSON("/api/upload/reconcile", "POST", { retry: true, enqueue: true });
+        showNotice(`已开始手动批量上传：检查 ${res.checked || 0} 条，已确认 ${res.confirmed || 0} 条，加入队列 ${res.queued || 0} 条${res.errors?.length ? `，${res.errors.length} 条异常` : ""}`);
+        if (res.errors?.length) {
+          showError(res.errors.slice(0, 6).map((e) => `${e.id}: ${e.error}`).join("；"));
+        }
+      } catch (err) {
+        showError(err.message || "核对与上传失败");
+      } finally {
+        el.uploadReconcileBtn.disabled = false;
+        el.uploadReconcileBtn.textContent = "开始上传全部合格数据";
+      }
+    });
+
+    el.uploadViewOssBtn.addEventListener("click", async () => {
+      setOssDialogStatus("");
+      renderOssConfigDialog(liveState);
+      el.uploadOssConfigDialog.showModal();
+
+      const freshSnap = await apiJSON("/api/upload/state").catch(() => null);
+      if (freshSnap) {
+        applySnapshot(freshSnap);
+      }
+      const cur = freshSnap || liveState;
+      const c = cur?.cloud || {};
+      const ossCfg = cur?.ossConfig || {};
+      const hasPassTodo = Array.isArray(cur?.library?.episodes)
+        && cur.library.episodes.some((ep) => ep.status === "pass" && !ep.uploaded && !ep.error);
+      if (c.loggedIn && !c.locked && !ossCfg.lastAccessKeyId && hasPassTodo) {
+        await fetchOssCredentials({ auto: true });
+      }
+    });
+
+    el.uploadOssFetchCredBtn.addEventListener("click", () => {
+      fetchOssCredentials({ auto: false });
+    });
+
+    el.uploadOssCopyConfigBtn.addEventListener("click", async () => {
+      const ossCfg = liveState?.ossConfig;
+      if (!ossCfg?.lastAccessKeyId || !ossCfg?.lastAccessKeySecret) {
+        setOssDialogStatus("当前尚无可用的 AccessKey 凭据，请先获取 OSS 凭据。", true);
+        return;
+      }
+      const lines = [
+        "[default]",
+        `accessKeyID=${ossCfg.lastAccessKeyId}`,
+        `accessKeySecret=${ossCfg.lastAccessKeySecret}`,
+        `region=${ossCfg.region || "cn-beijing"}`,
+        `endpoint=https://${ossCfg.effectiveEndpoint || PUBLIC_ENDPOINT}`
+      ];
+      if (ossCfg.lastSecurityToken) {
+        lines.push(`stsToken=${ossCfg.lastSecurityToken}`);
+      }
+      try {
+        await navigator.clipboard.writeText(`${lines.join("\n")}\n`);
+        setOssDialogStatus("已复制 ossutil 配置片段到剪贴板。");
+      } catch (_) {
+        setOssDialogStatus("当前浏览器不支持剪贴板写入，请手动选中凭据复制。", true);
+      }
+    });
+
+    el.uploadOssConfigBody.addEventListener("click", async (evt) => {
+      const btn = evt.target.closest("[data-oss-copy]");
+      if (!btn) return;
+      const val = btn.dataset.ossCopy || "";
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        const orig = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => {
+          btn.textContent = orig;
+        }, 1500);
+      } catch (_) {
+        setOssDialogStatus("当前浏览器不支持剪贴板写入，请手动选中文本复制。", true);
+      }
+    });
+
+    el.uploadOssEditBtn.addEventListener("click", () => {
+      el.uploadOssConfigDialog.close();
+      el.uploadOpenSettingsBtn.click();
+    });
+
+    el.uploadPauseResumeBtn.addEventListener("click", async () => {
+      showError("");
+      const isPaused = Boolean(liveState?.paused);
+      try {
+        const snap = await apiJSON(isPaused ? "/api/upload/resume" : "/api/upload/pause", "POST", {});
+        applySnapshot(snap);
+      } catch (err) {
+        showError(err.message || "切换上传状态失败");
+      }
+    });
+
+    el.uploadFilterChips.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-upload-filter]");
+      if (!btn) return;
+      filterMode = btn.dataset.uploadFilter || "all";
+      for (const chip of el.uploadFilterChips.querySelectorAll("[data-upload-filter]")) {
+        chip.classList.toggle("is-active", chip === btn);
+      }
+      renderTable();
+    });
+
+    el.uploadKeywordInput.addEventListener("input", () => {
+      keyword = el.uploadKeywordInput.value.trim().toLowerCase();
+      scheduleRender();
+    });
+
+    el.uploadTableContainer.addEventListener("click", async (evt) => {
+      const actionBtn = evt.target.closest("[data-up-action]");
+      if (!actionBtn) return;
+      const action = actionBtn.dataset.upAction;
+      const rowID = actionBtn.dataset.upId || "";
+      const rowPath = actionBtn.dataset.upPath || "";
+      showError("");
+      try {
+        if (action === "enqueue" || action === "retry") {
+          const url = action === "retry" ? "/api/upload/retry" : "/api/upload/enqueue";
+          const payload = action === "retry" ? { id: rowID } : { ids: [rowID] };
+          const res = await apiJSON(url, "POST", payload);
+          if (res.errors?.length) {
+            showError(res.errors.map((e) => `${e.id}: ${e.error}`).join("；"));
+          } else {
+            showNotice(`已加入上传队列：${rowID}`);
+          }
+        } else if (action === "cancel") {
+          const snap = await apiJSON("/api/upload/cancel", "POST", { id: rowID });
+          applySnapshot(snap);
+          showNotice(`已撤销上传：${rowID}`);
+        } else if (action === "open") {
+          await apiJSON("/api/fs/open", "POST", { path: rowPath });
+        }
+      } catch (err) {
+        showError(err.message || "操作失败");
+      }
+    });
+
+    el.uploadOpenSettingsBtn.addEventListener("click", () => {
+      const s = liveState?.settings || {};
+      el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
+      el.upSetInternalEndpoint.checked = Boolean(s.useInternalEndpoint);
+      el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
+      el.upSetConcurrency.value = String(s.concurrency || 4);
+      el.upSetNetWaitMinutes.value = String(s.netWaitMinutes ?? 30);
+      el.upSetError.hidden = true;
+      el.upSetError.textContent = "";
+      el.uploadSettingsDialog.showModal();
+    });
+
+    el.upSetInternalEndpoint.addEventListener("change", () => {
+      el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
+    });
+
+    el.uploadSettingsForm.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      el.upSetError.hidden = true;
+      el.upSetSaveBtn.disabled = true;
+      try {
+        const saved = await apiJSON("/api/upload/settings", "POST", {
+          apiUrl: el.upSetApiUrl.value.trim(),
+          useInternalEndpoint: Boolean(el.upSetInternalEndpoint.checked),
+          concurrency: Number(el.upSetConcurrency.value),
+          netWaitMinutes: Number(el.upSetNetWaitMinutes.value)
+        });
+        if (liveState) {
+          liveState.settings = saved;
+        }
+        el.uploadSettingsDialog.close("saved");
+        showNotice("上传设置已保存并立即生效");
+      } catch (err) {
+        el.upSetError.textContent = err.message || "保存设置失败";
+        el.upSetError.hidden = false;
+      } finally {
+        el.upSetSaveBtn.disabled = false;
+      }
+    });
+
+    el.uploadClearLogBtn.addEventListener("click", async (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      await apiJSON("/api/upload/logs/clear", "POST", {}).catch(() => {});
+      logLines = [];
+      renderLogs();
+    });
+
+    el.uploadCopyLogBtn.addEventListener("click", async (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(logLines.join("\n"));
+        showNotice("已复制全部上传日志");
+      } catch (_) {
+        showNotice("当前浏览器不支持剪贴板写入");
+      }
+    });
+
+    window.addEventListener("beforeunload", closeEvents);
+  }
+
+  function syncAuthFormMode() {
+    el.uploadAuthSupplierField.hidden = !registerMode;
+    el.uploadAuthSupplier.required = registerMode;
+    el.uploadAuthPassword.autocomplete = registerMode ? "new-password" : "current-password";
+    el.uploadAuthSubmitBtn.textContent = registerMode ? "注册并登录" : "登录";
+    el.uploadAuthToggleBtn.textContent = registerMode ? "已有账号，返回登录" : "注册新账号";
+  }
+
+  async function init() {
+    bindEvents();
+    const snap = await apiJSON("/api/upload/state");
+    applySnapshot(snap);
+    connectEvents();
+  }
+
+  async function openRoot(dirPath) {
+    showError("");
+    try {
+      const snap = await apiJSON("/api/upload/root", "POST", { path: dirPath });
+      applySnapshot(snap);
+      showNotice(`已打开上传目录：${snap.library?.root || dirPath}（未自动上传，请点击“开始上传全部合格数据”或单行“上传”）`);
+    } catch (err) {
+      showError(err.message || "打开上传目录失败");
+    }
+  }
+
+  function connectEvents() {
+    if (eventSource) return;
+    eventSource = new EventSource("/api/upload/events");
+    eventSource.addEventListener("state", (evt) => {
+      try {
+        const snap = JSON.parse(evt.data);
+        applySnapshot(snap);
+      } catch (_) {
+        // 忽略无效帧
+      }
+    });
+    eventSource.onerror = () => {
+      closeEvents();
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectEvents();
+        }, 2000);
+      }
+    };
+  }
+
+  function closeEvents() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+  }
+
+  function applySnapshot(snap) {
+    if (!snap) return;
+    liveState = snap;
+    if (snap.logsReset) {
+      logLines = Array.isArray(snap.logs) ? [...snap.logs] : [];
+    } else if (Array.isArray(snap.logs) && snap.logs.length > 0) {
+      logLines.push(...snap.logs);
+      if (logLines.length > MAX_LOG_LINES) {
+        logLines = logLines.slice(logLines.length - MAX_LOG_LINES);
+      }
+    }
+
+    const activeTotal = (snap.summary?.activeCount || 0) + (snap.summary?.queuedCount || 0);
+    state.uploadActiveCount = snap.summary?.activeCount || 0;
+    el.uploadActiveBadge.textContent = String(activeTotal);
+    el.uploadActiveBadge.hidden = activeTotal === 0;
+
+    renderCloudBar(snap);
+    renderProgressAndKPIs(snap);
+    renderLogs();
+    if (el.uploadOssConfigDialog.open) {
+      renderOssConfigDialog(snap);
+    }
+    scheduleRender();
+  }
+
+  async function fetchOssCredentials({ auto = false } = {}) {
+    if (fetchingOssCred) return;
+    fetchingOssCred = true;
+    el.uploadOssFetchCredBtn.disabled = true;
+    el.uploadOssFetchCredBtn.textContent = "获取凭据中...";
+    setOssDialogStatus("正在向云端申请临时 OSS 凭据（仅获取授权凭据，不会上传文件）...");
+    try {
+      const snap = await apiJSON("/api/upload/oss/credentials", "POST", {});
+      applySnapshot(snap);
+      renderOssConfigDialog(snap);
+      setOssDialogStatus("已获取并刷新完整 OSS 凭据（AccessKeyId / AccessKeySecret / SecurityToken）。");
+    } catch (err) {
+      const prefix = auto ? "未能自动获取 OSS 凭据：" : "";
+      setOssDialogStatus(`${prefix}${err.message || "获取 OSS 凭据失败"}`, true);
+    } finally {
+      fetchingOssCred = false;
+      el.uploadOssFetchCredBtn.textContent = "获取 / 刷新 OSS 凭据";
+      renderOssConfigDialog(liveState);
+    }
+  }
+
+  function renderCloudBar(snap) {
+    const c = snap.cloud || {};
+    const suppliers = c.policy?.suppliers || [];
+    const supKey = suppliers.map((s) => `${s.name}:${s.abbr}`).join("|");
+    if (supKey !== supplierKeyCache) {
+      supplierKeyCache = supKey;
+      const curVal = el.uploadAuthSupplier.value;
+      el.uploadAuthSupplier.replaceChildren();
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = "请选择所属供应商";
+      el.uploadAuthSupplier.appendChild(defOpt);
+      for (const sup of suppliers) {
+        const opt = document.createElement("option");
+        opt.value = sup.name;
+        opt.textContent = `${sup.name}（${sup.abbr}）`;
+        el.uploadAuthSupplier.appendChild(opt);
+      }
+      el.uploadAuthSupplier.value = curVal;
+    }
+
+    el.uploadCloudBadge.className = "badge";
+    if (!c.configured) {
+      el.uploadCloudBadge.classList.add("badge-warn");
+      el.uploadCloudBadge.textContent = "未配置";
+    } else if (c.loggedIn && !c.locked) {
+      el.uploadCloudBadge.classList.add("badge-ok");
+      el.uploadCloudBadge.textContent = c.policy?.automaticAcceptance ? "在线 · 自动验收" : "云端已连接";
+    } else if (c.online) {
+      el.uploadCloudBadge.classList.add("badge-warn");
+      el.uploadCloudBadge.textContent = c.loggedIn ? "已锁定" : "待登录";
+    } else {
+      el.uploadCloudBadge.classList.add("badge-err");
+      el.uploadCloudBadge.textContent = "离线";
+    }
+
+    if (c.loggedIn && c.session) {
+      el.uploadAccountName.textContent = `${c.session.username}（${c.session.supplier || "-"}）`;
+      el.uploadCloudMeta.textContent = `客户端 ${c.appVersion || "1.2.16"} · 任务 ${c.tasksCount || 0} · 物品 ${c.itemsCount || 0}`;
+      el.uploadAuthForm.hidden = true;
+      el.uploadLogoutBtn.hidden = false;
+      el.uploadViewOssBtn.hidden = false;
+      renderOssSummaryBar(snap.ossConfig);
+    } else {
+      el.uploadAccountName.textContent = "未登录云端账号";
+      el.uploadCloudMeta.textContent = c.lockReason || c.apiURL || "";
+      el.uploadAuthForm.hidden = false;
+      el.uploadLogoutBtn.hidden = true;
+      el.uploadViewOssBtn.hidden = true;
+      el.uploadOssSummaryBar.hidden = true;
+      syncAuthFormMode();
+    }
+
+    const warnings = [];
+    if (c.locked && c.loggedIn && c.lockReason) warnings.push(c.lockReason);
+    if (c.connectionWarning) warnings.push(c.connectionWarning);
+    if (c.syncError) warnings.push(c.syncError);
+    if (snap.summary?.networkWaitNotice) warnings.push(snap.summary.networkWaitNotice);
+    if (Array.isArray(snap.library?.warnings) && snap.library.warnings.length > 0) {
+      warnings.push(`目录提示：${snap.library.warnings[0]}${snap.library.warnings.length > 1 ? ` 等 ${snap.library.warnings.length} 条` : ""}`);
+    }
+    el.uploadWarnBanner.textContent = warnings.join(" | ");
+    el.uploadWarnBanner.hidden = warnings.length === 0;
+  }
+
+  function renderOssSummaryBar(ossCfg) {
+    if (!ossCfg || !ossCfg.loggedIn) {
+      el.uploadOssSummaryBar.hidden = true;
+      el.uploadOssSummaryBar.replaceChildren();
+      return;
+    }
+    const modeLabel = ossCfg.useInternalEndpoint ? "内网" : "公网";
+    const parts = [
+      `OSS 桶: ${ossCfg.bucket}`,
+      `区域: ${ossCfg.region}`,
+      `端点(${modeLabel}): ${ossCfg.effectiveEndpoint}`,
+      `供应商前缀: ${ossCfg.supplierAbbr || "未配置"}`,
+      `包并发: ${ossCfg.concurrency} 包（分片按大小自适应分配 1~12 路）`
+    ];
+    if (ossCfg.lastPrefix) {
+      parts.push(`最近授权前缀: ${ossCfg.lastPrefix}`);
+    }
+    const text = parts.join("  |  ");
+    el.uploadOssSummaryBar.textContent = text;
+    el.uploadOssSummaryBar.title = text;
+    el.uploadOssSummaryBar.hidden = false;
+  }
+
+  function renderOssConfigDialog(snap) {
+    const ossCfg = snap?.ossConfig;
+    const c = snap?.cloud || {};
+    el.uploadOssConfigBody.replaceChildren();
+    if (!ossCfg || !ossCfg.loggedIn) {
+      el.uploadOssFetchCredBtn.disabled = true;
+      el.uploadOssCopyConfigBtn.disabled = true;
+      const p = document.createElement("p");
+      p.textContent = "当前尚未登录云端账号，请先登录后查看 OSS 上传配置与凭据。";
+      el.uploadOssConfigBody.appendChild(p);
+      return;
+    }
+
+    el.uploadOssFetchCredBtn.disabled = fetchingOssCred || Boolean(c.locked);
+    el.uploadOssCopyConfigBtn.disabled = !ossCfg.lastAccessKeyId || !ossCfg.lastAccessKeySecret;
+
+    const addSection = (title, entries) => {
+      const sec = document.createElement("section");
+      sec.className = "detail-card-group";
+      const h3 = document.createElement("h3");
+      h3.textContent = title;
+      const dl = document.createElement("dl");
+      dl.className = "detail-kv-grid";
+      for (const [k, v] of entries) {
+        const item = document.createElement("div");
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.className = "mono";
+        dd.textContent = v || "-";
+        item.append(dt, dd);
+        dl.appendChild(item);
+      }
+      sec.append(h3, dl);
+      el.uploadOssConfigBody.appendChild(sec);
+      return sec;
+    };
+
+    const credSec = document.createElement("section");
+    credSec.className = "detail-card-group";
+    const credTitle = document.createElement("h3");
+    credTitle.textContent = "OSS 凭据（AccessKeyId / AccessKeySecret / SecurityToken）";
+    credSec.appendChild(credTitle);
+
+    if (!ossCfg.lastAccessKeyId) {
+      const hint = document.createElement("p");
+      hint.className = "dialog-hint";
+      hint.textContent = "云端不提供静态 AK/SK，而是按合格数据包动态签发 STS 凭据；选择包含待传合格数据的目录后点击下方「获取 / 刷新 OSS 凭据」或开始上传即可立即显示完整凭据。";
+      credSec.appendChild(hint);
+    }
+
+    const credList = document.createElement("div");
+    credList.className = "oss-cred-list";
+    const credEntries = [
+      ["AccessKeyId (AK)", ossCfg.lastAccessKeyId || ""],
+      ["AccessKeySecret (SK)", ossCfg.lastAccessKeySecret || ""],
+      ["SecurityToken (STS)", ossCfg.lastSecurityToken || ""]
+    ];
+    for (const [label, rawVal] of credEntries) {
+      const row = document.createElement("div");
+      row.className = "oss-cred-row";
+      const head = document.createElement("div");
+      head.className = "oss-cred-head";
+      const keySpan = document.createElement("span");
+      keySpan.textContent = label;
+      head.appendChild(keySpan);
+      if (rawVal) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-ghost btn-sm";
+        copyBtn.dataset.ossCopy = rawVal;
+        copyBtn.textContent = "复制";
+        head.appendChild(copyBtn);
+      }
+      const valBox = document.createElement("div");
+      valBox.className = rawVal ? "oss-cred-value mono" : "oss-cred-value mono is-empty";
+      valBox.textContent = rawVal || "暂未获取";
+      row.append(head, valBox);
+      credList.appendChild(row);
+    }
+    credSec.appendChild(credList);
+
+    const metaGrid = document.createElement("dl");
+    metaGrid.className = "detail-kv-grid oss-cred-meta";
+    for (const [k, v] of [
+      ["授权时间", ossCfg.lastAuthorizedAt || "-"],
+      ["授权来源条目", ossCfg.lastEpisodeId || "-"],
+      ["Upload ID", ossCfg.lastUploadId || "-"],
+      ["授权对象前缀", ossCfg.lastPrefix || "-"]
+    ]) {
+      const item = document.createElement("div");
+      const dt = document.createElement("dt");
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.className = "mono";
+      dd.textContent = v || "-";
+      item.append(dt, dd);
+      metaGrid.appendChild(item);
+    }
+    credSec.appendChild(metaGrid);
+    el.uploadOssConfigBody.appendChild(credSec);
+
+    addSection("目标 OSS 存储与端点", [
+      ["目标 Bucket", ossCfg.bucket],
+      ["目标 Region", ossCfg.region],
+      ["当前生效 Endpoint", `https://${ossCfg.effectiveEndpoint}`],
+      ["网络模式", ossCfg.useInternalEndpoint ? "北京 OSS 内网" : "北京 OSS 公网"],
+      ["公网 Endpoint", ossCfg.publicEndpoint],
+      ["内网 Endpoint", ossCfg.internalEndpoint]
+    ]);
+    addSection("云端账号与授权策略", [
+      ["云端接口地址", ossCfg.cloudApiUrl],
+      ["登录账号", c.session?.username || "-"],
+      ["所属供应商", ossCfg.supplier || "-"],
+      ["供应商目录前缀 (abbr)", ossCfg.supplierAbbr || "未下发"],
+      ["验收模式", ossCfg.automaticAcceptance ? "自动验收 (automatic)" : "人工质检 (manual)"],
+      ["凭据模式", ossCfg.authMode]
+    ]);
+    addSection("并发与自适应分片策略", [
+      ["同时上传数据包数", `${ossCfg.concurrency} 包`],
+      ["分片阈值", formatBytes(ossCfg.multipartThresholdBytes || 16 * 1024 * 1024)],
+      ["分片与并发分配规则", ossCfg.partAllocationRule || "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB 自适应分片并分配 1~12 路并发"],
+      ["断网等待上限", `${ossCfg.netWaitMinutes} 分钟`]
+    ]);
+  }
+
+  function renderProgressAndKPIs(snap) {
+    const lib = snap.library || {};
+    const sum = snap.summary || {};
+    const c = snap.cloud || {};
+
+    el.uploadRootNote.textContent = lib.root || "尚未选择目录（选择后需手动点击开始上传）";
+    el.uploadRootNote.title = lib.root || "";
+    el.uploadRefreshLibBtn.disabled = !lib.root;
+    el.uploadCheckOnlyBtn.disabled = !lib.root || !c.loggedIn || c.locked;
+    el.uploadReconcileBtn.disabled = !lib.root || !c.loggedIn || c.locked;
+    el.uploadPauseResumeBtn.disabled = !lib.root && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
+    el.uploadPauseResumeBtn.textContent = snap.paused ? "继续上传" : "暂停上传";
+
+    const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
+    el.uploadTotalProgress.value = sum.liveProgress || 0;
+    el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
+    if (snap.paused) {
+      el.uploadProgressLabel.textContent = "上传已全局暂停";
+    } else if ((sum.activeCount || 0) > 0) {
+      el.uploadProgressLabel.textContent = sum.partSummary ? `正在并发上传（${sum.partSummary}）` : "正在并发上传";
+    } else if ((sum.queuedCount || 0) > 0) {
+      el.uploadProgressLabel.textContent = "队列等待调度";
+    } else if (sum.passCount > 0 && sum.uploadedCount === sum.passCount) {
+      el.uploadProgressLabel.textContent = "当前目录合格数据已全部上传";
+    } else {
+      el.uploadProgressLabel.textContent = "等待任务";
+    }
+
+    el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
+    const slotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
+    el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 分片自动分配（4~64 MiB，1~12 路）`;
+
+    el.upKpiPassDuration.textContent = formatSecHMS(sum.passDurationSeconds);
+    el.upKpiPassSub.textContent = `${sum.passCount || 0} 条合格`;
+    el.upKpiUploadedDuration.textContent = formatSecHMS(sum.uploadedDurationSeconds);
+    el.upKpiUploadedSub.textContent = `${sum.uploadedCount || 0} 条已完成`;
+    el.upKpiPendingDuration.textContent = formatSecHMS(sum.pendingUploadDuration);
+    el.upKpiPendingSub.textContent = `${Math.max(0, (sum.passCount || 0) - (sum.uploadedCount || 0))} 条待传`;
+
+    const mbPerSec = (sum.speedBytesPerSecond || 0) / (1024 * 1024);
+    el.upKpiSpeed.textContent = `${mbPerSec.toFixed(2)} MB/s`;
+    el.upKpiSpeedSub.textContent = `${(sum.speedMbps || 0).toFixed(1)} Mbps · ETA ${formatETA(sum.etaSeconds)}`;
+
+    const cloudSec = c.statistics?.totalPassDurationSeconds ?? c.session?.totalPassDurationSeconds ?? 0;
+    el.upKpiCloudDuration.textContent = formatSecHMS(cloudSec);
+    el.upKpiCloudSub.textContent = c.session ? `${c.session.username} 累计合格` : "登录后同步";
+  }
+
+  function renderLogs() {
+    el.uploadLogCount.textContent = String(logLines.length);
+    const box = el.uploadLogBox;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    box.textContent = logLines.join("\n");
+    if (atBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      renderTable();
+    });
+  }
+
+  function classifyRow(ep, task) {
+    if (ep.Status === "fail" || ep.status === "fail" || ep.status === "pending") return "other";
+    if (ep.uploaded) return "done";
+    if (task && ["preparing", "uploading", "verifying", "queued"].includes(task.status)) return "active";
+    if (task && ["error", "paused"].includes(task.status)) return "error";
+    if (ep.error) return "error";
+    return "todo";
+  }
+
+  function renderTable() {
+    if (!liveState) return;
+    const episodes = liveState.library?.episodes || [];
+    const taskMap = new Map((liveState.tasks || []).map((t) => [t.id, t]));
+
+    const counts = { all: episodes.length, todo: 0, active: 0, done: 0, error: 0, other: 0 };
+    const filtered = [];
+    for (const ep of episodes) {
+      const task = taskMap.get(ep.id);
+      const cls = classifyRow(ep, task);
+      counts[cls]++;
+      if (filterMode !== "all" && cls !== filterMode) continue;
+      if (keyword) {
+        const hay = `${ep.id} ${ep.fileName || ""} ${task?.error || ""} ${ep.error || ""}`.toLowerCase();
+        if (!hay.includes(keyword)) continue;
+      }
+      filtered.push({ ep, task, cls });
+    }
+
+    el.upCountAll.textContent = String(counts.all);
+    el.upCountTodo.textContent = String(counts.todo);
+    el.upCountActive.textContent = String(counts.active);
+    el.upCountDone.textContent = String(counts.done);
+    el.upCountErr.textContent = String(counts.error);
+    el.upCountOther.textContent = String(counts.other);
+    el.uploadTableHeading.textContent = `数据列表（显示 ${filtered.length} / 共 ${episodes.length} 条）`;
+
+    if (episodes.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const p = document.createElement("p");
+      p.textContent = liveState.library?.root
+        ? "当前目录下未发现包含 FIN.mcap 的两级任务/数据目录。"
+        : "请先登录 MCAP Inspector 云端账号并点击「选择上传目录」打开采集根目录。";
+      empty.appendChild(p);
+      el.uploadTableContainer.replaceChildren(empty);
+      return;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrapper upload-table-wrapper";
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-labelledby", "uploadTableHeading");
+    const table = document.createElement("table");
+    table.className = "result-table upload-data-table";
+
+    const colgroup = document.createElement("colgroup");
+    for (const colClass of [
+      "col-up-id",
+      "col-up-qc",
+      "col-up-dur",
+      "col-up-size",
+      "col-up-status",
+      "col-up-actions"
+    ]) {
+      const col = document.createElement("col");
+      col.className = colClass;
+      colgroup.appendChild(col);
+    }
+    table.appendChild(colgroup);
+
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const [label, cls] of [
+      ["数据目录 (task/uuid)", ""],
+      ["质检", "center-col"],
+      ["采集时长", "num-col"],
+      ["大小", "num-col"],
+      ["上传状态与进度", ""],
+      ["操作", "center-col"]
+    ]) {
+      hr.appendChild(createPlainHeaderCell(label, cls));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    const frag = document.createDocumentFragment();
+    const canAct = Boolean(liveState.cloud?.loggedIn && !liveState.cloud?.locked);
+
+    for (const { ep, task } of filtered) {
+      const tr = document.createElement("tr");
+
+      const cID = createTableCell(tr, "数据目录", "upload-col-id");
+      const idLine = document.createElement("div");
+      idLine.className = "upload-ep-id mono";
+      idLine.textContent = ep.id;
+      idLine.title = ep.id;
+      cID.appendChild(idLine);
+      if (ep.fileName) {
+        const sub = document.createElement("div");
+        sub.className = "upload-row-sub upload-ep-file mono";
+        sub.textContent = ep.fileName;
+        sub.title = ep.fileName;
+        cID.appendChild(sub);
+      }
+
+      const cQC = createTableCell(tr, "质检", "upload-col-qc");
+      const qcBadge = document.createElement("span");
+      qcBadge.className = `badge ${ep.status === "pass" ? "badge-ok" : ep.status === "fail" ? "badge-err" : "badge-warn"}`;
+      qcBadge.textContent = QC_LABELS[ep.status] || ep.status;
+      cQC.appendChild(qcBadge);
+
+      const cDur = createTableCell(tr, "采集时长", "mono tabular upload-col-num");
+      cDur.textContent = formatSecHMS(ep.durationSeconds);
+
+      const cSize = createTableCell(tr, "大小", "mono tabular upload-col-num");
+      cSize.textContent = formatBytes(ep.size || 0);
+
+      const cStatus = createTableCell(tr, "上传状态", "upload-col-status");
+      if (ep.uploaded) {
+        const okBadge = document.createElement("span");
+        okBadge.className = "badge badge-ok";
+        okBadge.textContent = "已上传";
+        cStatus.appendChild(okBadge);
+      } else if (ep.error) {
+        const errSpan = document.createElement("span");
+        errSpan.className = "upload-row-err";
+        errSpan.textContent = ep.error;
+        cStatus.appendChild(errSpan);
+      } else if (task) {
+        const stWrap = document.createElement("div");
+        stWrap.className = "upload-row-status";
+        const badge = document.createElement("span");
+        badge.className = `badge ${task.status === "error" ? "badge-err" : task.status === "completed" ? "badge-ok" : "badge-warn"}`;
+        badge.textContent = UPLOAD_STATUS_LABELS[task.status] || task.status;
+        stWrap.appendChild(badge);
+
+        if (task.status === "uploading" || task.status === "verifying") {
+          const pct = ((task.progress || 0) * 100).toFixed(1);
+          const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
+          const info = document.createElement("span");
+          info.className = "mono tabular";
+          info.textContent = ` ${pct}%${spd}`;
+          stWrap.appendChild(info);
+          if (task.currentFile) {
+            const cur = document.createElement("div");
+            cur.className = "upload-row-sub mono";
+            cur.textContent = task.currentFile;
+            stWrap.appendChild(cur);
+          }
+        } else if (task.error) {
+          const msg = document.createElement("div");
+          msg.className = "upload-row-err";
+          msg.textContent = task.error;
+          stWrap.appendChild(msg);
+        } else if (task.recoveryNote) {
+          const note = document.createElement("div");
+          note.className = "upload-row-sub";
+          note.textContent = task.recoveryNote;
+          stWrap.appendChild(note);
+        }
+        cStatus.appendChild(stWrap);
+      } else {
+        const span = document.createElement("span");
+        span.className = "upload-row-sub";
+        span.textContent = ep.status === "pass" ? "待上传" : "-";
+        cStatus.appendChild(span);
+      }
+
+      const cAct = createTableCell(tr, "操作", "actions-cell upload-col-actions");
+      if (!ep.uploaded && !ep.error && ep.status === "pass") {
+        if (task && ["queued", "preparing", "uploading"].includes(task.status)) {
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "action-btn action-btn-danger";
+          cancelBtn.dataset.upAction = "cancel";
+          cancelBtn.dataset.upId = ep.id;
+          cancelBtn.textContent = "撤销";
+          cAct.appendChild(cancelBtn);
+        } else {
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.className = "action-btn";
+          actBtn.disabled = !canAct;
+          actBtn.dataset.upAction = task?.status === "error" || task?.status === "paused" ? "retry" : "enqueue";
+          actBtn.dataset.upId = ep.id;
+          actBtn.textContent = task?.status === "error" || task?.status === "paused" ? "重试" : "上传";
+          cAct.appendChild(actBtn);
+        }
+      }
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "action-btn";
+      openBtn.dataset.upAction = "open";
+      openBtn.dataset.upPath = ep.directory;
+      openBtn.textContent = "打开目录";
+      cAct.appendChild(openBtn);
+
+      frag.appendChild(tr);
+    }
+
+    tbody.appendChild(frag);
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    el.uploadTableContainer.replaceChildren(wrap);
+  }
+
+  return {
+    init,
+    openRoot
+  };
+}

@@ -1,0 +1,276 @@
+package uploader
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+)
+
+var mcapMagicBytes = []byte{137, 77, 67, 65, 80, 48, 13, 10}
+
+// FormatUnixNS 将纳秒时间戳格式化为「秒.9位小数」Unix 时间字符串（对齐 MCAP Inspector）
+func FormatUnixNS(ns uint64) string {
+	sec := ns / 1_000_000_000
+	rem := ns % 1_000_000_000
+	return fmt.Sprintf("%d.%09d", sec, rem)
+}
+
+func makeRecordingTiming(startNS, endNS uint64, source string) (RecordingTiming, error) {
+	if endNS < startNS {
+		return RecordingTiming{}, fmt.Errorf("MCAP 记录结束时间早于开始时间")
+	}
+	return RecordingTiming{
+		StartTimeNs:     strconv.FormatUint(startNS, 10),
+		EndTimeNs:       strconv.FormatUint(endNS, 10),
+		StartTimeUnix:   FormatUnixNS(startNS),
+		EndTimeUnix:     FormatUnixNS(endNS),
+		DurationSeconds: float64(endNS-startNS) / 1e9,
+		Source:          source,
+	}, nil
+}
+
+// ReadRecordingTiming 解析 MCAP 文件的真实采集起止时间（逻辑对齐 MCAP Inspector mcap.cjs）
+func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return RecordingTiming{}, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return RecordingTiming{}, err
+	}
+	size := st.Size()
+	if size < 45 {
+		return RecordingTiming{}, fmt.Errorf("文件不是有效 MCAP")
+	}
+
+	head := make([]byte, 8)
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, 8), head); err != nil {
+		return RecordingTiming{}, fmt.Errorf("文件不是有效 MCAP: %w", err)
+	}
+	if !bytes.Equal(head, mcapMagicBytes) {
+		return RecordingTiming{}, fmt.Errorf("文件不是有效 MCAP")
+	}
+
+	footer := make([]byte, 37)
+	if _, err := io.ReadFull(io.NewSectionReader(f, size-37, 37), footer); err != nil {
+		return RecordingTiming{}, fmt.Errorf("读取 MCAP Footer 失败: %w", err)
+	}
+	if footer[0] != 2 || binary.LittleEndian.Uint64(footer[1:9]) != 20 || !bytes.Equal(footer[29:37], mcapMagicBytes) {
+		return RecordingTiming{}, fmt.Errorf("MCAP 缺少有效 Footer，可能尚未写入完成")
+	}
+
+	summaryStart := binary.LittleEndian.Uint64(footer[9:17])
+	dataLimit := uint64(size - 37)
+	if summaryStart != 0 && (summaryStart < 8 || summaryStart >= dataLimit) {
+		return RecordingTiming{}, fmt.Errorf("MCAP 索引地址无效")
+	}
+
+	var (
+		hasTiming bool
+		timing    RecordingTiming
+		hasBounds bool
+		earliest  uint64
+		latest    uint64
+	)
+	addBounds := func(startNS, endNS uint64) error {
+		if endNS < startNS {
+			return fmt.Errorf("MCAP 记录结束时间早于开始时间")
+		}
+		if !hasBounds {
+			earliest = startNS
+			latest = endNS
+			hasBounds = true
+			return nil
+		}
+		if startNS < earliest {
+			earliest = startNS
+		}
+		if endNS > latest {
+			latest = endNS
+		}
+		return nil
+	}
+
+	readAt := func(off, length uint64) ([]byte, error) {
+		buf := make([]byte, length)
+		if _, err := io.ReadFull(io.NewSectionReader(f, int64(off), int64(length)), buf); err != nil {
+			return nil, fmt.Errorf("MCAP 文件被截断")
+		}
+		return buf, nil
+	}
+
+	scanRecords := func(start, limit uint64, visitor func(op byte, payloadOff, length uint64) (bool, error)) error {
+		off := start
+		for off < limit {
+			if limit-off < 9 {
+				return fmt.Errorf("MCAP 记录头被截断")
+			}
+			hdr, err := readAt(off, 9)
+			if err != nil {
+				return err
+			}
+			recLen := binary.LittleEndian.Uint64(hdr[1:9])
+			if off+9+recLen > limit {
+				return fmt.Errorf("MCAP 记录长度无效")
+			}
+			cont, err := visitor(hdr[0], off+9, recLen)
+			if err != nil {
+				return err
+			}
+			if !cont {
+				return nil
+			}
+			off += 9 + recLen
+		}
+		return nil
+	}
+
+	if summaryStart != 0 {
+		sumLen := dataLimit - summaryStart
+		if sumLen <= 8*1024*1024 {
+			sumBuf, err := readAt(summaryStart, sumLen)
+			if err != nil {
+				return RecordingTiming{}, err
+			}
+			off := uint64(0)
+			for off < sumLen {
+				if sumLen-off < 9 {
+					return RecordingTiming{}, fmt.Errorf("MCAP 记录头被截断")
+				}
+				op := sumBuf[off]
+				recLen := binary.LittleEndian.Uint64(sumBuf[off+1 : off+9])
+				if off+9+recLen > sumLen {
+					return RecordingTiming{}, fmt.Errorf("MCAP 记录长度无效")
+				}
+				body := sumBuf[off+9 : off+9+recLen]
+				switch op {
+				case 11: // Statistics
+					if recLen < 46 {
+						return RecordingTiming{}, fmt.Errorf("MCAP Statistics 记录损坏")
+					}
+					if binary.LittleEndian.Uint64(body[0:8]) > 0 {
+						t, err := makeRecordingTiming(binary.LittleEndian.Uint64(body[26:34]), binary.LittleEndian.Uint64(body[34:42]), "statistics")
+						if err != nil {
+							return RecordingTiming{}, err
+						}
+						timing = t
+						hasTiming = true
+					}
+				case 8: // ChunkIndex
+					if recLen < 32 {
+						return RecordingTiming{}, fmt.Errorf("MCAP ChunkIndex 记录损坏")
+					}
+					if err := addBounds(binary.LittleEndian.Uint64(body[0:8]), binary.LittleEndian.Uint64(body[8:16])); err != nil {
+						return RecordingTiming{}, err
+					}
+				}
+				off += 9 + recLen
+			}
+		} else {
+			err := scanRecords(summaryStart, dataLimit, func(op byte, payloadOff, recLen uint64) (bool, error) {
+				switch op {
+				case 11:
+					if recLen < 46 {
+						return false, fmt.Errorf("MCAP Statistics 记录损坏")
+					}
+					body, err := readAt(payloadOff, 42)
+					if err != nil {
+						return false, err
+					}
+					if binary.LittleEndian.Uint64(body[0:8]) > 0 {
+						t, err := makeRecordingTiming(binary.LittleEndian.Uint64(body[26:34]), binary.LittleEndian.Uint64(body[34:42]), "statistics")
+						if err != nil {
+							return false, err
+						}
+						timing = t
+						hasTiming = true
+					}
+				case 8:
+					if recLen < 32 {
+						return false, fmt.Errorf("MCAP ChunkIndex 记录损坏")
+					}
+					body, err := readAt(payloadOff, 16)
+					if err != nil {
+						return false, err
+					}
+					if err := addBounds(binary.LittleEndian.Uint64(body[0:8]), binary.LittleEndian.Uint64(body[8:16])); err != nil {
+						return false, err
+					}
+				}
+				return true, nil
+			})
+			if err != nil {
+				return RecordingTiming{}, err
+			}
+		}
+		if !hasTiming && hasBounds {
+			t, err := makeRecordingTiming(earliest, latest, "chunk-index")
+			if err != nil {
+				return RecordingTiming{}, err
+			}
+			timing = t
+			hasTiming = true
+		}
+	}
+
+	if !hasTiming || summaryStart == 0 {
+		hasBounds = false
+		limit := dataLimit
+		if summaryStart != 0 {
+			limit = summaryStart
+		}
+		err := scanRecords(8, limit, func(op byte, payloadOff, recLen uint64) (bool, error) {
+			if op == 15 {
+				return false, nil
+			}
+			switch op {
+			case 5: // Message
+				if recLen < 22 {
+					return false, fmt.Errorf("MCAP Message 记录损坏")
+				}
+				body, err := readAt(payloadOff, 22)
+				if err != nil {
+					return false, err
+				}
+				logNS := binary.LittleEndian.Uint64(body[6:14])
+				if err := addBounds(logNS, logNS); err != nil {
+					return false, err
+				}
+			case 6: // Chunk
+				if recLen < 40 {
+					return false, fmt.Errorf("MCAP Chunk 记录损坏")
+				}
+				body, err := readAt(payloadOff, 16)
+				if err != nil {
+					return false, err
+				}
+				if err := addBounds(binary.LittleEndian.Uint64(body[0:8]), binary.LittleEndian.Uint64(body[8:16])); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		})
+		if err != nil {
+			return RecordingTiming{}, err
+		}
+		if !hasTiming && hasBounds {
+			t, err := makeRecordingTiming(earliest, latest, "data-records")
+			if err != nil {
+				return RecordingTiming{}, err
+			}
+			timing = t
+			hasTiming = true
+		}
+	}
+
+	if !hasTiming {
+		return RecordingTiming{}, fmt.Errorf("MCAP 没有消息时间，无法填写真实采集起止时间")
+	}
+	return timing, nil
+}

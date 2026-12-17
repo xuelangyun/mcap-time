@@ -5,3 +5,4 @@ dist/
 mcap-time
 mcap-time.exe
 *.syso
+mcap-time-upload/
