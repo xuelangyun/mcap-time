@@ -253,8 +253,8 @@ func TestSchemaCommentsAndMultiBatchAppend(t *testing.T) {
 			t.Fatalf("表 %s 缺少 SQL 中文注释", name)
 		}
 	}
-	if tableCount != 12 {
-		t.Fatalf("期望 12 张业务表，实际 %d", tableCount)
+	if tableCount != 13 {
+		t.Fatalf("期望 13 张业务表，实际 %d", tableCount)
 	}
 
 	// 第一批入库
@@ -339,8 +339,8 @@ func TestLegacyDatabaseAutoBackupAndRebuild(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
 		t.Fatalf("统计表数量失败: %v", err)
 	}
-	if tableCount != 12 {
-		t.Fatalf("重建后期望 12 张表，实际 %d", tableCount)
+	if tableCount != 13 {
+		t.Fatalf("重建后期望 13 张表，实际 %d", tableCount)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -369,7 +369,7 @@ func TestUploadTablesCRUD(t *testing.T) {
 	// 1. upload_settings
 	if err := store.SaveUploadSettings(UploadSettingsRecord{
 		APIURL:              "http://8.141.26.175",
-		ClientVersion:       "1.2.17",
+		ClientVersion:       "1.2.18",
 		UseInternalEndpoint: true,
 		Concurrency:         5,
 		NetWaitMinutes:      15,
@@ -377,7 +377,7 @@ func TestUploadTablesCRUD(t *testing.T) {
 		t.Fatalf("SaveUploadSettings 失败: %v", err)
 	}
 	setRec, found, err := store.LoadUploadSettings()
-	if err != nil || !found || setRec.ClientVersion != "1.2.17" || !setRec.UseInternalEndpoint || setRec.Concurrency != 5 {
+	if err != nil || !found || setRec.ClientVersion != "1.2.18" || !setRec.UseInternalEndpoint || setRec.Concurrency != 5 {
 		t.Fatalf("LoadUploadSettings 异常: found=%v err=%v rec=%+v", found, err, setRec)
 	}
 
@@ -583,5 +583,33 @@ func TestUpsertUploadedEpisode(t *testing.T) {
 	}
 	if len(detail.VideoTopics) != 1 {
 		t.Fatalf("不应覆盖或清空原有 video_topics, len=%d", len(detail.VideoTopics))
+	}
+}
+
+func TestUploadDirectoriesPersistence(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "upload_dirs.sqlite"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	want := []string{`D:\disk1\data_original`, `E:\disk2\data_original`}
+	if err := store.SaveUploadDirectories(want); err != nil {
+		t.Fatalf("SaveUploadDirectories 失败: %v", err)
+	}
+	got, err := store.LoadUploadDirectories()
+	if err != nil {
+		t.Fatalf("LoadUploadDirectories 失败: %v", err)
+	}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("读取多目录顺序不符: got=%v want=%v", got, want)
+	}
+
+	if err := store.SaveUploadDirectories([]string{want[1]}); err != nil {
+		t.Fatalf("覆盖保存失败: %v", err)
+	}
+	got2, err := store.LoadUploadDirectories()
+	if err != nil || len(got2) != 1 || got2[0] != want[1] {
+		t.Fatalf("覆盖保存后结果异常: got=%v err=%v", got2, err)
 	}
 }

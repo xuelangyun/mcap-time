@@ -26,6 +26,7 @@ type ManagerOptions struct {
 	CloudHTTPClient         *http.Client                                  // 可选自定义云端 HTTP 客户端（测试用）
 	OSSHTTPClient           *http.Client                                  // 可选自定义 OSS HTTP 客户端（测试用）
 	OverrideOSSEndpoint     string                                        // 测试用：覆盖 OSS 上传地址
+	ProbeInternalEndpoint   func(ctx context.Context) bool                // 测试用：自定义 OSS 内网可达性探测函数
 	UseOSSPathStyle         bool                                          // 测试用：启用 OSS PathStyle
 	OnUploaded              func(episodeID string, receipt UploadReceipt) // 单条上传状态确认回调（更新已入库状态）
 	OnActualUploadCompleted func(info ActualUploadCompletedInfo)          // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
@@ -86,8 +87,12 @@ type Manager struct {
 	netWaitNotice string
 	logs          []string
 	logSeq        uint64
-	reconcileMu   sync.Mutex
-	bgWG          sync.WaitGroup
+	reconcileMu          sync.Mutex
+	bgWG                 sync.WaitGroup
+	internalMu           sync.Mutex
+	internalHealthyUntil time.Time
+	internalRetryAt      time.Time
+	internalProbeCh      chan struct{}
 }
 
 func defaultUploadSettings() UploadSettings {
@@ -194,6 +199,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
+	// 恢复已持久化的多目录上传根目录列表（允许个别离线盘标错占位，不影响其他目录）
+	if savedRoots := loadUploadDirectoriesWithStore(opts.Store, dir); len(savedRoots) > 0 {
+		m.library.RestoreRoots(savedRoots)
+	}
+
 	m.bgWG.Add(1)
 	go m.backgroundLoop()
 
@@ -270,6 +280,61 @@ func saveUploadSettingsWithStore(store *statsdb.Store, stateDir string, norm Upl
 		})
 	}
 	return AtomicWriteJSON(filepath.Join(stateDir, "upload-settings.json"), norm)
+}
+
+func uploadDirectoriesPath(stateDir string) string {
+	return filepath.Join(stateDir, "upload-directories.json")
+}
+
+func loadUploadDirectoriesWithStore(store *statsdb.Store, stateDir string) []string {
+	if store != nil {
+		if roots, err := store.LoadUploadDirectories(); err == nil && len(roots) > 0 {
+			return roots
+		}
+	}
+	raw, err := os.ReadFile(uploadDirectoriesPath(stateDir))
+	if err != nil {
+		return nil
+	}
+	var loaded []string
+	if json.Unmarshal(raw, &loaded) != nil {
+		return nil
+	}
+	if store != nil && len(loaded) > 0 {
+		_ = store.SaveUploadDirectories(loaded)
+	}
+	return loaded
+}
+
+func saveUploadDirectoriesWithStore(store *statsdb.Store, stateDir string, roots []string) {
+	if store != nil {
+		_ = store.SaveUploadDirectories(roots)
+		return
+	}
+	_ = AtomicWriteJSON(uploadDirectoriesPath(stateDir), roots)
+}
+
+func (m *Manager) syncAllPackages(ctx context.Context, snap LibrarySnapshot) {
+	if len(snap.Directories) == 0 {
+		if snap.Root != "" {
+			_ = m.cloud.SyncPackages(ctx, snap.Root, snap.Episodes)
+		}
+		return
+	}
+	grouped := make(map[string][]EpisodeRow, len(snap.Directories))
+	for _, ep := range snap.Episodes {
+		root := ep.Root
+		if root == "" {
+			root = snap.Root
+		}
+		grouped[root] = append(grouped[root], ep)
+	}
+	for _, dir := range snap.Directories {
+		if dir.Error != "" {
+			continue
+		}
+		_ = m.cloud.SyncPackages(ctx, dir.Path, grouped[dir.Path])
+	}
 }
 
 func lastOSSAuthPath(stateDir string) string {
@@ -506,34 +571,81 @@ func (m *Manager) RefreshCloud(ctx context.Context) (LiveStateSnapshot, error) {
 	return m.State(), err
 }
 
-// OpenRoot 打开并扫描上传根目录，仅只读核对云端状态，不自动开始上传
+// OpenRoot 以单目录模式打开并扫描上传根目录，仅只读核对云端状态，不自动开始上传
 func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
 	snap, err := m.library.Open(rootPath)
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
+	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
 	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，已就绪待手动上传）", snap.Root, len(snap.Episodes)))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
 		go func() {
-			_ = m.cloud.SyncPackages(m.ctx, snap.Root, snap.Episodes)
+			m.syncAllPackages(m.ctx, snap)
 			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
 		}()
 	}
 	return m.State(), nil
 }
 
-// RefreshLibrary 重新扫描当前已打开的上传目录（仅核对云端状态，不自动上传）
+// AddRoot 追加挂载一个上传采集根目录（支持多目录并发上传与跨盘去重，仅核对云端状态不自动上传）
+func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	snap, added, err := m.library.AddRoot(rootPath)
+	if err != nil {
+		return LiveStateSnapshot{}, err
+	}
+	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	if added {
+		m.appendLog(fmt.Sprintf("已添加上传目录：%s（当前共挂载 %d 个目录，汇总 %d 条数据）", rootPath, len(snap.Directories), len(snap.Episodes)))
+	} else {
+		m.appendLog(fmt.Sprintf("目录已在列表中并完成刷新：%s（当前共 %d 条数据）", rootPath, len(snap.Episodes)))
+	}
+	m.sse.Notify()
+	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
+		go func() {
+			m.syncAllPackages(m.ctx, snap)
+			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+		}()
+	}
+	return m.State(), nil
+}
+
+// RemoveRoot 移除指定的已挂载上传目录，并从待传队列中清理归属该目录的未启动任务
+func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	trimmed := strings.TrimSpace(rootPath)
+	if trimmed == "" {
+		return LiveStateSnapshot{}, fmt.Errorf("缺少待移除的目录路径")
+	}
+	snap, removed := m.library.RemoveRoot(trimmed)
+	if !removed {
+		return m.State(), nil
+	}
+	key := pathCompareKey(trimmed)
+	m.mu.Lock()
+	for id, row := range m.queue {
+		if pathCompareKey(row.Root) == key {
+			delete(m.queue, id)
+		}
+	}
+	m.mu.Unlock()
+	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	m.appendLog(fmt.Sprintf("已移除上传目录：%s（剩余 %d 个目录，%d 条数据）", trimmed, len(snap.Directories), len(snap.Episodes)))
+	m.sse.Notify()
+	return m.State(), nil
+}
+
+// RefreshLibrary 重新扫描所有已挂载的上传目录（仅核对云端状态，不自动上传）
 func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error) {
 	snap, err := m.library.Scan()
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
-	m.appendLog(fmt.Sprintf("已刷新目录：%d 条数据", len(snap.Episodes)))
+	m.appendLog(fmt.Sprintf("已刷新 %d 个上传目录：共 %d 条数据", len(snap.Directories), len(snap.Episodes)))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
 		go func() {
-			_ = m.cloud.SyncPackages(m.ctx, snap.Root, snap.Episodes)
+			m.syncAllPackages(m.ctx, snap)
 			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
 		}()
 	}
@@ -847,8 +959,8 @@ func (m *Manager) backgroundLoop() {
 			m.mu.Lock()
 			paused := m.paused
 			m.mu.Unlock()
-			if libSnap.Root != "" && cSnap.LoggedIn && !cSnap.Locked && !paused {
-				_ = m.cloud.SyncPackages(m.ctx, libSnap.Root, libSnap.Episodes)
+			if (libSnap.Root != "" || len(libSnap.Directories) > 0) && cSnap.LoggedIn && !cSnap.Locked && !paused {
+				m.syncAllPackages(m.ctx, libSnap)
 				// 后台仅做只读状态对账与清单同步，不自动入队触发上传
 				_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
 			}
@@ -862,7 +974,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 		return ReconcileResult{}, err
 	}
 	libSnap := m.library.Snapshot()
-	if libSnap.Root == "" {
+	if libSnap.Root == "" && len(libSnap.Directories) == 0 {
 		return ReconcileResult{}, fmt.Errorf("请先打开包含任务目录的采集根目录")
 	}
 
@@ -1481,7 +1593,8 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 
 	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s）", row.ID, len(diskManifest), formatByteSize(totalBytes)))
 
-	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID)
+	endpointHost := m.resolveUploadEndpoint(ctx, settings.UseInternalEndpoint)
+	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID, endpointHost)
 	if err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
 		return err
@@ -1649,10 +1762,41 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 				},
 			})
 
+			// 若走内网端点发生网络/超时错误，立即进入冷却并自动回退公网端点重试当前文件（对齐 1.2.18）
+			if uerr != nil && endpointHost == InternalOSSEndpoint && m.opts.OverrideOSSEndpoint == "" && LooksNetwork(uerr) {
+				m.deferInternalEndpoint()
+				m.appendLog(fmt.Sprintf("⚠ [%s] OSS 内网端点不可用，已自动切换公网端点重试：%s", row.ID, item.Path))
+				if pubCli, cerr := m.newOSSClientForAuth(authResp, m.Settings(), row.ID, PublicOSSEndpoint); cerr == nil {
+					uerr = pubCli.UploadFile(ctx, UploadFileRequest{
+						LocalPath:     validatedPath,
+						Key:           objectKey,
+						Size:          item.Size,
+						SHA256:        item.SHA256,
+						CheckpointDir: ckptDir,
+						ParallelLimit: MaxPartParallel,
+						OnPlan: func(plan UploadPartPlan) {
+							m.mu.Lock()
+							handle.plan = plan
+							m.mu.Unlock()
+						},
+						OnProgress: func(delta int64) {
+							updatePkgProgress(delta, false, item.Path, &handle.plan, false)
+						},
+						OnTraffic: func(delta int64) {
+							if delta > 0 {
+								pkgMeter.Add(delta)
+								m.meter.Add(delta)
+							}
+						},
+					})
+				}
+			}
+
 			// 若遇 STS 临时凭据过期，自动刷新授权并重试一次当前文件
 			if errors.Is(uerr, ErrCredentialsExpired) {
 				if refreshedRes, rerr := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive); rerr == nil && !refreshedRes.completed && refreshedRes.authResp.Credentials != nil {
-					if newCli, cerr := m.newOSSClientForAuth(refreshedRes.authResp, m.Settings(), row.ID); cerr == nil {
+					retryHost := m.resolveUploadEndpoint(ctx, m.Settings().UseInternalEndpoint)
+					if newCli, cerr := m.newOSSClientForAuth(refreshedRes.authResp, m.Settings(), row.ID, retryHost); cerr == nil {
 						uerr = newCli.UploadFile(ctx, UploadFileRequest{
 							LocalPath:     validatedPath,
 							Key:           objectKey,
@@ -2029,11 +2173,99 @@ func (m *Manager) FetchOSSCredentials(ctx context.Context, episodeID string) (Li
 	return LiveStateSnapshot{}, fmt.Errorf("未能从云端获取到有效 OSS 凭据")
 }
 
-func (m *Manager) newOSSClientForAuth(auth UploadAuthorizeResponse, settings UploadSettings, episodeID string) (*OSSTransferClient, error) {
-	endpoint := "https://" + PublicOSSEndpoint
-	if settings.UseInternalEndpoint {
-		endpoint = "https://" + InternalOSSEndpoint
+// defaultProbeInternalEndpoint 对阿里云北京 OSS 内网端点执行无签名 HEAD 探测（4s 超时）
+func defaultProbeInternalEndpoint(ctx context.Context) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, "https://"+AllowedBucket+"."+InternalOSSEndpoint+"/", nil)
+	if err != nil {
+		return false
 	}
+	cli := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	okStatus := (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusForbidden
+	return okStatus && strings.TrimSpace(resp.Header.Get("X-Oss-Request-Id")) != ""
+}
+
+// deferInternalEndpoint 标记内网端点异常，清空健康缓存并进入 10 分钟公网回退冷却
+func (m *Manager) deferInternalEndpoint() {
+	m.internalMu.Lock()
+	m.internalHealthyUntil = time.Time{}
+	m.internalRetryAt = time.Now().Add(InternalRetryDelay)
+	m.internalMu.Unlock()
+}
+
+// resolveUploadEndpoint 在启用内网开关时自动探测内网可达性，不可达则回退公网端点
+func (m *Manager) resolveUploadEndpoint(ctx context.Context, useInternal bool) string {
+	if !useInternal || m.opts.OverrideOSSEndpoint != "" {
+		return PublicOSSEndpoint
+	}
+	for {
+		now := time.Now()
+		m.internalMu.Lock()
+		if now.Before(m.internalRetryAt) {
+			m.internalMu.Unlock()
+			return PublicOSSEndpoint
+		}
+		if now.Before(m.internalHealthyUntil) {
+			m.internalMu.Unlock()
+			return InternalOSSEndpoint
+		}
+		if m.internalProbeCh != nil {
+			ch := m.internalProbeCh
+			m.internalMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return PublicOSSEndpoint
+			}
+		}
+		ch := make(chan struct{})
+		m.internalProbeCh = ch
+		m.internalMu.Unlock()
+
+		probeFn := m.opts.ProbeInternalEndpoint
+		if probeFn == nil {
+			probeFn = defaultProbeInternalEndpoint
+		}
+		reachable := probeFn(ctx)
+
+		m.internalMu.Lock()
+		if !reachable {
+			m.internalHealthyUntil = time.Time{}
+			m.internalRetryAt = time.Now().Add(InternalRetryDelay)
+		} else if !time.Now().Before(m.internalRetryAt) {
+			// 并发传输失败触发的冷却优先于本次 HEAD 成功结果
+			m.internalHealthyUntil = time.Now().Add(InternalProbeTTL)
+		}
+		close(ch)
+		m.internalProbeCh = nil
+		useHost := PublicOSSEndpoint
+		if time.Now().Before(m.internalHealthyUntil) {
+			useHost = InternalOSSEndpoint
+		}
+		m.internalMu.Unlock()
+		return useHost
+	}
+}
+
+func (m *Manager) newOSSClientForAuth(auth UploadAuthorizeResponse, settings UploadSettings, episodeID string, endpointHost string) (*OSSTransferClient, error) {
+	if strings.TrimSpace(endpointHost) == "" {
+		endpointHost = PublicOSSEndpoint
+		if settings.UseInternalEndpoint {
+			endpointHost = InternalOSSEndpoint
+		}
+	}
+	endpoint := "https://" + strings.TrimPrefix(strings.TrimPrefix(endpointHost, "https://"), "http://")
 	if m.opts.OverrideOSSEndpoint != "" {
 		endpoint = m.opts.OverrideOSSEndpoint
 	}

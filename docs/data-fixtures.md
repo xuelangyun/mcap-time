@@ -152,8 +152,8 @@ op01:15:00-22:00
 ```json
 {
   "locked": false,
-  "requiredVersion": "1.2.17",
-  "latestVersion": "1.2.17",
+  "requiredVersion": "1.2.18",
+  "latestVersion": "1.2.18",
   "leaseSeconds": 25,
   "automaticAcceptance": true,
   "suppliers": [
@@ -219,8 +219,8 @@ op01:15:00-22:00
       "supplierAbbr": "<supplier_abbr>"
     },
     "policy": {
-      "requiredVersion": "1.2.17",
-      "latestVersion": "1.2.17",
+      "requiredVersion": "1.2.18",
+      "latestVersion": "1.2.18",
       "leaseSeconds": 25,
       "automaticAcceptance": true
     },
@@ -229,7 +229,7 @@ op01:15:00-22:00
   },
   "settings": {
     "apiUrl": "http://8.141.26.175",
-    "clientVersion": "1.2.17",
+    "clientVersion": "1.2.18",
     "useInternalEndpoint": false,
     "concurrency": 4,
     "netWaitMinutes": 30
@@ -267,5 +267,5 @@ op01:15:00-22:00
 2. **验证排班与 `yujian` 边界**：
    - 在临时目录建立 `data_original/PRT-584_site_006_op11/20261216_090552_324_testep/`、`data_original/yujian/...` 与 `fail_data/yujian/...`，验证扫描、排班（含 `22:00-02:00` 跨午夜与 `schedule_warning` 未覆盖告警）及 `yujian` 强制过滤。
 3. **验证端到端上传、SQLite 入库与 Mock Cloud/OSS**：
-   - 使用 `httptest.NewServer` 搭建 Mock 云端服务（`/api/policy` 返回 `1.2.17`、`leaseSeconds=30`）与 `newMockOSSServer()` 模拟 OSS（验证 `PutObject` / `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` / `HeadObject` 含 `x-oss-meta-sha256`）。
+   - 使用 `httptest.NewServer` 搭建 Mock 云端服务（`/api/policy` 返回 `1.2.18`、`leaseSeconds=30`）与 `newMockOSSServer()` 模拟 OSS（验证 `PutObject` / `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` / `HeadObject` 含 `x-oss-meta-sha256`）。
    - 向 `uploader.NewManager` 传入临时 `statsdb.Open(...)` 实例与 `OnActualUploadCompleted`，断言上传完成后：① `upload_records` 保存全量 JSON；② `episodes` 实时新增入库且已扫描条目保留 `primary_duration_ns`；③ `stateDir` 下不生成除 `checkpoints/` 外的杂项状态文件。

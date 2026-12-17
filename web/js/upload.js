@@ -161,10 +161,28 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     el.uploadChooseRootBtn.addEventListener("click", async () => {
       state.dirBrowsePurpose = "upload_root";
-      el.dirConfirmBtn.textContent = "选择此目录作为上传根目录";
+      el.dirConfirmBtn.textContent = "添加此目录到上传列表";
       el.dirDialog.showModal();
       const startPath = liveState?.library?.root || "";
       await loadDirectory(startPath, true);
+    });
+
+    el.uploadRootsList?.addEventListener("click", async (evt) => {
+      const btn = evt.target.closest("[data-remove-root]");
+      if (!btn) return;
+      const rootPath = btn.dataset.removeRoot || "";
+      if (!rootPath) return;
+      showError("");
+      btn.disabled = true;
+      try {
+        const snap = await apiJSON("/api/upload/roots/remove", "POST", { path: rootPath });
+        applySnapshot(snap);
+        showNotice(`已移除上传目录：${rootPath}`);
+      } catch (err) {
+        showError(err.message || "移除目录失败");
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     el.uploadRefreshLibBtn.addEventListener("click", async () => {
@@ -344,7 +362,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadOpenSettingsBtn.addEventListener("click", () => {
       const s = liveState?.settings || {};
       el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
-      el.upSetClientVersion.value = s.clientVersion || "1.2.17";
+      el.upSetClientVersion.value = s.clientVersion || "1.2.18";
       el.upSetInternalEndpoint.checked = Boolean(s.useInternalEndpoint);
       el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
       el.upSetConcurrency.value = String(s.concurrency || 4);
@@ -365,7 +383,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       try {
         const saved = await apiJSON("/api/upload/settings", "POST", {
           apiUrl: el.upSetApiUrl.value.trim(),
-          clientVersion: el.upSetClientVersion.value.trim() || "1.2.17",
+          clientVersion: el.upSetClientVersion.value.trim() || "1.2.18",
           useInternalEndpoint: Boolean(el.upSetInternalEndpoint.checked),
           concurrency: Number(el.upSetConcurrency.value),
           netWaitMinutes: Number(el.upSetNetWaitMinutes.value)
@@ -423,11 +441,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   async function openRoot(dirPath) {
     showError("");
     try {
-      const snap = await apiJSON("/api/upload/root", "POST", { path: dirPath });
+      const snap = await apiJSON("/api/upload/roots/add", "POST", { path: dirPath });
       applySnapshot(snap);
-      showNotice(`已打开上传目录：${snap.library?.root || dirPath}（未自动上传，请点击“开始上传全部合格数据”或单行“上传”）`);
+      const count = snap.library?.directories?.length || (snap.library?.root ? 1 : 0);
+      showNotice(`已添加上传目录：${dirPath}（当前共 ${count} 个目录，未自动上传，请点击“开始上传全部合格数据”或单行“上传”）`);
     } catch (err) {
-      showError(err.message || "打开上传目录失败");
+      showError(err.message || "添加上传目录失败");
     }
   }
 
@@ -549,7 +568,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     if (c.loggedIn && c.session) {
       el.uploadAccountName.textContent = `${c.session.username}（${c.session.supplier || "-"}）`;
-      el.uploadCloudMeta.textContent = `客户端 ${c.appVersion || "1.2.17"} · 任务 ${c.tasksCount || 0} · 物品 ${c.itemsCount || 0}`;
+      el.uploadCloudMeta.textContent = `客户端 ${c.appVersion || "1.2.18"} · 任务 ${c.tasksCount || 0} · 物品 ${c.itemsCount || 0}`;
       el.uploadAuthForm.hidden = true;
       el.uploadLogoutBtn.hidden = false;
       el.uploadViewOssBtn.hidden = false;
@@ -741,17 +760,73 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     ]);
   }
 
+  function renderRootsList(lib) {
+    const dirs = Array.isArray(lib?.directories) ? lib.directories : [];
+    if (!el.uploadRootsList) return;
+    if (dirs.length === 0) {
+      el.uploadRootsList.hidden = true;
+      el.uploadRootsList.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const dir of dirs) {
+      const chip = document.createElement("div");
+      chip.className = dir.error ? "upload-root-chip is-error" : "upload-root-chip";
+      chip.title = dir.error ? `${dir.path}（${dir.error}）` : dir.path;
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "upload-root-chip-path mono";
+      nameEl.textContent = dir.path;
+      chip.appendChild(nameEl);
+
+      const metaEl = document.createElement("span");
+      metaEl.className = "upload-root-chip-meta";
+      if (dir.error) {
+        metaEl.textContent = dir.error;
+      } else {
+        const dupPart = dir.duplicates > 0 ? ` · 跳过 ${dir.duplicates} 重复` : "";
+        metaEl.textContent = `${dir.count || 0} 条${dupPart}`;
+      }
+      chip.appendChild(metaEl);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "upload-root-chip-remove";
+      rmBtn.dataset.removeRoot = dir.path;
+      rmBtn.title = `移除目录 ${dir.path}`;
+      rmBtn.setAttribute("aria-label", `移除目录 ${dir.name || dir.path}`);
+      rmBtn.textContent = "×";
+      chip.appendChild(rmBtn);
+
+      frag.appendChild(chip);
+    }
+    el.uploadRootsList.replaceChildren(frag);
+    el.uploadRootsList.hidden = false;
+  }
+
   function renderProgressAndKPIs(snap) {
     const lib = snap.library || {};
     const sum = snap.summary || {};
     const c = snap.cloud || {};
+    const dirs = Array.isArray(lib.directories) ? lib.directories : [];
+    const hasRoots = dirs.length > 0 || Boolean(lib.root);
 
-    el.uploadRootNote.textContent = lib.root || "尚未选择目录（选择后需手动点击开始上传）";
-    el.uploadRootNote.title = lib.root || "";
-    el.uploadRefreshLibBtn.disabled = !lib.root;
-    el.uploadCheckOnlyBtn.disabled = !lib.root || !c.loggedIn || c.locked;
-    el.uploadReconcileBtn.disabled = !lib.root || !c.loggedIn || c.locked;
-    el.uploadPauseResumeBtn.disabled = !lib.root && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
+    renderRootsList(lib);
+
+    if (dirs.length > 1) {
+      el.uploadRootNote.textContent = `已挂载 ${dirs.length} 个目录（跨盘自动去重、轮询调度）`;
+      el.uploadRootNote.title = dirs.map((d) => d.path).join("\n");
+    } else if (dirs.length === 1) {
+      el.uploadRootNote.textContent = dirs[0].path;
+      el.uploadRootNote.title = dirs[0].path;
+    } else {
+      el.uploadRootNote.textContent = lib.root || "尚未选择目录（支持添加多个目录，需手动点击开始上传）";
+      el.uploadRootNote.title = lib.root || "";
+    }
+    el.uploadRefreshLibBtn.disabled = !hasRoots;
+    el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked;
+    el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked;
+    el.uploadPauseResumeBtn.disabled = !hasRoots && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
     el.uploadPauseResumeBtn.textContent = snap.paused ? "继续上传" : "暂停上传";
 
     const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
@@ -906,6 +981,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const frag = document.createDocumentFragment();
     const canAct = Boolean(liveState.cloud?.loggedIn && !liveState.cloud?.locked);
 
+    const multiRoots = (liveState.library?.directories?.length || 0) > 1;
+    const rootNameMap = new Map((liveState.library?.directories || []).map((d) => [d.path, d.name || d.path]));
     for (const { ep, task } of filtered) {
       const tr = document.createElement("tr");
 
@@ -915,11 +992,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       idLine.textContent = ep.id;
       idLine.title = ep.id;
       cID.appendChild(idLine);
-      if (ep.fileName) {
+      if (ep.fileName || (multiRoots && ep.root)) {
         const sub = document.createElement("div");
         sub.className = "upload-row-sub upload-ep-file mono";
-        sub.textContent = ep.fileName;
-        sub.title = ep.fileName;
+        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
+        sub.textContent = `${rootTag}${ep.fileName || ""}`;
+        sub.title = ep.root ? `${ep.root} · ${ep.fileName || ""}` : (ep.fileName || "");
         cID.appendChild(sub);
       }
 

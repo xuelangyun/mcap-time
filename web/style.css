@@ -2678,6 +2678,71 @@ dialog::backdrop {
   color: var(--text);
 }
 
+/* 多目录挂载条 */
+.upload-roots-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  align-items: center;
+}
+
+.upload-root-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  max-width: 100%;
+  padding: 0.22rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 0.75rem;
+}
+
+.upload-root-chip.is-error {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+}
+
+.upload-root-chip-path {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.upload-root-chip-meta {
+  flex: none;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.upload-root-chip.is-error .upload-root-chip-meta {
+  color: var(--err-text);
+}
+
+.upload-root-chip-remove {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.upload-root-chip-remove:hover {
+  background: var(--surface-subtle);
+  color: var(--err-text);
+}
+
 /* 总进度条与实时日志面板 */
 .upload-progress-box {
   display: flex;

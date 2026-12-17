@@ -9,12 +9,16 @@ const (
 	// DefaultCloudAPIURL 默认云端服务地址
 	DefaultCloudAPIURL = "http://8.141.26.175"
 	// ClientVersion 上报给云端的默认兼容客户端版本号
-	ClientVersion = "1.2.17"
+	ClientVersion = "1.2.18"
 
 	// PublicOSSEndpoint 阿里云北京 OSS 公网端点
 	PublicOSSEndpoint = "oss-cn-beijing.aliyuncs.com"
 	// InternalOSSEndpoint 阿里云北京 OSS 内网端点
 	InternalOSSEndpoint = "oss-cn-beijing-internal.aliyuncs.com"
+	// InternalProbeTTL OSS 内网端点可达性探测缓存时长（对齐 1.2.18）
+	InternalProbeTTL = 60 * time.Second
+	// InternalRetryDelay OSS 内网端点探测或传输失败后的回退冷却时长（对齐 1.2.18）
+	InternalRetryDelay = 10 * time.Minute
 
 	// AllowedBucket 云端授权允许的目标 OSS Bucket
 	AllowedBucket = "prt-embodied-data"
@@ -36,7 +40,7 @@ const (
 // UploadSettings 描述上传模块的持久化设置
 type UploadSettings struct {
 	APIURL              string  `json:"apiUrl"`                  // 云端接口根地址
-	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.17）
+	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.18）
 	UseInternalEndpoint bool    `json:"useInternalEndpoint"`     // 是否使用 OSS 内网端点
 	Concurrency         int     `json:"concurrency"`             // 同时上传的数据包数（1..6）
 	NetWaitMinutes      float64 `json:"netWaitMinutes"`          // 断网等待恢复上限（分钟，0 表示不等待）
@@ -190,6 +194,7 @@ type RecordingTiming struct {
 // EpisodeRow 描述上传列表中的单条采集数据目录
 type EpisodeRow struct {
 	ID                string  `json:"id"`                // 两级相对标识 task/uuid（正斜杠）
+	Root              string  `json:"root,omitempty"`    // 所属上传采集根目录绝对路径
 	Task              string  `json:"task"`              // 任务目录名
 	UUID              string  `json:"uuid"`              // 单条数据目录名
 	RelativeDirectory string  `json:"relativeDirectory"` // 相对扫描根目录路径
@@ -254,12 +259,22 @@ type UploadSummaryStats struct {
 	NetworkWaitNotice       string  `json:"networkWaitNotice"`       // 断网等待恢复提示
 }
 
-// LibrarySnapshot 描述当前打开的上传根目录扫描结果
+// UploadDirectorySummary 描述已挂载的单个上传采集根目录状态与跨盘去重统计
+type UploadDirectorySummary struct {
+	Path       string `json:"path"`            // 规范化后的采集根目录绝对路径
+	Name       string `json:"name"`            // 目录名称（末级目录名）
+	Error      string `json:"error,omitempty"` // 目录不可用或读取异常原因
+	Count      int    `json:"count"`           // 本目录计入列表的有效条目数
+	Duplicates int    `json:"duplicates"`      // 与先前目录因 task/uuid 重复而跳过的条目数
+}
+
+// LibrarySnapshot 描述当前打开的上传根目录扫描结果（支持多目录挂载）
 type LibrarySnapshot struct {
-	Root     string       `json:"root"`     // 实际扫描的 data_original 根目录
-	FailRoot string       `json:"failRoot"` // 同级 fail_data 目录
-	Warnings []string     `json:"warnings"` // 扫描警告列表
-	Episodes []EpisodeRow `json:"episodes"` // 全量条目列表
+	Root        string                   `json:"root"`                  // 首个已挂载的采集根目录（兼容字段）
+	FailRoot    string                   `json:"failRoot"`              // 首个目录对应的同级 fail_data 目录
+	Directories []UploadDirectorySummary `json:"directories,omitempty"` // 已挂载的上传目录列表与状态汇总
+	Warnings    []string                 `json:"warnings"`              // 扫描警告列表
+	Episodes    []EpisodeRow             `json:"episodes"`              // 跨盘去重后的全量条目列表
 }
 
 // OSSConfigSnapshot 描述向前端展示的已登录 OSS 上传配置与最近一次完整 STS 授权凭据

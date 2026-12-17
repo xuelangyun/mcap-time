@@ -337,7 +337,7 @@
       <section class="toolbar-card upload-toolbar-card" aria-label="上传目录与队列控制">
         <div class="stats-actions-row upload-actions-row">
           <div class="stats-actions-left">
-            <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">选择上传目录</button>
+            <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">添加上传目录</button>
             <button type="button" id="uploadRefreshLibBtn" class="btn btn-secondary btn-sm" disabled>刷新目录</button>
             <span class="upload-btn-divider" aria-hidden="true"></span>
             <button type="button" id="uploadCheckOnlyBtn" class="btn btn-secondary btn-sm" disabled>核对云端状态</button>
@@ -347,10 +347,11 @@
           <div class="stats-actions-right">
             <div class="upload-root-pill">
               <span class="upload-root-label">目录</span>
-              <span class="db-path-note mono" id="uploadRootNote" title="当前打开的上传采集根目录">尚未选择目录（选择后需手动点击开始上传）</span>
+              <span class="db-path-note mono" id="uploadRootNote" title="当前已挂载的上传采集根目录">尚未选择目录（支持添加多个目录，需手动点击开始上传）</span>
             </div>
           </div>
         </div>
+        <div class="upload-roots-bar" id="uploadRootsList" aria-label="已挂载上传目录" hidden></div>
 
         <div class="upload-progress-box">
           <div class="upload-progress-head">
@@ -449,7 +450,7 @@
         <div class="upload-settings-grid">
           <label class="filter-field">
             <span>兼容客户端版本</span>
-            <input type="text" id="upSetClientVersion" pattern="\d+\.\d+\.\d+" required placeholder="1.2.17">
+            <input type="text" id="upSetClientVersion" pattern="\d+\.\d+\.\d+" required placeholder="1.2.18">
           </label>
           <label class="filter-field">
             <span>同时上传的数据包数（1-6）</span>

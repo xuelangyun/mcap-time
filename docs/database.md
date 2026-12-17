@@ -6,9 +6,9 @@
 
 ---
 
-## 1. 全量 12 张业务表总览
+## 1. 全量 13 张业务表总览
 
-Schema v2 将原本混杂的单体表与零散 JSON 文件重构为 **「核心扫描统计域（7 张）」** 与 **「独立数据上传域（5 张）」**，且 `schemaDDL` 为**每一张表和每一个字段保留了 `-- 中文注释`**。
+Schema v2 将原本混杂的单体表与零散 JSON 文件重构为 **「核心扫描统计域（7 张）」** 与 **「独立数据上传域（6 张）」**，且 `schemaDDL` 为**每一张表和每一个字段保留了 `-- 中文注释`**。
 
 ### 1.1 核心扫描与人员统计域（7 张）
 
@@ -22,11 +22,12 @@ Schema v2 将原本混杂的单体表与零散 JSON 文件重构为 **「核心�
 | `episode_video_topics` | `(episode_id, topic)` | **多视频 Topic 明细表**（外键级联删除）：保存每条数据内所有视频通道的首尾帧时间、帧数、时长及 `is_primary` 主通道标志 |
 | `episode_status_logs` | `id` (自增) | 状态变更静默审计表：仅当 `qc_status`、`operator_code` 或 `relative_path` 实际发生变更时追加变更前后对照记录 |
 
-### 1.2 独立数据上传域（5 张）
+### 1.2 独立数据上传域（6 张）
 
 | 表名 | 主键 | 核心用途 |
 | --- | --- | --- |
-| `upload_settings` | `id` (固定 `1`) | 全局上传设置单行表：`api_url`、`client_version`（默认 `1.2.17`）、`use_internal_endpoint`、`concurrency`（1~6）、`net_wait_minutes` |
+| `upload_settings` | `id` (固定 `1`) | 全局上传设置单行表：`api_url`、`client_version`（默认 `1.2.18`）、`use_internal_endpoint`、`concurrency`（1~6）、`net_wait_minutes` |
+| `upload_directories` | `id` (自增) + 唯一 `root_path` | 多目录上传根目录表：按添加顺序持久化已挂载的采集根目录绝对路径，启动时自动恢复 |
 | `upload_accounts` | `user_id` | 云端账号与会话状态表：`username`、`supplier`、`supplier_abbr`、`is_active`、设备凭据载荷、`review_count`、`uploads_state_json`、`pending_reviews_json`、`reviews_cache_json`、`review_sync_failures_json`、`statistics_json` |
 | `upload_sts_credentials` | `user_id` | 当前账号最近获取的 OSS 授权凭据缓存：`episode_id`、`authorized_at`、`upload_id`、`prefix`、`bucket`、`region`、`endpoint`、`access_key_id`、`access_key_secret`、`security_token` |
 | `upload_records` | `id` (自增) + 唯一索引 `(source_id, upload_id)` | 上传任务全量审计与 JSON 表：记录任务元信息、`status`（`authorized`/`uploading`/`completed`/`error`）、`resumed`、`file_count`、`total_bytes`、`duration_seconds`、`elapsed_ms`，以及完整的 `meta_json`、`qc_record_json`、`manifest_json`、`receipt_json` |
@@ -93,9 +94,14 @@ erDiagram
     upload_settings {
         INTEGER id PK "CHECK id=1"
         TEXT api_url
-        TEXT client_version "默认 1.2.17"
+        TEXT client_version "默认 1.2.18"
         INTEGER use_internal_endpoint
         INTEGER concurrency
+    }
+    upload_directories {
+        INTEGER id PK
+        TEXT root_path UK
+        TEXT added_at
     }
     upload_accounts {
         TEXT user_id PK

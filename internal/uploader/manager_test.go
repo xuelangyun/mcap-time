@@ -31,8 +31,8 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 		case "/api/policy":
 			_ = json.NewEncoder(w).Encode(CloudPolicy{
 				Locked:          false,
-				RequiredVersion: "1.2.17",
-				LatestVersion:   "1.2.17",
+				RequiredVersion: "1.2.18",
+				LatestVersion:   "1.2.18",
 				LeaseSeconds:    30,
 				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
 				Statistics:      &CloudStatistics{TotalPassDurationSeconds: 120},
@@ -205,7 +205,7 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 
 	if _, err := mgr.UpdateSettings(UploadSettings{
 		APIURL:         cloudSrv.URL,
-		ClientVersion:  "1.2.17",
+		ClientVersion:  "1.2.18",
 		Concurrency:    2,
 		NetWaitMinutes: 5,
 	}); err != nil {
@@ -371,8 +371,8 @@ func TestReconcileHistoricalUploadDoesNotInsertStatsEpisode(t *testing.T) {
 		case "/api/policy":
 			_ = json.NewEncoder(w).Encode(CloudPolicy{
 				Locked:          false,
-				RequiredVersion: "1.2.17",
-				LatestVersion:   "1.2.17",
+				RequiredVersion: "1.2.18",
+				LatestVersion:   "1.2.18",
 				LeaseSeconds:    30,
 				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
 			})
@@ -448,7 +448,7 @@ func TestReconcileHistoricalUploadDoesNotInsertStatsEpisode(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	_, _ = mgr.UpdateSettings(UploadSettings{APIURL: cloudSrv.URL, ClientVersion: "1.2.17", Concurrency: 2})
+	_, _ = mgr.UpdateSettings(UploadSettings{APIURL: cloudSrv.URL, ClientVersion: "1.2.18", Concurrency: 2})
 	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "hist1", Password: "password123"}); err != nil {
 		t.Fatal(err)
 	}
@@ -471,5 +471,120 @@ func TestReconcileHistoricalUploadDoesNotInsertStatsEpisode(t *testing.T) {
 	}
 	if sum.KPI.TotalCount != 0 {
 		t.Fatalf("历史云端对账不应凭空新增未扫描条目到 episodes，实际 TotalCount=%d", sum.KPI.TotalCount)
+	}
+}
+
+func TestResolveUploadEndpointProbeAndDefer(t *testing.T) {
+	probeCalls := 0
+	probeResult := true
+	m := &Manager{
+		opts: ManagerOptions{
+			ProbeInternalEndpoint: func(ctx context.Context) bool {
+				probeCalls++
+				return probeResult
+			},
+		},
+	}
+
+	// 未开启内网时直接使用公网，不触发探测
+	if got := m.resolveUploadEndpoint(context.Background(), false); got != PublicOSSEndpoint {
+		t.Fatalf("期望公网 endpoint，实际 %s", got)
+	}
+	if probeCalls != 0 {
+		t.Fatalf("公网模式不应探测内网，实际探测 %d 次", probeCalls)
+	}
+
+	// 探测成功走内网，且 60s TTL 内复用结果
+	if got := m.resolveUploadEndpoint(context.Background(), true); got != InternalOSSEndpoint {
+		t.Fatalf("探测成功应返回内网 endpoint，实际 %s", got)
+	}
+	if got := m.resolveUploadEndpoint(context.Background(), true); got != InternalOSSEndpoint {
+		t.Fatalf("TTL 缓存内应继续返回内网 endpoint，实际 %s", got)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("TTL 内应仅探测 1 次，实际 %d 次", probeCalls)
+	}
+
+	// 运行期触发回退后，冷却期内直接走公网且不重新探测
+	m.deferInternalEndpoint()
+	if got := m.resolveUploadEndpoint(context.Background(), true); got != PublicOSSEndpoint {
+		t.Fatalf("回退冷却期内应返回公网 endpoint，实际 %s", got)
+	}
+	if probeCalls != 1 {
+		t.Fatalf("冷却期内不应重复探测，实际 %d 次", probeCalls)
+	}
+
+	// 冷却期结束后探测失败继续回退公网
+	m.internalMu.Lock()
+	m.internalRetryAt = m.internalRetryAt.Add(-InternalRetryDelay * 2)
+	m.internalMu.Unlock()
+	probeResult = false
+	if got := m.resolveUploadEndpoint(context.Background(), true); got != PublicOSSEndpoint {
+		t.Fatalf("探测失败应回退公网 endpoint，实际 %s", got)
+	}
+	if probeCalls != 2 {
+		t.Fatalf("冷却期结束后应重新探测一次，实际 %d 次", probeCalls)
+	}
+}
+
+func TestUploadLibraryMultiDirectoryDedupAndRoundRobin(t *testing.T) {
+	base := t.TempDir()
+	diskA := filepath.Join(base, "diskA")
+	diskB := filepath.Join(base, "diskB")
+	mkEp := func(root, task, uuid string) {
+		epDir := filepath.Join(root, task, uuid)
+		if err := os.MkdirAll(epDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, uuid+"_FIN.mcap"), []byte("mcap-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// diskA 有 ep1, ep2；diskB 有与 diskA 重复的 ep1 及独有的 ep3, ep4
+	mkEp(diskA, "PRT-001", "ep1")
+	mkEp(diskA, "PRT-001", "ep2")
+	mkEp(diskB, "PRT-001", "ep1")
+	mkEp(diskB, "PRT-002", "ep3")
+	mkEp(diskB, "PRT-002", "ep4")
+
+	lib := NewUploadLibrary()
+	snap, added, err := lib.AddRoot(diskA)
+	if err != nil || !added || len(snap.Directories) != 1 || len(snap.Episodes) != 2 {
+		t.Fatalf("添加 diskA 异常: added=%v dirs=%d eps=%d err=%v", added, len(snap.Directories), len(snap.Episodes), err)
+	}
+
+	// 重叠子目录应被拒绝
+	if _, _, err := lib.AddRoot(filepath.Join(diskA, "PRT-001")); err == nil {
+		t.Fatalf("重叠子目录应返回错误")
+	}
+
+	// 添加 diskB：ep1 应被去重跳过（diskA 优先），diskB 计入 2 条、跳过 1 条重复
+	snap, added, err = lib.AddRoot(diskB)
+	if err != nil || !added || len(snap.Directories) != 2 || len(snap.Episodes) != 4 {
+		t.Fatalf("添加 diskB 异常: added=%v dirs=%d eps=%d err=%v", added, len(snap.Directories), len(snap.Episodes), err)
+	}
+	if snap.Directories[1].Count != 2 || snap.Directories[1].Duplicates != 1 {
+		t.Fatalf("diskB 去重统计异常: %+v", snap.Directories[1])
+	}
+
+	// 候选列表应在两块盘之间轮询交错排布（A, B, A, B）
+	cands := lib.UploadCandidates(false)
+	if len(cands) != 4 {
+		t.Fatalf("期望 4 条候选，实际 %d", len(cands))
+	}
+	if cands[0].Row.Root != snap.Directories[0].Path || cands[1].Row.Root != snap.Directories[1].Path ||
+		cands[2].Row.Root != snap.Directories[0].Path || cands[3].Row.Root != snap.Directories[1].Path {
+		t.Fatalf("候选未按多目录轮询交错: %s, %s, %s, %s",
+			cands[0].Row.Root, cands[1].Row.Root, cands[2].Row.Root, cands[3].Row.Root)
+	}
+
+	// 移除 diskA 后，diskB 的 ep1 应自动释放出来，共 3 条
+	snap, removed := lib.RemoveRoot(diskA)
+	if !removed || len(snap.Directories) != 1 || len(snap.Episodes) != 3 {
+		t.Fatalf("移除 diskA 后状态异常: removed=%v dirs=%d eps=%d", removed, len(snap.Directories), len(snap.Episodes))
 	}
 }

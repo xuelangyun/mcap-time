@@ -1,6 +1,6 @@
 # 独立数据上传引擎与云端 / OSS 协议
 
-本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.17` 云端交互协议、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
+本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.18` 云端交互协议、多目录挂载调度、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
 
 ---
 
@@ -8,7 +8,8 @@
 
 - **交互控制策略（手动触发优先）**：用户登录并选择上传根目录（如 `E:\rosbagdata` 或 `E:\rosbagdata\data_original`）后，`OpenRoot` 仅完成两级结构扫描、`FIN.mcap` 校验与本地 `.qc_upload.json` 校验，并在后台执行只读对账（`SyncPackages` + `Reconcile(Enqueue=false)`），**绝不会自动加入队列开传**；需由用户点击「开始上传全部合格数据」或单行「上传」手动发起传输。
 - **凭据透明可见与按需申请**：已登录状态随时可打开「查看 OSS 配置」弹框，展示生效 Bucket、Region、Endpoint（公网/内网切换）、自适应分片与并发规则；支持在未开传前点击**按需获取 OSS 临时凭据**（内部执行轻量预校验并调用一次 `/api/uploads/authorize`，不开始传输任何文件），并在弹框内**明文展示并一键复制** `AccessKeyId`、`AccessKeySecret`、`SecurityToken` 及完整 `ossutil` 配置片段。
-- **版本号与热更新**：默认上报 `ClientVersion = "1.2.17"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
+- **版本号与热更新**：默认上报 `ClientVersion = "1.2.18"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
+- **多目录并发挂载与去重（对齐 1.2.18）**：支持通过 `POST /api/upload/roots/add` / `POST /api/upload/roots/remove` 同时挂载多个采集根目录并持久化至 SQLite `upload_directories` 表；自动拒绝 `fail_data` 及相互包含的重叠目录，按挂载顺序对跨盘相同的 `task/uuid` 去重（先挂载目录优先），单个离线盘异常不影响其他盘，候选上传队列在多盘之间轮询交错排布以均衡 I/O。
 - **已剔除的旧机制**：Go 引擎已彻底移除 `BandwidthController` / `AutoTune` / `TargetMbps` 动态带宽调优与手动分片并发配置，分片尺寸与并发路数全部按文件字节大小自适应计算；另外不包含 Foxglove 回放质检器、人工点检打标（`pass`/`fail`/`undo`/`reinspect`）与 Electron OTA 更新。
 
 ---
@@ -36,6 +37,7 @@
 除采集目录自身合规文件（`.qc_upload.json`、修复场景下的 `.qc_pass`/`meta.json`/`qc_record.json`/`.qc-cloud-recovery/`）外，上传管理器的全部运行状态已全面迁入 SQLite：
 
 - `upload_settings`：全局设置（云端 URL、`clientVersion`、内网开关、数据包并发数 1~6、断网等待上限）。
+- `upload_directories`：持久化已挂载的多目录上传根目录列表（按添加顺序，启动时自动恢复）。
 - `upload_accounts`：登录账号、供应商信息、编码设备凭据、未同步/已缓存 review、上传队列任务进度、统计 JSON。
 - `upload_sts_credentials`：当前登录账号最近获取的 AK/SK/SecurityToken 与授权前缀。
 - `upload_records`：每条任务授权与完成时的全量元数据文本（`meta_json`、`qc_record_json`、`manifest_json`、`receipt_json`）、字节数与耗时。
@@ -50,7 +52,7 @@
 
 | 接口 | 方法 | 作用与核心字段 |
 | --- | --- | --- |
-| `/api/policy` | `GET` | 每 3s 刷新版本策略（如 `requiredVersion=1.2.17`）、`leaseSeconds`、`automaticAcceptance`、`suppliers`、`locked` |
+| `/api/policy` | `GET` | 每 3s 刷新版本策略（如 `requiredVersion=1.2.18`）、`leaseSeconds`、`automaticAcceptance`、`suppliers`、`locked` |
 | `/api/register` / `/api/login` | `POST` | 注册/登录并返回 `token` 与 `user`，切换 `sessionEpoch` 并在 SQLite 恢复该账号历史缓存 |
 | `/api/logout` | `POST` | 若存在未冲刷 `pendingReviews` 则拒绝退出；否则安全停用活跃会话并删除 `upload_sts_credentials` |
 | `/api/bootstrap` | `GET` | 登录后及周期刷新 `tasks`、`items`、`metaDefaults` 与累计统计 |
@@ -88,7 +90,8 @@
 - **完整校验秒跳与断点续传**：
   - 上传前优先执行 `HeadObject`，仅当远端 `ContentLength == file.Size` **且** `Metadata["x-oss-meta-sha256"] == entry.SHA256`（或对无自定义头的 `.ucp` 等场景做校验）时才秒跳。
   - 分片上传依托稳定键生成 `.ucp` 文件，中断后恢复可秒级续传已完成分片。
-- **三重容错与实时看板**：
+- **三重容错、内网自动回退与实时看板**：
+  - **OSS 内网自动探测与回退（对齐 1.2.18）**：启用内网上传时，上传前通过单飞无签名 `HEAD` 请求（4s 超时、禁止重定向、校验 `2xx/403` 且存在 `X-Oss-Request-Id`）探测 `oss-cn-beijing-internal.aliyuncs.com` 可达性，成功结果缓存 `60s`；探测失败或传输期触发网络错误时，自动标记内网进入 `10m` 冷却期（并发失败优先于探测成功）并即时切换公网 `oss-cn-beijing.aliyuncs.com` 重试当前文件。
   - **STS 过期自愈**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件。
   - **断网等待恢复**：在 `NetWaitMinutes` 预算内（默认 `30` 分钟，`0` 表示不等待）按指数探测等待网络恢复后从断点继续，并向 SSE 广播等待秒数。
   - **无进展看门狗与实时指标**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；10 秒级全局平滑测速器 `Meter` 通过 `GET /api/upload/events`（SSE）实时向前端推送汇总进度、分片参数摘要、速率与递增日志尾。
@@ -108,7 +111,7 @@ sequenceDiagram
     participant OSS as "阿里云 OSS (cn-beijing)"
 
     UI->>Mgr: "POST /api/upload/auth/login"
-    Mgr->>Cloud: "POST /api/login -> GET /api/policy (1.2.17) -> GET /api/bootstrap"
+    Mgr->>Cloud: "POST /api/login -> GET /api/policy (1.2.18) -> GET /api/bootstrap"
     Cloud-->>Mgr: "token + 租约(10~60s) + tasks/items/policy"
     Mgr->>DB: "持久化账号与状态至 upload_accounts"
 

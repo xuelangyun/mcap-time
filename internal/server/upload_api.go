@@ -8,7 +8,8 @@ import (
 )
 
 type uploadRootRequest struct {
-	Path string `json:"path"` // 待打开的上传采集根目录
+	Path   string `json:"path"`             // 待打开或添加的上传采集根目录
+	Append bool   `json:"append,omitempty"` // 是否追加挂载（false 表示替换现有列表）
 }
 
 type uploadEnqueueRequest struct {
@@ -151,7 +152,51 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
-		state, err := mgr.OpenRoot(r.Context(), req.Path)
+		var (
+			state uploader.LiveStateSnapshot
+			err   error
+		)
+		if req.Append {
+			state, err = mgr.AddRoot(r.Context(), req.Path)
+		} else {
+			state, err = mgr.OpenRoot(r.Context(), req.Path)
+		}
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/roots/add", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadRootRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		state, err := mgr.AddRoot(r.Context(), req.Path)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/roots/remove", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadRootRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		state, err := mgr.RemoveRoot(r.Context(), req.Path)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return

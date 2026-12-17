@@ -125,7 +125,7 @@ func (s *Store) SaveUploadSettings(rec UploadSettingsRecord) error {
 	now := time.Now().Format(time.RFC3339)
 	ver := strings.TrimSpace(rec.ClientVersion)
 	if ver == "" {
-		ver = "1.2.17"
+		ver = "1.2.18"
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO upload_settings (id, api_url, client_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at)
@@ -497,4 +497,69 @@ func nonEmptyJSON(raw, fallback string) string {
 		return fallback
 	}
 	return trimmed
+}
+
+// LoadUploadDirectories 按添加顺序读取持久化的多目录上传根目录列表
+func (s *Store) LoadUploadDirectories() ([]string, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT root_path
+		FROM upload_directories
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var roots []string
+	for rows.Next() {
+		var rootPath string
+		if scanErr := rows.Scan(&rootPath); scanErr != nil {
+			return nil, scanErr
+		}
+		if trimmed := strings.TrimSpace(rootPath); trimmed != "" {
+			roots = append(roots, trimmed)
+		}
+	}
+	return roots, rows.Err()
+}
+
+// SaveUploadDirectories 原子覆盖保存已挂载的多目录上传根目录列表（保留顺序）
+func (s *Store) SaveUploadDirectories(roots []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err = tx.Exec(`DELETE FROM upload_directories`); err != nil {
+		return err
+	}
+	now := time.Now().Format(time.RFC3339)
+	seen := make(map[string]bool, len(roots))
+	for _, r := range roots {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		if _, err = tx.Exec(`
+			INSERT INTO upload_directories (root_path, added_at)
+			VALUES (?, ?)
+		`, trimmed, now); err != nil {
+			return err
+		}
+	}
+	err = tx.Commit()
+	return err
 }

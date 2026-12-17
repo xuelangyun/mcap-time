@@ -232,6 +232,7 @@ export const el = {
   uploadOssEditBtn: document.getElementById("uploadOssEditBtn"),
   uploadPauseResumeBtn: document.getElementById("uploadPauseResumeBtn"),
   uploadRootNote: document.getElementById("uploadRootNote"),
+  uploadRootsList: document.getElementById("uploadRootsList"),
   uploadProgressLabel: document.getElementById("uploadProgressLabel"),
   uploadProgressStats: document.getElementById("uploadProgressStats"),
   uploadTotalProgress: document.getElementById("uploadTotalProgress"),

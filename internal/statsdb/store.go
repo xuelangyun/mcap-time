@@ -198,7 +198,7 @@ CREATE INDEX IF NOT EXISTS idx_episode_status_logs_ep ON episode_status_logs(epi
 CREATE TABLE IF NOT EXISTS upload_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),      -- 固定主键 1（确保全局仅一行配置）
   api_url TEXT NOT NULL,                      -- 云端调度服务地址（如 http://8.141.26.175）
-  client_version TEXT NOT NULL DEFAULT '1.2.17', -- 上报云端的兼容客户端版本号
+  client_version TEXT NOT NULL DEFAULT '1.2.18', -- 上报云端的兼容客户端版本号
   use_internal_endpoint INTEGER NOT NULL DEFAULT 0, -- 是否启用阿里云北京 OSS 内网（0/1）
   concurrency INTEGER NOT NULL DEFAULT 4,     -- 同时上传的数据包并发数（1~6）
   net_wait_minutes REAL NOT NULL DEFAULT 30,  -- 断网自动等待恢复上限（分钟）
@@ -289,6 +289,13 @@ CREATE TABLE IF NOT EXISTS upload_metadata_backups (
 );
 
 CREATE INDEX IF NOT EXISTS idx_upload_meta_backups_dir_kind ON upload_metadata_backups(directory_hash, backup_kind);
+
+-- 多目录上传根目录表：持久化已挂载的采集数据根目录列表（按添加顺序排列）
+CREATE TABLE IF NOT EXISTS upload_directories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,       -- 添加顺序主键
+  root_path TEXT NOT NULL UNIQUE,             -- 规范化后的采集根目录绝对路径
+  added_at TEXT NOT NULL                      -- 添加时间（RFC3339）
+);
 `
 
 // Store 封装 SQLite 数据库连接及人员时长统计持久化操作

@@ -88,7 +88,7 @@ type CloudClientOptions struct {
 	Store      *statsdb.Store // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
 	StateDir   string         // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
 	APIURL     string         // 云端服务根地址
-	AppVersion string         // 客户端版本号（默认 1.2.17）
+	AppVersion string         // 客户端版本号（默认 1.2.18）
 	HTTPClient *http.Client   // 可选自定义 HTTP 客户端（供测试注入）
 	OnChange   func()         // 状态发生变化时触发通知
 }
