@@ -41,6 +41,7 @@ const (
 type UploadSettings struct {
 	APIURL              string  `json:"apiUrl"`                  // 云端接口根地址
 	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.18）
+	AutoFollowVersion   bool    `json:"autoFollowVersion"`       // 是否自动跟随云端策略版本号（小版本更新免手动改）
 	UseInternalEndpoint bool    `json:"useInternalEndpoint"`     // 是否使用 OSS 内网端点
 	Concurrency         int     `json:"concurrency"`             // 同时上传的数据包数（1..6）
 	NetWaitMinutes      float64 `json:"netWaitMinutes"`          // 断网等待恢复上限（分钟，0 表示不等待）

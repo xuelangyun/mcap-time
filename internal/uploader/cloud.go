@@ -85,12 +85,14 @@ type progressThrottleEntry struct {
 
 // CloudClientOptions 描述 CloudClient 初始化参数
 type CloudClientOptions struct {
-	Store      *statsdb.Store // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
-	StateDir   string         // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
-	APIURL     string         // 云端服务根地址
-	AppVersion string         // 客户端版本号（默认 1.2.18）
-	HTTPClient *http.Client   // 可选自定义 HTTP 客户端（供测试注入）
-	OnChange   func()         // 状态发生变化时触发通知
+	Store             *statsdb.Store                // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
+	StateDir          string                        // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
+	APIURL            string                        // 云端服务根地址
+	AppVersion        string                        // 客户端版本号（默认 1.2.18）
+	AutoFollowVersion bool                          // 是否在策略要求更高版本时自动跟随云端版本号
+	HTTPClient        *http.Client                  // 可选自定义 HTTP 客户端（供测试注入）
+	OnChange          func()                        // 状态发生变化时触发通知
+	OnVersionFollow   func(oldVer, newVer string)   // 自动跟随云端版本后回调（用于持久化与记录日志）
 }
 
 // CloudClient 封装 MCAP Inspector 云端认证、租约刷新、质检同步与上传授权接口
@@ -100,8 +102,10 @@ type CloudClient struct {
 	stateDir          string
 	apiURL            string
 	appVersion        string
+	autoFollowVersion bool
 	httpClient        *http.Client
 	onChange          func()
+	onVersionFollow   func(oldVer, newVer string)
 	device            *DeviceCredential
 	local             CloudLocalState
 	policy            *CloudPolicy
@@ -165,12 +169,14 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 	}
 
 	c := &CloudClient{
-		store:           opts.Store,
-		stateDir:        dir,
-		apiURL:          apiURL,
-		appVersion:      ver,
-		httpClient:      httpCli,
-		onChange:        opts.OnChange,
+		store:             opts.Store,
+		stateDir:          dir,
+		apiURL:            apiURL,
+		appVersion:        ver,
+		autoFollowVersion: opts.AutoFollowVersion,
+		httpClient:        httpCli,
+		onChange:          opts.OnChange,
+		onVersionFollow:   opts.OnVersionFollow,
 		locked:          true,
 		lockReason:      "正在连接云端…",
 		leaseMs:         25000,
@@ -435,6 +441,21 @@ func (c *CloudClient) SetAppVersion(ver string) {
 	changed := c.appVersion != trimmed
 	c.appVersion = trimmed
 	if changed {
+		c.updateRequired = false
+		c.lastVerified = time.Time{}
+	}
+	c.mu.Unlock()
+	if changed {
+		c.emitChange()
+	}
+}
+
+// SetAutoFollowVersion 热更新是否自动跟随云端策略版本号
+func (c *CloudClient) SetAutoFollowVersion(enabled bool) {
+	c.mu.Lock()
+	changed := c.autoFollowVersion != enabled
+	c.autoFollowVersion = enabled
+	if enabled && c.updateRequired {
 		c.updateRequired = false
 		c.lastVerified = time.Time{}
 	}
@@ -955,10 +976,30 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	cmpLatest, err2 := compareSemver(ver, latestVer)
 	outdated := (err1 == nil && cmpReq < 0) || (err2 == nil && cmpLatest < 0)
 
+	var followedOld, followedNew string
+	var onFollow func(oldVer, newVer string)
+
 	c.mu.Lock()
 	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut {
 		c.mu.Unlock()
 		return nil
+	}
+	if outdated && c.autoFollowVersion {
+		targetVer := latestVer
+		if targetVer == "" {
+			targetVer = reqVer
+		}
+		if cmpReqTarget, rErr := compareSemver(targetVer, reqVer); rErr == nil && cmpReqTarget < 0 {
+			targetVer = reqVer
+		}
+		if cmpUp, uErr := compareSemver(ver, targetVer); uErr == nil && cmpUp < 0 {
+			followedOld = ver
+			followedNew = targetVer
+			c.appVersion = targetVer
+			ver = targetVer
+			outdated = false
+			onFollow = c.onVersionFollow
+		}
 	}
 	c.policy = &policy
 	if policy.Statistics != nil {
@@ -996,11 +1037,18 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 		c.locked = true
 		c.lockReason = "请登录或注册质检账号后继续。"
 		c.mu.Unlock()
+		if onFollow != nil {
+			onFollow(followedOld, followedNew)
+		}
 		c.emitChange()
 		return nil
 	}
 	needBootstrap := c.bootstrappedAt.IsZero() || time.Since(c.bootstrappedAt) > 60*time.Second
 	c.mu.Unlock()
+
+	if onFollow != nil {
+		onFollow(followedOld, followedNew)
+	}
 
 	if needBootstrap {
 		if err := c.bootstrap(ctx, epoch); err != nil {

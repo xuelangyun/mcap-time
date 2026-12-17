@@ -363,6 +363,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       const s = liveState?.settings || {};
       el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
       el.upSetClientVersion.value = s.clientVersion || "1.2.18";
+      if (el.upSetAutoFollowVersion) {
+        el.upSetAutoFollowVersion.checked = Boolean(s.autoFollowVersion);
+      }
       el.upSetInternalEndpoint.checked = Boolean(s.useInternalEndpoint);
       el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
       el.upSetConcurrency.value = String(s.concurrency || 4);
@@ -384,6 +387,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         const saved = await apiJSON("/api/upload/settings", "POST", {
           apiUrl: el.upSetApiUrl.value.trim(),
           clientVersion: el.upSetClientVersion.value.trim() || "1.2.18",
+          autoFollowVersion: Boolean(el.upSetAutoFollowVersion?.checked),
           useInternalEndpoint: Boolean(el.upSetInternalEndpoint.checked),
           concurrency: Number(el.upSetConcurrency.value),
           netWaitMinutes: Number(el.upSetNetWaitMinutes.value)

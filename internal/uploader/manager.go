@@ -170,13 +170,23 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.sse = newSSEHub(m.captureSnapshotForSSE)
 
 	cloudCli, err := NewCloudClient(CloudClientOptions{
-		Store:      opts.Store,
-		StateDir:   filepath.Join(dir, "cloud"),
-		APIURL:     settings.APIURL,
-		AppVersion: settings.ClientVersion,
-		HTTPClient: opts.CloudHTTPClient,
+		Store:             opts.Store,
+		StateDir:          filepath.Join(dir, "cloud"),
+		APIURL:            settings.APIURL,
+		AppVersion:        settings.ClientVersion,
+		AutoFollowVersion: settings.AutoFollowVersion,
+		HTTPClient:        opts.CloudHTTPClient,
 		OnChange: func() {
 			m.onCloudStateChanged()
+		},
+		OnVersionFollow: func(oldVer, newVer string) {
+			m.settingsMu.Lock()
+			m.settings.ClientVersion = newVer
+			cur := m.settings
+			m.settingsMu.Unlock()
+			_ = saveUploadSettingsWithStore(m.store, m.stateDir, cur)
+			m.appendLog(fmt.Sprintf("已自动跟随云端版本要求：%s -> %s（若后续接口报协议错误，请对比新版客户端差异）", oldVer, newVer))
+			m.sse.Notify()
 		},
 	})
 	if err != nil {
@@ -242,6 +252,7 @@ func loadUploadSettingsWithStore(store *statsdb.Store, legacyPath string) Upload
 			return normalizeUploadSettings(UploadSettings{
 				APIURL:              rec.APIURL,
 				ClientVersion:       rec.ClientVersion,
+				AutoFollowVersion:   rec.AutoFollowVersion,
 				UseInternalEndpoint: rec.UseInternalEndpoint,
 				Concurrency:         rec.Concurrency,
 				NetWaitMinutes:      rec.NetWaitMinutes,
@@ -261,6 +272,7 @@ func loadUploadSettingsWithStore(store *statsdb.Store, legacyPath string) Upload
 		_ = store.SaveUploadSettings(statsdb.UploadSettingsRecord{
 			APIURL:              norm.APIURL,
 			ClientVersion:       norm.ClientVersion,
+			AutoFollowVersion:   norm.AutoFollowVersion,
 			UseInternalEndpoint: norm.UseInternalEndpoint,
 			Concurrency:         norm.Concurrency,
 			NetWaitMinutes:      norm.NetWaitMinutes,
@@ -274,6 +286,7 @@ func saveUploadSettingsWithStore(store *statsdb.Store, stateDir string, norm Upl
 		return store.SaveUploadSettings(statsdb.UploadSettingsRecord{
 			APIURL:              norm.APIURL,
 			ClientVersion:       norm.ClientVersion,
+			AutoFollowVersion:   norm.AutoFollowVersion,
 			UseInternalEndpoint: norm.UseInternalEndpoint,
 			Concurrency:         norm.Concurrency,
 			NetWaitMinutes:      norm.NetWaitMinutes,
@@ -492,6 +505,7 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 		return UploadSettings{}, err
 	}
 	m.cloud.SetAppVersion(norm.ClientVersion)
+	m.cloud.SetAutoFollowVersion(norm.AutoFollowVersion)
 	if err := saveUploadSettingsWithStore(m.store, m.stateDir, norm); err != nil {
 		return UploadSettings{}, err
 	}
@@ -499,7 +513,7 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 	m.settings = norm
 	m.settingsMu.Unlock()
 	m.fileLimiter.SetLimit(fileConcurrencyForPackages(norm.Concurrency))
-	m.appendLog(fmt.Sprintf("已更新上传设置（版本=%s，同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.ClientVersion, norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
+	m.appendLog(fmt.Sprintf("已更新上传设置（版本=%s，自动跟随=%v，同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.ClientVersion, norm.AutoFollowVersion, norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
 	m.wake()
 	m.sse.Notify()
 	if snap := m.cloud.Snapshot(); snap.Configured && !snap.Online {

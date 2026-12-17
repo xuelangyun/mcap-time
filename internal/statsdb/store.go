@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS upload_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),      -- 固定主键 1（确保全局仅一行配置）
   api_url TEXT NOT NULL,                      -- 云端调度服务地址（如 http://8.141.26.175）
   client_version TEXT NOT NULL DEFAULT '1.2.18', -- 上报云端的兼容客户端版本号
+  auto_follow_version INTEGER NOT NULL DEFAULT 0, -- 是否自动跟随云端策略版本号（0/1）
   use_internal_endpoint INTEGER NOT NULL DEFAULT 0, -- 是否启用阿里云北京 OSS 内网（0/1）
   concurrency INTEGER NOT NULL DEFAULT 4,     -- 同时上传的数据包并发数（1~6）
   net_wait_minutes REAL NOT NULL DEFAULT 30,  -- 断网自动等待恢复上限（分钟）
@@ -625,6 +626,10 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("初始化数据库表结构失败: %w", err)
 	}
+	if err := ensureUploadSettingsColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("补齐 upload_settings 新增列失败: %w", err)
+	}
 	now := time.Now().Format(time.RFC3339)
 	if _, err := db.Exec(`
 		INSERT INTO schema_meta (key, value, updated_at)
@@ -636,6 +641,41 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db, dbPath: cleanPath}, nil
+}
+
+// ensureUploadSettingsColumns 为既有 v2 数据库无损补齐 upload_settings 新增列
+func ensureUploadSettingsColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(upload_settings)`)
+	if err != nil {
+		return err
+	}
+	hasAutoFollow := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == "auto_follow_version" {
+			hasAutoFollow = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !hasAutoFollow {
+		if _, err := db.Exec(`ALTER TABLE upload_settings ADD COLUMN auto_follow_version INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // backupLegacyDatabaseIfNeeded 检查已有数据库文件是否为当前 v2 Schema；若为旧版且含历史表则备份后重建

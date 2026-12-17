@@ -447,6 +447,10 @@
           <input type="checkbox" id="upSetInternalEndpoint">
           <span>使用阿里云北京 OSS 内网上传（<code id="upSetEndpointPreview">oss-cn-beijing.aliyuncs.com</code>）</span>
         </label>
+        <label class="scan-option upload-switch-row">
+          <input type="checkbox" id="upSetAutoFollowVersion">
+          <span>自动跟随云端版本策略（版本号过期时自动更新 <code>X-Client-Version</code> 并记录告警）</span>
+        </label>
         <div class="upload-settings-grid">
           <label class="filter-field">
             <span>兼容客户端版本</span>

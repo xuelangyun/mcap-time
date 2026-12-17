@@ -10,6 +10,7 @@ import (
 type UploadSettingsRecord struct {
 	APIURL              string  // 云端服务根地址
 	ClientVersion       string  // 客户端上报版本号
+	AutoFollowVersion   bool    // 是否自动跟随云端策略版本号
 	UseInternalEndpoint bool    // 是否启用阿里云北京 OSS 内网上传
 	Concurrency         int     // 同时上传数据包并发数（1~6）
 	NetWaitMinutes      float64 // 断网等待恢复上限（分钟）
@@ -101,18 +102,19 @@ func (s *Store) LoadUploadSettings() (UploadSettingsRecord, bool, error) {
 		return UploadSettingsRecord{}, false, nil
 	}
 	var rec UploadSettingsRecord
-	var internalInt int
+	var autoFollowInt, internalInt int
 	err := s.db.QueryRow(`
-		SELECT api_url, client_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at
+		SELECT api_url, client_version, auto_follow_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at
 		FROM upload_settings
 		WHERE id = 1
-	`).Scan(&rec.APIURL, &rec.ClientVersion, &internalInt, &rec.Concurrency, &rec.NetWaitMinutes, &rec.UpdatedAt)
+	`).Scan(&rec.APIURL, &rec.ClientVersion, &autoFollowInt, &internalInt, &rec.Concurrency, &rec.NetWaitMinutes, &rec.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return UploadSettingsRecord{}, false, nil
 	}
 	if err != nil {
 		return UploadSettingsRecord{}, false, err
 	}
+	rec.AutoFollowVersion = autoFollowInt == 1
 	rec.UseInternalEndpoint = internalInt == 1
 	return rec, true, nil
 }
@@ -128,16 +130,17 @@ func (s *Store) SaveUploadSettings(rec UploadSettingsRecord) error {
 		ver = "1.2.18"
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO upload_settings (id, api_url, client_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?)
+		INSERT INTO upload_settings (id, api_url, client_version, auto_follow_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			api_url = excluded.api_url,
 			client_version = excluded.client_version,
+			auto_follow_version = excluded.auto_follow_version,
 			use_internal_endpoint = excluded.use_internal_endpoint,
 			concurrency = excluded.concurrency,
 			net_wait_minutes = excluded.net_wait_minutes,
 			updated_at = excluded.updated_at
-	`, strings.TrimSpace(rec.APIURL), ver, boolToInt(rec.UseInternalEndpoint), rec.Concurrency, rec.NetWaitMinutes, now)
+	`, strings.TrimSpace(rec.APIURL), ver, boolToInt(rec.AutoFollowVersion), boolToInt(rec.UseInternalEndpoint), rec.Concurrency, rec.NetWaitMinutes, now)
 	return err
 }
 

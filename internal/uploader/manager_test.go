@@ -588,3 +588,79 @@ func TestUploadLibraryMultiDirectoryDedupAndRoundRobin(t *testing.T) {
 		t.Fatalf("移除 diskA 后状态异常: removed=%v dirs=%d eps=%d", removed, len(snap.Directories), len(snap.Episodes))
 	}
 }
+
+func TestCloudAutoFollowVersion(t *testing.T) {
+	var policyLocked bool
+	var lastHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastHeader = r.Header.Get("X-Client-Version")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/policy" {
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          policyLocked,
+				RequiredVersion: "1.2.20",
+				LatestVersion:   "1.2.21",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var followedOld, followedNew string
+	var followCount int
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:          t.TempDir(),
+		APIURL:            srv.URL,
+		AppVersion:        "1.2.18",
+		HTTPClient:        srv.Client(),
+		AutoFollowVersion: false,
+		OnVersionFollow: func(oldVer, newVer string) {
+			followCount++
+			followedOld = oldVer
+			followedNew = newVer
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 关闭自动跟随时：过期应锁定且不触发回调
+	if err := cc.Refresh(context.Background()); err != nil {
+		t.Fatalf("刷新策略失败: %v", err)
+	}
+	snap := cc.Snapshot()
+	if !snap.Locked || followCount != 0 || snap.AppVersion != "1.2.18" {
+		t.Fatalf("关闭自动跟随时不应改写版本: locked=%v count=%d ver=%s reason=%s", snap.Locked, followCount, snap.AppVersion, snap.LockReason)
+	}
+
+	// 开启自动跟随时：应推进到 latestVersion 并触发回调（未登录时仅提示登录，不再因版本过期锁定）
+	cc.SetAutoFollowVersion(true)
+	if err := cc.Refresh(context.Background()); err != nil {
+		t.Fatalf("开启自动跟随时刷新失败: %v", err)
+	}
+	snap = cc.Snapshot()
+	if followCount != 1 || followedOld != "1.2.18" || followedNew != "1.2.21" || snap.AppVersion != "1.2.21" {
+		t.Fatalf("自动跟随结果异常: count=%d %s->%s current=%s", followCount, followedOld, followedNew, snap.AppVersion)
+	}
+	if lastHeader != "1.2.18" {
+		t.Fatalf("首次请求应携带旧版本 1.2.18，实际: %s", lastHeader)
+	}
+
+	// 再次刷新应携带新版本，不再重复触发回调
+	if err := cc.Refresh(context.Background()); err != nil {
+		t.Fatalf("跟随后的刷新不应失败: %v", err)
+	}
+	if lastHeader != "1.2.21" || followCount != 1 {
+		t.Fatalf("跟随后的请求头或回调次数异常: header=%s count=%d", lastHeader, followCount)
+	}
+
+	// policy.Locked 为 true 时仍应尊重锁定
+	policyLocked = true
+	if err := cc.Refresh(context.Background()); err != nil {
+		t.Fatalf("锁定策略刷新不应返回网络错误: %v", err)
+	}
+	if !cc.Snapshot().Locked {
+		t.Fatalf("policy.Locked 为 true 时应继续锁定")
+	}
+}
