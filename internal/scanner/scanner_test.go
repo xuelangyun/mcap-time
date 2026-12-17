@@ -257,3 +257,59 @@ func resVideoTopicsPlaceholder() []mcap.TopicDuration {
 		{ChannelID: 1, Topic: "/cam_head_f/video", DurationNS: 10_000_000_000, FrameCount: 300},
 	}
 }
+
+func TestIgnoreYujianDirectory(t *testing.T) {
+	base := t.TempDir()
+	origTask := filepath.Join(base, "data_original", "PRT-544_site_001_op02", "20261209_095538_942_ep1")
+	origYujian := filepath.Join(base, "data_original", "yujian", "20261209_100000_000_ep_yujian")
+	taskYujian := filepath.Join(base, "data_original", "PRT-544_site_001_op02", "yujian")
+	failYujian := filepath.Join(base, "fail_data", "yujian", "20261209_100500_000_ep_fail_yujian")
+	for _, p := range []string{origTask, origYujian, taskYujian, failYujian} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSyntheticMcap(t, filepath.Join(origTask, "R01.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 11_000_000_000, 300)
+	writeSyntheticMcap(t, filepath.Join(origYujian, "R02.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 21_000_000_000, 600)
+	writeSyntheticMcap(t, filepath.Join(taskYujian, "R03.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 31_000_000_000, 900)
+	writeSyntheticMcap(t, filepath.Join(failYujian, "R04.FIN.mcap"), "/cam_head_f/video", 1_000_000_000, 41_000_000_000, 1200)
+
+	// 1. 扫描 data_original 时，同级 yujian 分组及任务下 yujian 子目录均不得进入结果
+	resOrig, err := Scan(ScanOptions{Path: filepath.Join(base, "data_original"), Workers: 1})
+	if err != nil {
+		t.Fatalf("扫描 data_original 失败: %v", err)
+	}
+	if len(resOrig.Groups) != 1 || resOrig.Groups[0].Name != "PRT-544_site_001_op02" {
+		t.Fatalf("期望仅保留正常任务分组，实际: %+v", resOrig.Groups)
+	}
+	if len(resOrig.Groups[0].Items) != 1 || resOrig.Groups[0].Items[0].Name != "20261209_095538_942_ep1" {
+		t.Fatalf("期望忽略任务下 yujian 子目录，实际明细: %+v", resOrig.Groups[0].Items)
+	}
+
+	// 2. 扫描 fail_data 时，fail_data/yujian 同样跳过
+	resFail, err := Scan(ScanOptions{Path: filepath.Join(base, "fail_data"), Workers: 1})
+	if err != nil {
+		t.Fatalf("扫描 fail_data 失败: %v", err)
+	}
+	if len(resFail.Groups) != 1 || !resFail.Groups[0].IsEmpty || len(resFail.Groups[0].Items) != 0 {
+		t.Fatalf("期望 fail_data 仅剩空结果，实际: %+v", resFail.Groups)
+	}
+
+	// 3. 直接传入 data_original/yujian（含大小写变体），DiscoverScanTargets 应跳过且 Scan 返回空
+	yujianRoot := filepath.Join(base, "data_original", "yujian")
+	targets, err := DiscoverScanTargets([]string{yujianRoot}, true)
+	if err != nil {
+		t.Fatalf("DiscoverScanTargets 失败: %v", err)
+	}
+	if len(targets) != 0 {
+		t.Fatalf("期望忽略 yujian 路径，实际 targets=%+v", targets)
+	}
+	resDirect, err := Scan(ScanOptions{Path: yujianRoot, Workers: 1})
+	if err != nil {
+		t.Fatalf("直接扫描 yujian 失败: %v", err)
+	}
+	if len(resDirect.Groups) != 0 {
+		t.Fatalf("期望直接扫描 yujian 返回空分组，实际: %+v", resDirect.Groups)
+	}
+}

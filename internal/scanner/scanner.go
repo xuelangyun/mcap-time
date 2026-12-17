@@ -142,6 +142,16 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		workers = 1
 	}
 
+	if hasIgnoredPathSegment(cleanPath) {
+		return ScanResult{
+			RootPath:  cleanPath,
+			Level:     LevelBatch,
+			ElapsedMS: time.Since(startTime).Milliseconds(),
+			Workers:   workers,
+			Groups:    []GroupResult{},
+		}, nil
+	}
+
 	sourceBucket := strings.TrimSpace(opts.SourceBucket)
 	if sourceBucket == "" {
 		sourceBucket = inferBucketFromPath(cleanPath)
@@ -360,7 +370,9 @@ func inspectDir(dirPath string) (bool, []string, error) {
 	err := readDirBatches(dirPath, func(entry os.DirEntry) {
 		name := entry.Name()
 		if entry.IsDir() {
-			subDirs = append(subDirs, name)
+			if !isIgnoredDirName(name) {
+				subDirs = append(subDirs, name)
+			}
 			return
 		}
 		if IsFinMcap(name) {

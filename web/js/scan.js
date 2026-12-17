@@ -117,6 +117,14 @@ export function createScanResultsController({
       let totalErr = 0;
       let totalDurationNs = 0;
       let totalFrames = 0;
+      let passCount = 0;
+      let failCount = 0;
+      let pendingCount = 0;
+      let passDurationNs = 0;
+      let failDurationNs = 0;
+      let pendingDurationNs = 0;
+      let uploadedCount = 0;
+      let uploadedDurationNs = 0;
 
       const groups = res.groups || [];
       const allEntries = [];
@@ -165,12 +173,22 @@ export function createScanResultsController({
             operatorMetric.passDurationNs += itemDuration;
             operatorMetric.passSize += fileSize;
             operatorMetric.passCount++;
+            passCount++;
+            passDurationNs += itemDuration;
           } else if (qcStatus === "fail") {
             operatorMetric.failDurationNs += itemDuration;
             operatorMetric.failSize += fileSize;
             operatorMetric.failCount++;
+            failCount++;
+            failDurationNs += itemDuration;
           } else {
             operatorMetric.pendingCount++;
+            pendingCount++;
+            pendingDurationNs += itemDuration;
+          }
+          if (item.qcInfo?.uploaded) {
+            uploadedCount++;
+            uploadedDurationNs += itemDuration;
           }
 
           if (anomaly) {
@@ -241,6 +259,14 @@ export function createScanResultsController({
         totalErr,
         totalDurationNs,
         totalFrames,
+        passCount,
+        failCount,
+        pendingCount,
+        passDurationNs,
+        failDurationNs,
+        pendingDurationNs,
+        uploadedCount,
+        uploadedDurationNs,
         groupMetrics,
         allEntries,
         entriesByGroupOperator
@@ -254,20 +280,32 @@ export function createScanResultsController({
       totalErr,
       totalDurationNs,
       totalFrames,
+      passCount,
+      failCount,
+      pendingCount,
+      passDurationNs,
+      failDurationNs,
+      pendingDurationNs,
+      uploadedCount,
+      uploadedDurationNs,
       groupMetrics
     } = metricsCache;
 
-    el.sumDurationMain.textContent = formatHMS(totalDurationNs);
-    const totalSec = totalDurationNs / 1e9;
-    el.sumDurationSub.textContent = `${(totalSec / 60).toFixed(1)} 分 · ${Math.round(totalSec)} 秒`;
-    el.sumLevelText.textContent = `${LEVEL_LABELS[res.level] || res.level} · ${groupMetrics.length} 组`;
+    const inspectedCount = passCount + failCount;
+    const inspectedPassRate = inspectedCount > 0 ? (passCount * 100) / inspectedCount : 0;
     const modeLabel = res.workers <= 1 ? "顺序" : `并发 ${res.workers}`;
-    el.sumScanMeta.textContent = `${res.elapsedMs} ms · ${modeLabel}`;
-    el.sumOkCount.textContent = `${totalOk} / ${totalItems}`;
-    el.sumFramesText.textContent = `${totalFrames.toLocaleString()} 帧`;
-    el.sumErrCount.textContent = String(totalErr);
-    el.sumErrHint.textContent = totalErr > 0 ? "点明细“异常”筛选" : "全部正常";
-    el.anomalyCard.classList.toggle("has-anomaly", totalErr > 0);
+
+    el.sumDurationMain.textContent = formatHMS(totalDurationNs);
+    el.sumDurationSub.textContent = `${totalItems} 条 · ${(totalDurationNs / 1e9).toFixed(1)} 秒`;
+    el.summarySection.title = `${LEVEL_LABELS[res.level] || res.level} · ${groupMetrics.length} 组 · 有效 ${totalOk}/${totalItems} · 异常 ${totalErr} · ${totalFrames.toLocaleString()} 帧 · ${res.elapsedMs} ms (${modeLabel})`;
+    el.sumPassDuration.textContent = formatHMS(passDurationNs);
+    el.sumPassSub.textContent = `${passCount} 条 · 已质检合格率 ${inspectedPassRate.toFixed(1)}%`;
+    el.sumFailDuration.textContent = formatHMS(failDurationNs);
+    el.sumFailSub.textContent = `${failCount} 条`;
+    el.sumPendingDuration.textContent = formatHMS(pendingDurationNs);
+    el.sumPendingSub.textContent = `${pendingCount} 条`;
+    el.sumUploadedDuration.textContent = formatHMS(uploadedDurationNs);
+    el.sumUploadedSub.textContent = `${uploadedCount} 条`;
 
     if ((res.level === "root" || res.level === "multi") && groupMetrics.length > 0) {
       el.groupOverviewContainer.appendChild(buildGroupOverview(groupMetrics));

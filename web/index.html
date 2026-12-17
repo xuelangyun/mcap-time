@@ -59,26 +59,31 @@
       <div class="warning-banner" id="scheduleWarningBanner" role="status" hidden></div>
     </section>
 
-    <section class="summary-bar" id="summarySection" aria-label="汇总统计指标" hidden>
-      <div class="summary-item is-primary">
-        <span class="summary-k">累计总时长</span>
-        <strong class="summary-v tabular mono" id="sumDurationMain">00:00:00</strong>
-        <span class="summary-meta tabular" id="sumDurationSub">0.0 分 · 0 秒</span>
+    <section class="stats-kpi-grid" id="summarySection" aria-label="汇总统计指标（按主视频精确时长）" hidden>
+      <div class="kpi-card is-primary">
+        <span class="kpi-label">总采集时长（主视频）</span>
+        <strong class="kpi-value tabular mono" id="sumDurationMain">00:00:00</strong>
+        <span class="kpi-sub tabular" id="sumDurationSub">0 条 · 0.0 秒</span>
       </div>
-      <div class="summary-item">
-        <span class="summary-k">层级</span>
-        <strong class="summary-v-sm" id="sumLevelText">-</strong>
-        <span class="summary-meta tabular" id="sumScanMeta">0 ms</span>
+      <div class="kpi-card is-ok">
+        <span class="kpi-label">合格时长</span>
+        <strong class="kpi-value tabular mono" id="sumPassDuration">00:00:00</strong>
+        <span class="kpi-sub tabular" id="sumPassSub">0 条 · 已质检合格率 0.0%</span>
       </div>
-      <div class="summary-item">
-        <span class="summary-k">有效条目</span>
-        <strong class="summary-v-sm tabular" id="sumOkCount">0 / 0</strong>
-        <span class="summary-meta tabular" id="sumFramesText">0 帧</span>
+      <div class="kpi-card is-err">
+        <span class="kpi-label">不合格时长</span>
+        <strong class="kpi-value tabular mono" id="sumFailDuration">00:00:00</strong>
+        <span class="kpi-sub tabular" id="sumFailSub">0 条</span>
       </div>
-      <div class="summary-item" id="anomalyCard">
-        <span class="summary-k">异常目录</span>
-        <strong class="summary-v-sm tabular" id="sumErrCount">0</strong>
-        <span class="summary-meta" id="sumErrHint">正常</span>
+      <div class="kpi-card is-warn">
+        <span class="kpi-label">待质检时长</span>
+        <strong class="kpi-value tabular mono" id="sumPendingDuration">00:00:00</strong>
+        <span class="kpi-sub tabular" id="sumPendingSub">0 条</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">已上传时长</span>
+        <strong class="kpi-value tabular mono" id="sumUploadedDuration">00:00:00</strong>
+        <span class="kpi-sub tabular" id="sumUploadedSub">0 条</span>
       </div>
     </section>
 

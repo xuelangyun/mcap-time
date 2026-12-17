@@ -13,6 +13,9 @@ const (
 	BucketDataOriginal = "data_original"
 	BucketFailData     = "fail_data"
 	BucketCustom       = "custom"
+
+	// 扫描与展开阶段需自动跳过的无关目录名
+	ignoredDirName = "yujian"
 )
 
 // ScanTarget 描述展开后的待扫描物理目录及其来源桶
@@ -56,6 +59,9 @@ func DiscoverScanTargets(rawPaths []string, autoIncludeFail bool) ([]ScanTarget,
 		}
 		if !info.IsDir() {
 			return nil, fmt.Errorf("指定路径不是目录: %s", clean)
+		}
+		if hasIgnoredPathSegment(clean) {
+			continue
 		}
 
 		// 情况 1：父目录（如 E:\rosbagdata）下包含 data_original 或 fail_data
@@ -134,4 +140,20 @@ func inferBucketFromPath(dirPath string) string {
 func isExistingDir(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
+}
+
+// isIgnoredDirName 判断目录名是否为扫描时应跳过的无关目录（不区分大小写）
+func isIgnoredDirName(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), ignoredDirName)
+}
+
+// hasIgnoredPathSegment 判断路径任一层级是否包含需忽略的目录名
+func hasIgnoredPathSegment(dirPath string) bool {
+	slash := filepath.ToSlash(filepath.Clean(strings.TrimSpace(dirPath)))
+	for _, seg := range strings.Split(slash, "/") {
+		if isIgnoredDirName(seg) {
+			return true
+		}
+	}
+	return false
 }
