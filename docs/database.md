@@ -26,7 +26,7 @@ Schema v2 将原本混杂的单体表与零散 JSON 文件重构为 **「核心�
 
 | 表名 | 主键 | 核心用途 |
 | --- | --- | --- |
-| `upload_settings` | `id` (固定 `1`) | 全局上传设置单行表：`api_url`、`client_version`（默认 `1.2.18`）、`use_internal_endpoint`、`concurrency`（1~6）、`net_wait_minutes` |
+| `upload_settings` | `id` (固定 `1`) | 全局上传设置单行表：`api_url`、`client_version`（默认 `1.2.18`）、`auto_follow_version`（自动跟随云端版本策略，0/1）、`use_internal_endpoint`、`concurrency`（1~6）、`net_wait_minutes` |
 | `upload_directories` | `id` (自增) + 唯一 `root_path` | 多目录上传根目录表：按添加顺序持久化已挂载的采集根目录绝对路径，启动时自动恢复 |
 | `upload_accounts` | `user_id` | 云端账号与会话状态表：`username`、`supplier`、`supplier_abbr`、`is_active`、设备凭据载荷、`review_count`、`uploads_state_json`、`pending_reviews_json`、`reviews_cache_json`、`review_sync_failures_json`、`statistics_json` |
 | `upload_sts_credentials` | `user_id` | 当前账号最近获取的 OSS 授权凭据缓存：`episode_id`、`authorized_at`、`upload_id`、`prefix`、`bucket`、`region`、`endpoint`、`access_key_id`、`access_key_secret`、`security_token` |
@@ -39,107 +39,122 @@ Schema v2 将原本混杂的单体表与零散 JSON 文件重构为 **「核心�
 
 ```mermaid
 erDiagram
+    %% 数据库元信息表
     schema_meta {
-        TEXT key PK "schema_version=2"
-        TEXT value
-        TEXT updated_at
+        TEXT key PK "元信息键，如 schema_version"
+        TEXT value "元信息值，当前为 2"
+        TEXT updated_at "最近更新时间"
     }
+    %% 扫描批次记录表
     scan_runs {
-        INTEGER id PK
-        TEXT scan_relative_path
-        INTEGER total_scanned
-        INTEGER inserted_count
-        INTEGER updated_count
+        INTEGER id PK "批次自增主键"
+        TEXT scan_relative_path "剥离盘符后的扫描相对路径"
+        INTEGER total_scanned "本次扫描数据总条数"
+        INTEGER inserted_count "本次新增入库条数"
+        INTEGER updated_count "本次更新覆盖条数"
     }
+    %% 人员工作时间排班规则表
     schedule_rules {
-        INTEGER id PK
-        TEXT work_date
-        TEXT operator_code
-        INTEGER start_minute
-        INTEGER end_minute
+        INTEGER id PK "规则自增主键"
+        TEXT work_date "生效日期（支持具体日期或通配）"
+        TEXT operator_code "采集人员工号/代号"
+        INTEGER start_minute "班次开始分钟数（0~1440）"
+        INTEGER end_minute "班次结束分钟数（支持跨午夜）"
     }
+    %% 单条采集数据主表
     episodes {
-        TEXT episode_id PK "文件夹名全局唯一"
-        TEXT relative_path "无盘符正斜杠"
-        TEXT source_bucket
-        TEXT operator_code
-        TEXT primary_topic
-        INTEGER primary_duration_ns "唯一统计口径"
-        TEXT qc_status "pass/fail/pending"
-        INTEGER uploaded "0/1"
-        INTEGER last_scan_run_id
+        TEXT episode_id PK "单条数据全局唯一主键（文件夹名）"
+        TEXT relative_path "无盘符正斜杠相对路径"
+        TEXT source_bucket "来源桶/分类目录"
+        TEXT operator_code "归属采集人员代号"
+        TEXT primary_topic "主视频通道 Topic"
+        INTEGER primary_duration_ns "主通道时长纳秒（唯一统计口径）"
+        TEXT qc_status "质检状态（pass/fail/pending）"
+        INTEGER uploaded "是否已上传（0未传/1已传）"
+        INTEGER last_scan_run_id "最近一次更新该记录的扫描批次ID"
     }
+    %% 单条数据元数据原文附属表
     episode_metadata {
-        TEXT episode_id PK,FK
-        TEXT fin_files_json
-        TEXT qc_record_raw
-        TEXT meta_json_raw
-        TEXT upload_receipt_raw
+        TEXT episode_id PK,FK "关联 episodes.episode_id（级联删除）"
+        TEXT fin_files_json "FIN 文件列表及校验信息 JSON"
+        TEXT qc_record_raw "qc_record.json 原文"
+        TEXT meta_json_raw "meta.json 原文"
+        TEXT upload_receipt_raw ".qc_upload.json 上传回执原文"
     }
+    %% 多视频 Topic 明细表
     episode_video_topics {
-        TEXT episode_id PK,FK
-        TEXT topic PK
-        INTEGER duration_ns
-        INTEGER frame_count
-        INTEGER is_primary
+        TEXT episode_id PK,FK "关联 episodes.episode_id（级联删除）"
+        TEXT topic PK "视频通道 Topic 名称"
+        INTEGER duration_ns "该通道录制时长（纳秒）"
+        INTEGER frame_count "该通道总帧数"
+        INTEGER is_primary "是否为主视频通道（0/1）"
     }
+    %% 状态变更静默审计日志表
     episode_status_logs {
-        INTEGER id PK
-        TEXT episode_id
-        TEXT old_qc_status
-        TEXT new_qc_status
-        TEXT old_operator_code
-        TEXT new_operator_code
+        INTEGER id PK "审计日志自增主键"
+        TEXT episode_id "关联数据文件夹名"
+        TEXT old_qc_status "变更前质检状态"
+        TEXT new_qc_status "变更后质检状态"
+        TEXT old_operator_code "变更前归属人员"
+        TEXT new_operator_code "变更后归属人员"
     }
+    %% 全局上传设置单行表
     upload_settings {
-        INTEGER id PK "CHECK id=1"
-        TEXT api_url
-        TEXT client_version "默认 1.2.18"
-        INTEGER use_internal_endpoint
-        INTEGER concurrency
+        INTEGER id PK "固定主键（CHECK id=1）"
+        TEXT api_url "云端服务根地址"
+        TEXT client_version "兼容客户端版本号（默认 1.2.18）"
+        INTEGER auto_follow_version "是否自动跟随云端版本策略（0/1）"
+        INTEGER use_internal_endpoint "是否优先使用阿里云 OSS 内网端点（0/1）"
+        INTEGER concurrency "同时上传数据包并发数（1~6）"
+        INTEGER net_wait_minutes "断网自动等待恢复上限（分钟）"
     }
+    %% 多目录上传根目录持久化表
     upload_directories {
-        INTEGER id PK
-        TEXT root_path UK
-        TEXT added_at
+        INTEGER id PK "目录自增主键"
+        TEXT root_path UK "已挂载采集根目录绝对路径（唯一）"
+        TEXT added_at "挂载添加时间"
     }
+    %% 云端账号与会话状态表
     upload_accounts {
-        TEXT user_id PK
-        TEXT username
-        TEXT supplier_abbr
-        INTEGER is_active
-        TEXT uploads_state_json
-        TEXT pending_reviews_json
+        TEXT user_id PK "云端用户唯一 ID"
+        TEXT username "登录用户名"
+        TEXT supplier_abbr "供应商缩写（用于 OSS 路径前缀）"
+        INTEGER is_active "是否为当前激活账号（0/1）"
+        TEXT uploads_state_json "本地上传队列状态缓存 JSON"
+        TEXT pending_reviews_json "待同步质检记录队列 JSON"
     }
+    %% 当前账号最新 OSS STS 授权缓存表
     upload_sts_credentials {
-        TEXT user_id PK
-        TEXT episode_id
-        TEXT upload_id
-        TEXT prefix
-        TEXT access_key_id
-        TEXT access_key_secret
-        TEXT security_token
+        TEXT user_id PK "关联 upload_accounts.user_id"
+        TEXT episode_id "本次授权对应的数据 ID"
+        TEXT upload_id "云端分配的上传任务 ID"
+        TEXT prefix "OSS 目标存储前缀"
+        TEXT access_key_id "STS 临时 AccessKeyId"
+        TEXT access_key_secret "STS 临时 AccessKeySecret"
+        TEXT security_token "STS 临时安全令牌"
     }
+    %% 上传任务全量审计与元数据记录表
     upload_records {
-        INTEGER id PK
-        TEXT source_id
-        TEXT episode_id
-        TEXT user_id
-        TEXT upload_id
-        TEXT status
-        TEXT meta_json
-        TEXT qc_record_json
-        TEXT manifest_json
-        TEXT receipt_json
+        INTEGER id PK "上传记录自增主键"
+        TEXT source_id "云端来源标识（task/uuid）"
+        TEXT episode_id "本地数据文件夹名"
+        TEXT user_id "执行上传的云端用户 ID"
+        TEXT upload_id "云端上传任务 ID"
+        TEXT status "任务状态（authorized/uploading/completed/error）"
+        TEXT meta_json "上传时采集元数据 JSON"
+        TEXT qc_record_json "上传时质检记录 JSON"
+        TEXT manifest_json "上传文件清单 JSON"
+        TEXT receipt_json "上传完成回执 JSON"
     }
+    %% 元数据防损两阶段日志与云端恢复备份表
     upload_metadata_backups {
-        INTEGER id PK
-        TEXT episode_id
-        TEXT directory_hash
-        TEXT backup_kind
-        TEXT status
-        TEXT before_meta_json
-        TEXT after_meta_json
+        INTEGER id PK "备份记录自增主键"
+        TEXT episode_id "关联数据文件夹名"
+        TEXT directory_hash "数据目录路径哈希"
+        TEXT backup_kind "备份类型（pending_save/before_qc/cloud_*）"
+        TEXT status "备份处理状态"
+        TEXT before_meta_json "变更前 meta.json 内容"
+        TEXT after_meta_json "变更后 meta.json 内容"
     }
 
     episodes ||--o| episode_metadata : "1对1外键级联扩展"
@@ -160,7 +175,7 @@ erDiagram
 
 - 若库内已有业务表但**缺失 `schema_meta` 表**，或 `schema_meta.schema_version != "2"`，视为不兼容的旧版结构：
   1. 关闭当前连接并按时间戳重命名为 `<dbPath>.bak.<YYYYMMDD_HHMMSS>`（同时清理遗留 `-wal` / `-shm` 旁路文件）；
-  2. 记录提示日志并在原路径创建全新的 v2 Schema 数据库及 12 张完整表。
+  2. 记录提示日志并在原路径创建全新的 v2 Schema 数据库及 13 张完整表。
 
 ### 3.2 历史本地 JSON 文件一次性自动迁移
 
