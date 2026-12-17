@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/text/unicode/norm"
+
+	"mcap-time/internal/statsdb"
 )
 
 var (
@@ -171,14 +173,18 @@ type EpisodeMetadataBundle struct {
 	EpisodeID  string           // meta.json 中的 episode-uuid
 }
 
+func directorySHA256(directory string) string {
+	abs, err := filepath.Abs(directory)
+	if err != nil {
+		abs = filepath.Clean(directory)
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return hex.EncodeToString(sum[:])
+}
+
 func recoveryDirForEpisode(recoveryRoot, directory string) string {
 	if strings.TrimSpace(recoveryRoot) != "" {
-		abs, err := filepath.Abs(directory)
-		if err != nil {
-			abs = filepath.Clean(directory)
-		}
-		sum := sha256.Sum256([]byte(abs))
-		return filepath.Join(recoveryRoot, hex.EncodeToString(sum[:]))
+		return filepath.Join(recoveryRoot, directorySHA256(directory))
 	}
 	return filepath.Join(directory, ".qc-recovery")
 }
@@ -195,7 +201,43 @@ type metadataJournal struct {
 	Files     []metadataJournalFile `json:"files"`
 }
 
-func restoreMetadataJournal(recoveryRoot, directory string) error {
+func restoreMetadataJournal(store *statsdb.Store, recoveryRoot, directory string) error {
+	if store != nil {
+		dirHash := directorySHA256(directory)
+		rec, found, err := store.FindPendingMetadataJournal(dirHash)
+		if err != nil || !found {
+			return err
+		}
+		if rec.Status != "committed" {
+			pairs := []struct {
+				name   string
+				before string
+			}{
+				{name: metaJSONFile, before: rec.BeforeMetaJSON},
+				{name: qcRecordFile, before: rec.BeforeQCJSON},
+			}
+			for _, pair := range pairs {
+				target := filepath.Join(directory, pair.name)
+				if _, err := RegularFileInfo(target); err != nil {
+					return err
+				}
+				if pair.before == "" {
+					_ = os.Remove(target)
+					continue
+				}
+				curBytes, readErr := os.ReadFile(target)
+				prevBytes := []byte(pair.before)
+				if readErr != nil || !bytes.Equal(curBytes, prevBytes) {
+					if err := replaceFileContent(target, prevBytes, 0o600, true); err != nil {
+						return err
+					}
+				}
+			}
+			return store.UpdateMetadataBackupStatus(rec.ID, "rolled_back")
+		}
+		return store.UpdateMetadataBackupStatus(rec.ID, "completed")
+	}
+
 	jPath := filepath.Join(recoveryDirForEpisode(recoveryRoot, directory), "pending-save.json")
 	info, err := RegularFileInfo(jPath)
 	if err != nil || info == nil {
@@ -259,9 +301,14 @@ func readJSONObjectBytes(filePath string) (json.RawMessage, error) {
 
 // LoadEpisodeMetadata 加载单条数据的 meta.json、qc_record.json 并提取采集时间
 func LoadEpisodeMetadata(recoveryRoot, directory string) (EpisodeMetadataBundle, error) {
+	return LoadEpisodeMetadataWithStore(nil, recoveryRoot, directory)
+}
+
+// LoadEpisodeMetadataWithStore 优先从 SQLite upload_metadata_backups 检查恢复未完成事务后加载元数据
+func LoadEpisodeMetadataWithStore(store *statsdb.Store, recoveryRoot, directory string) (EpisodeMetadataBundle, error) {
 	var out EpisodeMetadataBundle
 	err := exclusiveEpisodeMeta(directory, func() error {
-		if err := restoreMetadataJournal(recoveryRoot, directory); err != nil {
+		if err := restoreMetadataJournal(store, recoveryRoot, directory); err != nil {
 			return err
 		}
 		metaRaw, err := readJSONObjectBytes(filepath.Join(directory, metaJSONFile))
@@ -444,7 +491,55 @@ func InferCollection(taskDir string, tasks []CloudTask) InferredCollection {
 	}
 }
 
-func saveMetadataPair(recoveryRoot, directory string, metaBytes, recBytes []byte) error {
+func saveMetadataPair(store *statsdb.Store, recoveryRoot, directory string, metaBytes, recBytes []byte) error {
+	if store != nil {
+		var oldMeta, oldQC string
+		for _, name := range []string{metaJSONFile, qcRecordFile} {
+			target := filepath.Join(directory, name)
+			if _, err := RegularFileInfo(target); err != nil {
+				return err
+			}
+			if raw, err := os.ReadFile(target); err == nil {
+				if name == metaJSONFile {
+					oldMeta = string(raw)
+				} else {
+					oldQC = string(raw)
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+		journalID, err := store.SaveUploadMetadataBackup(statsdb.UploadMetadataBackupRecord{
+			EpisodeID:      filepath.Base(directory),
+			DirectoryHash:  directorySHA256(directory),
+			BackupKind:     "pending_save",
+			Status:         "pending",
+			BeforeMetaJSON: oldMeta,
+			BeforeQCJSON:   oldQC,
+			AfterMetaJSON:  string(metaBytes),
+			AfterQCJSON:    string(recBytes),
+		})
+		if err != nil {
+			return err
+		}
+		for _, item := range []struct {
+			name string
+			next []byte
+		}{
+			{name: metaJSONFile, next: metaBytes},
+			{name: qcRecordFile, next: recBytes},
+		} {
+			if err := replaceFileContent(filepath.Join(directory, item.name), item.next, 0o600, true); err != nil {
+				_ = restoreMetadataJournal(store, recoveryRoot, directory)
+				return err
+			}
+		}
+		if err := store.UpdateMetadataBackupStatus(journalID, "committed"); err != nil {
+			return err
+		}
+		return store.UpdateMetadataBackupStatus(journalID, "completed")
+	}
+
 	recDir := recoveryDirForEpisode(recoveryRoot, directory)
 	if err := os.MkdirAll(recDir, 0o700); err != nil {
 		return err
@@ -491,7 +586,7 @@ func saveMetadataPair(recoveryRoot, directory string, metaBytes, recBytes []byte
 
 	for _, entry := range files {
 		if err := replaceFileContent(filepath.Join(directory, entry.Name), []byte(entry.After), 0o600, true); err != nil {
-			_ = restoreMetadataJournal(recoveryRoot, directory)
+			_ = restoreMetadataJournal(nil, recoveryRoot, directory)
 			return err
 		}
 	}
@@ -503,12 +598,31 @@ func saveMetadataPair(recoveryRoot, directory string, metaBytes, recBytes []byte
 	return nil
 }
 
-func ensureMetadataBackup(recoveryRoot, directory string) error {
+func ensureMetadataBackup(store *statsdb.Store, recoveryRoot, directory string) error {
 	metaPath := filepath.Join(directory, metaJSONFile)
 	orig, err := os.ReadFile(metaPath)
 	if err != nil {
 		return err
 	}
+	if store != nil {
+		dirHash := directorySHA256(directory)
+		if has, err := store.HasOriginalMetaBackup(dirHash); err == nil && has {
+			return nil
+		}
+		_, dbErr := store.SaveUploadMetadataBackup(statsdb.UploadMetadataBackupRecord{
+			EpisodeID:      filepath.Base(directory),
+			DirectoryHash:  dirHash,
+			BackupKind:     "before_qc",
+			Status:         "saved",
+			BeforeMetaJSON: string(orig),
+		})
+		backup := filepath.Join(directory, "meta.before-qc.json")
+		if info, lerr := RegularFileInfo(backup); lerr == nil && info == nil {
+			_ = DurableCreateFile(backup, orig, 0o600)
+		}
+		return dbErr
+	}
+
 	backup := filepath.Join(directory, "meta.before-qc.json")
 	fallback := filepath.Join(recoveryDirForEpisode(recoveryRoot, directory), "original-meta.json")
 	if info, err := RegularFileInfo(fallback); err == nil && info != nil {
@@ -540,6 +654,7 @@ func ensureMetadataBackup(recoveryRoot, directory string) error {
 
 // SaveAutoAcceptMetadataRequest 描述自动验收写入本地 meta.json 与 qc_record.json 的参数
 type SaveAutoAcceptMetadataRequest struct {
+	Store        *statsdb.Store
 	RecoveryRoot string
 	Row          EpisodeRow
 	Task         CloudTask
@@ -555,7 +670,7 @@ type SaveAutoAcceptMetadataRequest struct {
 func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataBundle, error) {
 	var result EpisodeMetadataBundle
 	err := exclusiveEpisodeMeta(req.Row.Directory, func() error {
-		if err := restoreMetadataJournal(req.RecoveryRoot, req.Row.Directory); err != nil {
+		if err := restoreMetadataJournal(req.Store, req.RecoveryRoot, req.Row.Directory); err != nil {
 			return err
 		}
 		prevMetaRaw, err := readJSONObjectBytes(filepath.Join(req.Row.Directory, metaJSONFile))
@@ -673,7 +788,7 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 		recBytes = append(recBytes, '\n')
 
 		if len(prevMetaRaw) > 0 {
-			if err := ensureMetadataBackup(req.RecoveryRoot, req.Row.Directory); err != nil {
+			if err := ensureMetadataBackup(req.Store, req.RecoveryRoot, req.Row.Directory); err != nil {
 				return err
 			}
 		}
@@ -696,13 +811,14 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 				return err
 			}
 		}
-		return saveMetadataPair(req.RecoveryRoot, req.Row.Directory, metaBytes, recBytes)
+		return saveMetadataPair(req.Store, req.RecoveryRoot, req.Row.Directory, metaBytes, recBytes)
 	})
 	return result, err
 }
 
 // RestoreMetadataRequest 描述 RESUME_METADATA_MISMATCH 时按云端原始元数据修复的参数
 type RestoreMetadataRequest struct {
+	Store     *statsdb.Store
 	Directory string
 	MetaRaw   json.RawMessage
 	Expected  *ManifestEntry
@@ -804,11 +920,24 @@ func RestoreCloudMetadata(req RestoreMetadataRequest) error {
 	}
 	auditBytes, _ := jsonMarshalNoEscapeIndent(audit)
 	auditBytes = append(auditBytes, '\n')
+	if req.Store != nil {
+		_, _ = req.Store.SaveUploadMetadataBackup(statsdb.UploadMetadataBackupRecord{
+			EpisodeID:      filepath.Base(req.Directory),
+			DirectoryHash:  directorySHA256(req.Directory),
+			BackupKind:     "cloud_meta_recovery",
+			Status:         "saved",
+			ReviewID:       req.ReviewID,
+			BeforeMetaJSON: string(orig),
+			AfterMetaJSON:  string(newBytes),
+			AuditJSON:      string(auditBytes),
+		})
+	}
 	return DurableCreateFile(filepath.Join(folder, fmt.Sprintf("recovery-%s.json", randomUUIDv4())), auditBytes, 0o600)
 }
 
 // RestoreQualityRequest 描述按云端质检记录恢复本地 meta.json、qc_record.json 与质检标记的参数
 type RestoreQualityRequest struct {
+	Store        *statsdb.Store
 	RecoveryRoot string
 	Directory    string
 	Reference    CloudQualityReference
@@ -935,10 +1064,10 @@ func RestoreCloudQuality(req RestoreQualityRequest) error {
 	inspBytes = append(inspBytes, '\n')
 
 	if err := exclusiveEpisodeMeta(req.Directory, func() error {
-		if err := restoreMetadataJournal(req.RecoveryRoot, req.Directory); err != nil {
+		if err := restoreMetadataJournal(req.Store, req.RecoveryRoot, req.Directory); err != nil {
 			return err
 		}
-		return saveMetadataPair(req.RecoveryRoot, req.Directory, metaBytes, inspBytes)
+		return saveMetadataPair(req.Store, req.RecoveryRoot, req.Directory, metaBytes, inspBytes)
 	}); err != nil {
 		return err
 	}
@@ -961,5 +1090,28 @@ func RestoreCloudQuality(req RestoreQualityRequest) error {
 	}
 	auditBytes, _ := jsonMarshalNoEscapeIndent(auditObj)
 	auditBytes = append(auditBytes, '\n')
+	if req.Store != nil {
+		var beforeMeta, beforeQC string
+		for _, o := range originals {
+			if o.name == metaJSONFile && o.bytes != nil {
+				beforeMeta = string(o.bytes)
+			}
+			if o.name == qcRecordFile && o.bytes != nil {
+				beforeQC = string(o.bytes)
+			}
+		}
+		_, _ = req.Store.SaveUploadMetadataBackup(statsdb.UploadMetadataBackupRecord{
+			EpisodeID:      filepath.Base(req.Directory),
+			DirectoryHash:  directorySHA256(req.Directory),
+			BackupKind:     "cloud_quality_recovery",
+			Status:         "saved",
+			ReviewID:       req.Reference.Review.ID,
+			BeforeMetaJSON: beforeMeta,
+			BeforeQCJSON:   beforeQC,
+			AfterMetaJSON:  string(metaBytes),
+			AfterQCJSON:    string(inspBytes),
+			AuditJSON:      string(auditBytes),
+		})
+	}
 	return DurableCreateFile(filepath.Join(folder, fmt.Sprintf("quality-recovery-%s.json", randomUUIDv4())), auditBytes, 0o600)
 }

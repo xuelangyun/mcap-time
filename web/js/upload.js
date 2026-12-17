@@ -344,6 +344,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadOpenSettingsBtn.addEventListener("click", () => {
       const s = liveState?.settings || {};
       el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
+      el.upSetClientVersion.value = s.clientVersion || "1.2.17";
       el.upSetInternalEndpoint.checked = Boolean(s.useInternalEndpoint);
       el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
       el.upSetConcurrency.value = String(s.concurrency || 4);
@@ -364,6 +365,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       try {
         const saved = await apiJSON("/api/upload/settings", "POST", {
           apiUrl: el.upSetApiUrl.value.trim(),
+          clientVersion: el.upSetClientVersion.value.trim() || "1.2.17",
           useInternalEndpoint: Boolean(el.upSetInternalEndpoint.checked),
           concurrency: Number(el.upSetConcurrency.value),
           netWaitMinutes: Number(el.upSetNetWaitMinutes.value)
@@ -547,7 +549,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     if (c.loggedIn && c.session) {
       el.uploadAccountName.textContent = `${c.session.username}（${c.session.supplier || "-"}）`;
-      el.uploadCloudMeta.textContent = `客户端 ${c.appVersion || "1.2.16"} · 任务 ${c.tasksCount || 0} · 物品 ${c.itemsCount || 0}`;
+      el.uploadCloudMeta.textContent = `客户端 ${c.appVersion || "1.2.17"} · 任务 ${c.tasksCount || 0} · 物品 ${c.itemsCount || 0}`;
       el.uploadAuthForm.hidden = true;
       el.uploadLogoutBtn.hidden = false;
       el.uploadViewOssBtn.hidden = false;

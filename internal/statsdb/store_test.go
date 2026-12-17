@@ -3,6 +3,8 @@ package statsdb
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -251,8 +253,8 @@ func TestSchemaCommentsAndMultiBatchAppend(t *testing.T) {
 			t.Fatalf("表 %s 缺少 SQL 中文注释", name)
 		}
 	}
-	if tableCount != 5 {
-		t.Fatalf("期望 5 张业务表，实际 %d", tableCount)
+	if tableCount != 12 {
+		t.Fatalf("期望 12 张业务表，实际 %d", tableCount)
 	}
 
 	// 第一批入库
@@ -299,5 +301,287 @@ func TestSchemaCommentsAndMultiBatchAppend(t *testing.T) {
 	}
 	if stats.KPI.TotalCount != 2 || stats.KPI.TotalDurationNS != 90_000_000_000 {
 		t.Fatalf("格式化前后两批数据应持续累加至 2 条 / 90s，实际: %+v", stats.KPI)
+	}
+}
+
+func TestLegacyDatabaseAutoBackupAndRebuild(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("创建遗留数据库失败: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+		CREATE TABLE episodes (episode_id TEXT PRIMARY KEY);
+		INSERT INTO episodes (episode_id) VALUES ('old_ep_001');
+	`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("写入遗留数据失败: %v", err)
+	}
+	_ = rawDB.Close()
+
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 重建遗留库失败: %v", err)
+	}
+	defer store.Close()
+
+	var ver string
+	if err := store.db.QueryRow(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).Scan(&ver); err != nil {
+		t.Fatalf("读取 schema_version 失败: %v", err)
+	}
+	if ver != CurrentSchemaVersion {
+		t.Fatalf("期望 schema_version=%s, 实际=%s", CurrentSchemaVersion, ver)
+	}
+
+	var tableCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
+		t.Fatalf("统计表数量失败: %v", err)
+	}
+	if tableCount != 12 {
+		t.Fatalf("重建后期望 12 张表，实际 %d", tableCount)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBak := false
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), "legacy.db.bak.") {
+			foundBak = true
+			break
+		}
+	}
+	if !foundBak {
+		t.Fatalf("未生成 legacy.db.bak.<timestamp> 备份文件")
+	}
+}
+
+func TestUploadTablesCRUD(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "upload_crud.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	defer store.Close()
+
+	// 1. upload_settings
+	if err := store.SaveUploadSettings(UploadSettingsRecord{
+		APIURL:              "http://8.141.26.175",
+		ClientVersion:       "1.2.17",
+		UseInternalEndpoint: true,
+		Concurrency:         5,
+		NetWaitMinutes:      15,
+	}); err != nil {
+		t.Fatalf("SaveUploadSettings 失败: %v", err)
+	}
+	setRec, found, err := store.LoadUploadSettings()
+	if err != nil || !found || setRec.ClientVersion != "1.2.17" || !setRec.UseInternalEndpoint || setRec.Concurrency != 5 {
+		t.Fatalf("LoadUploadSettings 异常: found=%v err=%v rec=%+v", found, err, setRec)
+	}
+
+	// 2. upload_accounts
+	if err := store.SaveUploadAccount(UploadAccountRecord{
+		UserID:                  "u-1",
+		Username:                "op_user_1",
+		Supplier:                "测试供应商",
+		SupplierAbbr:            "sup",
+		IsActive:                true,
+		DeviceCredentialEncoded: "enc-cred",
+		ReviewCount:             2,
+		UploadsStateJSON:        "{}",
+		PendingReviewsJSON:      "[]",
+		ReviewsCacheJSON:        "{}",
+		ReviewSyncFailuresJSON:  "{}",
+		StatisticsJSON:          "{}",
+	}); err != nil {
+		t.Fatalf("SaveUploadAccount 失败: %v", err)
+	}
+	act, found, err := store.LoadActiveUploadAccount()
+	if err != nil || !found || act.UserID != "u-1" || act.ReviewCount != 2 {
+		t.Fatalf("LoadActiveUploadAccount 异常: found=%v err=%v act=%+v", found, err, act)
+	}
+	if err := store.DeactivateUploadAccount("u-1"); err != nil {
+		t.Fatalf("DeactivateUploadAccount 失败: %v", err)
+	}
+	if _, found, err := store.LoadActiveUploadAccount(); err != nil || found {
+		t.Fatalf("注销后不应存在活跃账号: found=%v err=%v", found, err)
+	}
+	byID, found, err := store.LoadUploadAccountByID("u-1")
+	if err != nil || !found || byID.IsActive || byID.DeviceCredentialEncoded != "" || byID.ReviewCount != 2 {
+		t.Fatalf("LoadUploadAccountByID 异常: found=%v err=%v byID=%+v", found, err, byID)
+	}
+
+	// 3. upload_sts_credentials
+	if err := store.SaveUploadSTSCredential(UploadSTSCredentialRecord{
+		UserID:          "u-1",
+		EpisodeID:       "PRT-001/ep-1",
+		AuthorizedAt:    "2026-12-17 12:00:00",
+		UploadID:        "up-1",
+		Prefix:          "sup/PRT-001/ep-1/",
+		Bucket:          "bkt",
+		Region:          "cn-beijing",
+		Endpoint:        "oss-cn-beijing.aliyuncs.com",
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+	}); err != nil {
+		t.Fatalf("SaveUploadSTSCredential 失败: %v", err)
+	}
+	stsRec, found, err := store.LoadUploadSTSCredential("u-1")
+	if err != nil || !found || stsRec.AccessKeyID != "ak" {
+		t.Fatalf("LoadUploadSTSCredential 异常: found=%v err=%v rec=%+v", found, err, stsRec)
+	}
+	if err := store.DeleteUploadSTSCredential("u-1"); err != nil {
+		t.Fatalf("DeleteUploadSTSCredential 失败: %v", err)
+	}
+
+	// 4. upload_records
+	if err := store.UpsertUploadRecord(UploadRecordEntry{
+		SourceID:     "PRT-001/ep-1",
+		EpisodeID:    "ep-1",
+		TaskDir:      "PRT-001",
+		UserID:       "u-1",
+		UploadID:     "up-1",
+		Status:       "completed",
+		FileCount:    3,
+		TotalBytes:   1024,
+		MetaJSON:     `{"episode-uuid":"ep-1"}`,
+		QCRecordJSON: `{"status":"pass"}`,
+		ManifestJSON: `[{"path":"a.mcap","size":1024}]`,
+		ReceiptJSON:  `{"status":"complete"}`,
+	}); err != nil {
+		t.Fatalf("UpsertUploadRecord 失败: %v", err)
+	}
+	recs, err := store.ListUploadRecords(10)
+	if err != nil || len(recs) != 1 || recs[0].ReceiptJSON != `{"status":"complete"}` {
+		t.Fatalf("ListUploadRecords 异常: err=%v recs=%+v", err, recs)
+	}
+
+	// 5. upload_metadata_backups
+	id, err := store.SaveUploadMetadataBackup(UploadMetadataBackupRecord{
+		EpisodeID:      "ep-1",
+		DirectoryHash:  "hash-1",
+		BackupKind:     "pending_save",
+		Status:         "pending",
+		BeforeMetaJSON: `{"old":true}`,
+		AfterMetaJSON:  `{"new":true}`,
+	})
+	if err != nil || id <= 0 {
+		t.Fatalf("SaveUploadMetadataBackup 失败: id=%d err=%v", id, err)
+	}
+	pending, found, err := store.FindPendingMetadataJournal("hash-1")
+	if err != nil || !found || pending.ID != id {
+		t.Fatalf("FindPendingMetadataJournal 异常: found=%v err=%v", found, err)
+	}
+	if err := store.UpdateMetadataBackupStatus(id, "completed"); err != nil {
+		t.Fatalf("UpdateMetadataBackupStatus 失败: %v", err)
+	}
+	if _, found, err := store.FindPendingMetadataJournal("hash-1"); err != nil || found {
+		t.Fatalf("完成后不应再被视作 pending: found=%v err=%v", found, err)
+	}
+	if _, err := store.SaveUploadMetadataBackup(UploadMetadataBackupRecord{
+		EpisodeID:      "ep-1",
+		DirectoryHash:  "hash-1",
+		BackupKind:     "before_qc",
+		Status:         "saved",
+		BeforeMetaJSON: `{"orig":true}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hasOrig, err := store.HasOriginalMetaBackup("hash-1"); err != nil || !hasOrig {
+		t.Fatalf("HasOriginalMetaBackup 异常: hasOrig=%v err=%v", hasOrig, err)
+	}
+}
+
+func TestUpsertUploadedEpisode(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "upload_stats.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	defer store.Close()
+
+	// 情况 1：未扫描过的条目通过本次实际上传直接入库并计入统计
+	if err := store.UpsertUploadedEpisode(UploadedEpisodeIngestRequest{
+		EpisodeID:        "20261216_090552_324_upload_new",
+		RelativePath:     "rosbagdata/data_original/PRT-584_site_006_op11/20261216_090552_324_upload_new",
+		SourceBucket:     "data_original",
+		TaskDir:          "PRT-584_site_006_op11",
+		PrimaryFinFile:   "20261216_090552_324_upload_new.FIN.mcap",
+		FinFileSize:      2_000_000_000,
+		GlobalDurationNS: 65_000_000_000,
+		UploadStatus:     "complete",
+		UploadID:         "up-new",
+		UploadPrefix:     "sup/PRT-584_site_006_op11/20261216_090552_324_upload_new/",
+		UploadReceiptRaw: `{"status":"complete"}`,
+		MetaJSONRaw:      `{"episode-uuid":"20261216_090552_324_upload_new","task-id":"PRT-584","operator-id":"op99"}`,
+		QCRecordRaw:      `{"episode_uuid":"20261216_090552_324_upload_new","status":"pass"}`,
+		FinFilesJSON:     `["20261216_090552_324_upload_new.FIN.mcap"]`,
+	}); err != nil {
+		t.Fatalf("UpsertUploadedEpisode 新条目失败: %v", err)
+	}
+
+	dash, err := store.QuerySummary(StatsFilter{})
+	if err != nil {
+		t.Fatalf("QuerySummary 失败: %v", err)
+	}
+	if dash.KPI.PassCount != 1 || dash.KPI.UploadedCount != 1 || dash.KPI.PassDurationNS != 65_000_000_000 {
+		t.Fatalf("上传新条目未计入 KPI 统计: %+v", dash.KPI)
+	}
+	if len(dash.Operators) != 1 || dash.Operators[0].OperatorCode != "op11" {
+		t.Fatalf("上传新条目采集员解析异常: %+v", dash.Operators)
+	}
+
+	// 情况 2：已扫描过的条目再次实际上传完成 -> 保留精确主视频时长与排班人员，只刷新上传与合格状态
+	if _, err := store.SaveScanBatch(SaveBatchRequest{
+		ScanRelativePath: "rosbagdata",
+		Episodes: []EpisodeIngestRecord{
+			{
+				EpisodeID:         "20261216_100000_000_scanned",
+				RelativePath:      "rosbagdata/data_original/PRT-584_site_006_op11/20261216_100000_000_scanned",
+				SourceBucket:      "data_original",
+				TaskDir:           "PRT-584_site_006_op11",
+				OperateDate:       "2026-12-16",
+				OperatorCode:      "sched_op02",
+				OperatorSource:    "schedule_default",
+				ScanStatus:        "ok",
+				PrimaryFinFile:    "scanned.FIN.mcap",
+				PrimaryTopic:      "/cam_head_f/stereo_color_l/video",
+				PrimaryDurationNS: 42_000_000_000,
+				GlobalDurationNS:  45_000_000_000,
+				VideoTopics: []mcap.TopicDuration{
+					{Topic: "/cam_head_f/stereo_color_l/video", ChannelID: 1, DurationNS: 42_000_000_000, FrameCount: 1260},
+				},
+				QC: qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPending},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("预写扫描条目失败: %v", err)
+	}
+	if err := store.UpsertUploadedEpisode(UploadedEpisodeIngestRequest{
+		EpisodeID:        "20261216_100000_000_scanned",
+		RelativePath:     "rosbagdata/data_original/PRT-584_site_006_op11/20261216_100000_000_scanned",
+		TaskDir:          "PRT-584_site_006_op11",
+		GlobalDurationNS: 45_000_000_000,
+		UploadStatus:     "complete",
+		UploadID:         "up-scanned",
+		UploadPrefix:     "sup/PRT-584/20261216_100000_000_scanned/",
+		UploadReceiptRaw: `{"status":"complete"}`,
+	}); err != nil {
+		t.Fatalf("UpsertUploadedEpisode 已扫描条目失败: %v", err)
+	}
+
+	detail, err := store.GetEpisodeDetail("20261216_100000_000_scanned")
+	if err != nil {
+		t.Fatalf("GetEpisodeDetail 失败: %v", err)
+	}
+	if detail.PrimaryDurationNS != 42_000_000_000 || detail.PrimaryTopic != "/cam_head_f/stereo_color_l/video" || detail.OperatorCode != "sched_op02" {
+		t.Fatalf("已有扫描记录应保留原主视频时长与排班人员，实际: dur=%d topic=%s op=%s", detail.PrimaryDurationNS, detail.PrimaryTopic, detail.OperatorCode)
+	}
+	if detail.QCStatus != "pass" || !detail.Uploaded || detail.UploadID != "up-scanned" {
+		t.Fatalf("已有扫描记录未正确更新上传与合格状态: qc=%s uploaded=%v up=%s", detail.QCStatus, detail.Uploaded, detail.UploadID)
+	}
+	if len(detail.VideoTopics) != 1 {
+		t.Fatalf("不应覆盖或清空原有 video_topics, len=%d", len(detail.VideoTopics))
 	}
 }

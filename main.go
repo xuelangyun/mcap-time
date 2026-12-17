@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"mcap-time/internal/schedule"
 	"mcap-time/internal/server"
 	"mcap-time/internal/statsdb"
 	"mcap-time/internal/uploader"
@@ -52,6 +53,7 @@ func main() {
 
 	uploadStateDir := filepath.Join(filepath.Dir(dbPath), "mcap-time-upload")
 	uploadMgr, err := uploader.NewManager(uploader.ManagerOptions{
+		Store:    store,
 		StateDir: uploadStateDir,
 		OnUploaded: func(episodeID string, receipt uploader.UploadReceipt) {
 			if store == nil || episodeID == "" {
@@ -74,6 +76,47 @@ func main() {
 				UploadReceiptRaw:   string(rawBytes),
 			}); uErr != nil {
 				log.Printf("同步更新 SQLite 上传状态失败（%s）: %v", episodeID, uErr)
+			}
+		},
+		OnActualUploadCompleted: func(info uploader.ActualUploadCompletedInfo) {
+			if store == nil || info.EpisodeID == "" {
+				return
+			}
+			rawBytes, _ := json.Marshal(info.Receipt)
+			var recSHA string
+			if info.Receipt.Identity.RecordSHA256 != nil {
+				recSHA = *info.Receipt.Identity.RecordSHA256
+			}
+			finFilesBytes, _ := json.Marshal(info.FinFiles)
+			relPath := schedule.StripDriveToRelativePath(info.Directory)
+			sourceBucket := "upload"
+			if strings.Contains(relPath, "/data_original/") || strings.HasPrefix(relPath, "data_original/") {
+				sourceBucket = "data_original"
+			}
+			if uErr := store.UpsertUploadedEpisode(statsdb.UploadedEpisodeIngestRequest{
+				EpisodeID:          info.EpisodeID,
+				RelativePath:       relPath,
+				SourceBucket:       sourceBucket,
+				TaskDir:            info.TaskDir,
+				PrimaryFinFile:     info.PrimaryFinFile,
+				FinFileSize:        info.FinFileSize,
+				FinMtimeNS:         info.FinMtimeNS,
+				GlobalStartNS:      info.GlobalStartNS,
+				GlobalEndNS:        info.GlobalEndNS,
+				GlobalDurationNS:   info.GlobalDurationNS,
+				UploadStatus:       info.Receipt.Status,
+				UploadID:           info.Receipt.UploadID,
+				UploadPrefix:       info.Receipt.Prefix,
+				UploadCompletedAt:  info.Receipt.CompletedAt,
+				UploadFinalFile:    info.Receipt.Identity.FinalFile,
+				UploadFinalSize:    info.Receipt.Identity.Size,
+				UploadRecordSHA256: recSHA,
+				UploadReceiptRaw:   string(rawBytes),
+				MetaJSONRaw:        info.MetaJSONRaw,
+				QCRecordRaw:        info.QCRecordRaw,
+				FinFilesJSON:       string(finFilesBytes),
+			}); uErr != nil {
+				log.Printf("本次上传完成计入人员时长统计失败（%s）: %v", info.EpisodeID, uErr)
 			}
 		},
 	})

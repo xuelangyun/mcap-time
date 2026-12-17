@@ -1,6 +1,14 @@
 # MCAP Time
 
-MCAP 文件视频时长统计、人员工时分析与合规数据上传工具（本地单文件 Web 服务）。详情架构与业务流程图见 [docs/upload-architecture.md](docs/upload-architecture.md)。
+MCAP 文件视频时长统计、人员工时分析与合规数据上传工具（本地单文件 Web 服务）。各独立模块架构与测试基准文档：
+
+| 文档 | 内容说明 |
+| --- | --- |
+| [目录扫描与视频播放](docs/scan.md) | 目录展开与 `yujian` 忽略、MCAP Footer/Summary 零解压解析、特征缓存、MP4 封装与 H.265 转码播放 |
+| [质检排班与人员统计](docs/stats.md) | 质检状态优先级、`人员.txt`/库内排班归属、唯一统计口径、实际上传直计入库与 4-Sheet `.xlsx` 导出 |
+| [独立数据上传引擎](docs/upload.md) | MCAP Inspector `1.2.17` 云端协议、防损备份恢复、纯 Go OSS 自适应分片断点续传与全流程时序图 |
+| [SQLite v2 数据库](docs/database.md) | Schema v2 全量 12 张业务表（含 5 张 `upload_*` 表）结构、ER 图、旧库自动 `.bak` 重建与无盘符累加 |
+| [离线开发与数据基准](docs/data-fixtures.md) | 脱敏实测数据集规模（304 条 / 584 GiB）、JSON/YAML 样例与无实盘数据时的单测构造指南 |
 
 ## 功能划分与读写边界
 
@@ -9,8 +17,8 @@ MCAP 文件视频时长统计、人员工时分析与合规数据上传工具（
 | 模块 | 核心能力 | 采集目录权限 |
 | --- | --- | --- |
 | **目录扫描** | 多层级目录识别、`data_original`/`fail_data` 自动联动（任意层级跳过 `yujian`）、主视频 Topic 精确时长统计、日期标签筛选、H.264/H.265 在线视频播放 | **严格只读**（仅用户显式确认删除时删除目录） |
-| **人员时长统计** | SQLite 持续累加（以 `episode_id` 为主键、存相对路径、MCAP 特征缓存）、`人员.txt` 与库内排班时间段匹配（含未覆盖提醒）、多维筛选与 4-Sheet `.xlsx` 报表导出（含每日堆积柱状图） | **严格只读** |
-| **独立数据上传** | 完全对齐 MCAP Inspector 1.2.16 云端业务规则（认证/租约、SHA-256 清单、`/api/uploads/status` 对账、STS 授权、元数据异常恢复），选目录仅核对不自动开传，支持查看/按需获取与复制完整 OSS 凭据，纯 Go OSS SDK 自适应分片断点续传 | **受控写入**（仅写 `.qc_upload.json` 原子回执，或在自动验收/云端异常恢复时先备份原文件再修复元数据） |
+| **人员时长统计** | SQLite v2 持续累加（以 `episode_id` 为主键、存相对路径、MCAP 特征缓存、兼容实际上传直计入库）、`人员.txt` 与库内排班时间段匹配（含未覆盖提醒）、多维筛选与 4-Sheet `.xlsx` 报表导出（含每日堆积柱状图） | **严格只读** |
+| **独立数据上传** | 完全对齐 MCAP Inspector `1.2.17` 云端业务规则（可配置客户端版本号、认证/租约、SHA-256 清单、`/api/uploads/status` 对账、STS/子账号 AK 授权、元数据异常恢复），设置/账号/STS/全量上传 JSON 全部存入 SQLite（磁盘仅留 `checkpoints/`），选目录仅核对不自动开传，支持查看/按需获取与复制完整 OSS 凭据，纯 Go OSS SDK 自适应分片断点续传；实际上传经 `/complete` 后直接计入人员时长统计 | **受控写入**（仅写 `.qc_upload.json` 原子回执，或在自动验收/云端异常恢复时先备份原文件再修复元数据） |
 
 ## 核心特性
 
@@ -93,7 +101,7 @@ MCAP Time 已启动: http://127.0.0.1:53182
 
 1. **云端登录与 OSS 凭据查看**：在「数据上传」页签登录或注册云端账号；点击「查看 OSS 配置」可直接在弹框内查看存储桶、端点、策略、并发规则及完整的 STS 凭据（`AccessKeyId`、`AccessKeySecret`、`SecurityToken`），支持未开传前一键向云端申请临时凭据、持久保留并复制单项或 `ossutil` 配置片段。
 2. **选目录核对与手动触发上传**：选择采集根目录（或 `data_original`）后仅扫描两级结构、校验唯一 `FIN.mcap` 与 `.qc_upload.json` 指纹并在后台只读核对云端状态，**不会自动开始上传**；核对无误后点击「开始上传全部合格数据」或单行「上传」触发传输。
-3. **高效传输与异常恢复**：传输前计算全量 SHA-256 清单与 `HeadObject` 秒跳检验；`< 16 MiB` 直传，`>= 16 MiB` 按 4~64 MiB 自适应分片并发（1~12 路）并支持 `.ucp` 断点续传；遇 `RESUME_METADATA_MISMATCH` 或云端记录缺失时自动先备份原文件再修复；完成后原子写入 `.qc_upload.json` 并同步更新 SQLite 已上传状态。详见 [架构与流程图文档](docs/upload-architecture.md)。
+3. **高效传输、SQLite 全量留存与统计联动**：传输前计算全量 SHA-256 清单与 `HeadObject` 秒跳检验；`< 16 MiB` 直传，`>= 16 MiB` 按 4~64 MiB 自适应分片并发（1~12 路）并支持 `.ucp` 断点续传（磁盘仅留 `checkpoints/`，设置、账号、STS 凭据、每次上传的全量 `meta`/`qc_record`/`manifest`/`receipt` JSON 与两阶段恢复审计均存入 SQLite）；遇 `RESUME_METADATA_MISMATCH` 或云端记录缺失时自动先备份原文件再修复；完成后原子写入 `.qc_upload.json` 并直接将本次实际上传完成条目计入人员时长统计。详见 [独立数据上传引擎](docs/upload.md) 与 [SQLite v2 数据库](docs/database.md)。
 
 ## 命令行参数
 
@@ -137,7 +145,8 @@ CGO_ENABLED=0 go build -o mcap-time .
 
 ## 持续改进记录
 
-- **2026-12-17**：新增独立「数据上传」功能页签与纯 Go 高效 OSS 上传引擎（`internal/uploader`、`internal/server/upload_api.go`、`web/js/upload.js`），完整对齐 MCAP Inspector 1.2.16 云端认证、状态对账、自动恢复与回执落盘逻辑，支持已登录查看与按需获取/复制完整 OSS 凭据及选目录后手动上传，并基于 `alibabacloud-oss-go-sdk-v2` 提供共享连接池、自适应分片并发分配、`.ucp` 断点续传与 SSE 实时进度监控；补充 [docs/upload-architecture.md](docs/upload-architecture.md) 明确模块职责划分与完整业务流程图。
+- **2026-12-17**：重构 SQLite 为 Schema v2（12 张业务表，`upload_*` 五张表全面接管上传配置、账号会话、STS/子账号 AK 凭据、全量上传 JSON 记录与防损备份，磁盘仅保留 `.ucp` 断点目录；旧版库启动时自动 `.bak` 备份重建），默认兼容客户端版本升级为可配置的 `1.2.17`，本次实际上传经 `/complete` 确认后零额外磁盘 I/O 直接计入人员时长统计（已扫描条目保留精确主视频时长与排班人员，历史对账仅刷新上传状态），并将文档拆分为 `docs/` 下 5 份独立专题文档（含脱敏实测数据集与接口基准）。
+- **2026-12-17**：新增独立「数据上传」功能页签与纯 Go 高效 OSS 上传引擎（`internal/uploader`、`internal/server/upload_api.go`、`web/js/upload.js`），完整对齐 MCAP Inspector 云端认证、状态对账、自动恢复与回执落盘逻辑，支持已登录查看与按需获取/复制完整 OSS 凭据及选目录后手动上传，并基于 `alibabacloud-oss-go-sdk-v2` 提供共享连接池、自适应分片并发分配、`.ucp` 断点续传与 SSE 实时进度监控。
 
 - **2026-12-15**：修复扫描结果重复渲染时报错 `groups is not defined`，分组数量改为读取已缓存的分组指标。
 - **2026-12-15**：调整目录扫描「分组汇总」七列固定比例，避免长内容导致列宽失衡，分组名称超长时在列内省略显示。

@@ -1,0 +1,149 @@
+# 独立数据上传引擎与云端 / OSS 协议
+
+本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.17` 云端交互协议、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
+
+---
+
+## 1. 模块边界与与桌面端定位差异
+
+- **交互控制策略（手动触发优先）**：用户登录并选择上传根目录（如 `E:\rosbagdata` 或 `E:\rosbagdata\data_original`）后，`OpenRoot` 仅完成两级结构扫描、`FIN.mcap` 校验与本地 `.qc_upload.json` 校验，并在后台执行只读对账（`SyncPackages` + `Reconcile(Enqueue=false)`），**绝不会自动加入队列开传**；需由用户点击「开始上传全部合格数据」或单行「上传」手动发起传输。
+- **凭据透明可见与按需申请**：已登录状态随时可打开「查看 OSS 配置」弹框，展示生效 Bucket、Region、Endpoint（公网/内网切换）、自适应分片与并发规则；支持在未开传前点击**按需获取 OSS 临时凭据**（内部执行轻量预校验并调用一次 `/api/uploads/authorize`，不开始传输任何文件），并在弹框内**明文展示并一键复制** `AccessKeyId`、`AccessKeySecret`、`SecurityToken` 及完整 `ossutil` 配置片段。
+- **版本号与热更新**：默认上报 `ClientVersion = "1.2.17"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
+- **已剔除的旧机制**：Go 引擎已彻底移除 `BandwidthController` / `AutoTune` / `TargetMbps` 动态带宽调优与手动分片并发配置，分片尺寸与并发路数全部按文件字节大小自适应计算；另外不包含 Foxglove 回放质检器、人工点检打标（`pass`/`fail`/`undo`/`reinspect`）与 Electron OTA 更新。
+
+---
+
+## 2. 数据校验、自动验收与防损持久化
+
+### 2.1 目录校验与 MCAP 三级时间提取
+
+1. **严格两级目录**：仅识别 `<root>/<task>/<uuid>/`（禁止直接选择 `fail_data` 作为上传根目录），忽略 `.` 开头隐藏目录与符号链接；同 `<task>/<uuid>` 同时出现在 `<root>` 与同级 `fail_data` 时直接拦截告警。
+2. **唯一 `FIN.mcap`**：每个 `<uuid>/` 下必须且仅存在 1 个 `*FIN.mcap` 文件；`0` 个或多个直接阻塞上传。
+3. **三级采集时间提取（[mcap_timing.go](../internal/uploader/mcap_timing.go)）**：
+   - 验证最小文件体积 37 字节、头尾 8 字节魔数及 Footer `op=2`。
+   - 优先读取 Summary `Statistics (op=11)`（`source = "statistics"`），其次汇总 `ChunkIndex (op=8)`（`source = "chunk-index"`），最后回退顺序扫描数据区 `Message (0x05)` / `Chunk (0x06)`（`source = "data-records"`）；要求 `endTimeNs >= startTimeNs`，自动验收模式校验 `0 < durationSeconds <= 604800`（7 天）。
+
+### 2.2 云端自动验收模式（`automaticAcceptance = true`）
+
+当云端 `/api/policy` 返回 `automaticAcceptance = true` 时，面对本地仍为 `pending` 的合格采集包：
+
+1. 根据任务目录名（`PRT-xxx`、`site_xxx`、`op_xx`）或现有 `meta.json` 唯一匹配云端 `tasks` 列表中的任务，补齐 `environment-id` 与 `operator-id`。
+2. 校验 `FIN.mcap` 时长合法后，对比 `size` 与 `mtime` 确认文件写入已完全静止。
+3. 先记录防损两阶段日志并触发云端 `POST /api/reviews`（`method = "automatic"`），**云端确认入账成功后再落盘写入新版 `meta.json`、`qc_record.json` 及 0 字节 `.qc_pass`**，防止出现本地已合格但云端无 review 的不一致。
+
+### 2.3 SQLite 全面持久化（仅留存 `checkpoints/` 在磁盘）
+
+除采集目录自身合规文件（`.qc_upload.json`、修复场景下的 `.qc_pass`/`meta.json`/`qc_record.json`/`.qc-cloud-recovery/`）外，上传管理器的全部运行状态已全面迁入 SQLite：
+
+- `upload_settings`：全局设置（云端 URL、`clientVersion`、内网开关、数据包并发数 1~6、断网等待上限）。
+- `upload_accounts`：登录账号、供应商信息、编码设备凭据、未同步/已缓存 review、上传队列任务进度、统计 JSON。
+- `upload_sts_credentials`：当前登录账号最近获取的 AK/SK/SecurityToken 与授权前缀。
+- `upload_records`：每条任务授权与完成时的全量元数据文本（`meta_json`、`qc_record_json`、`manifest_json`、`receipt_json`）、字节数与耗时。
+- `upload_metadata_backups`：替代旧版 `metadata-recovery/` 散落 JSON 文件，持久化 `pending_save` 两阶段防损事务日志、`before_qc` 原始快照与云端恢复审计。
+- **磁盘唯一保留子目录**：`mcap-time-upload/checkpoints/<sha256(dir/uploadId)>/`，用于存储 OSS SDK 分片断点续传文件（`.ucp`）。
+
+---
+
+## 3. 云端 HTTP 接口契约与五层查重
+
+所有云端请求统一附加 `X-Client-Version`、`X-Client-Platform`、`X-Client-Arch` 请求头；鉴权接口附加 `Authorization: Bearer <token>`，并受控于 `10~60s`（默认 `25s`）的在线策略租约（租约过期或版本不达标时自动锁定上传能力）。
+
+| 接口 | 方法 | 作用与核心字段 |
+| --- | --- | --- |
+| `/api/policy` | `GET` | 每 3s 刷新版本策略（如 `requiredVersion=1.2.17`）、`leaseSeconds`、`automaticAcceptance`、`suppliers`、`locked` |
+| `/api/register` / `/api/login` | `POST` | 注册/登录并返回 `token` 与 `user`，切换 `sessionEpoch` 并在 SQLite 恢复该账号历史缓存 |
+| `/api/logout` | `POST` | 若存在未冲刷 `pendingReviews` 则拒绝退出；否则安全停用活跃会话并删除 `upload_sts_credentials` |
+| `/api/bootstrap` | `GET` | 登录后及周期刷新 `tasks`、`items`、`metaDefaults` 与累计统计 |
+| `/api/reviews` | `POST` | 上报质检记录（含 `method="automatic"`）；`400/409/422` 隔离至 `review_sync_failures_json` |
+| `/api/packages` | `POST` | 按 `500` 条分批上报磁盘采集目录状态与清单摘要 |
+| `/api/uploads/status` | `POST` | 按 `100` 条分批发送 `{sourceId, identity}`，检索云端已完成归档与有效 `pass` review |
+| `/api/uploads/authorize` | `POST` | 携带 `reviewId`、`relativeDirectory`、全量 SHA-256 `manifest`、`meta`、`metadataPolicy: "cloud-original"` 申请上传目标与凭据 |
+| `/api/uploads/progress` | `POST` | 每 5s 节流异步上报传输百分比、已完成字节与异常说明 |
+| `/api/uploads/:id/complete` | `POST` | 全部文件落桶且本地二次 Manifest 一致后调用，完成云端归档并触发本地 `.qc_upload.json` + 统计直入库 |
+| `/api/uploads/recover-record` | `POST` | 当发生 `PASS_REQUIRED` / `REVIEW_NOT_FOUND` 或本地文件损坏/被改时，用 `manifest` + MCAP 时间拉取云端原质检快照恢复 |
+
+### 五层查重与一致性校验
+
+1. **本地 `.qc_upload.json` 四元组指纹查重**：同时要求 `status == "complete"`、`uploadId`/`prefix` 非空，且 `{finalFile, size, mtimeMs, recordSha256}` 与当前磁盘完全一致，否则自动失效。
+2. **清单签名去重（`inventorySig`）**：以 `sha256(ownerId + sha256(root) + packages)` 为签名，目录未变更时不重复上报 `/api/packages`。
+3. **云端 100 条批量对账（`/api/uploads/status`）**：命中云端 `uploads[]` 确认记录时直接本地补写 `.qc_upload.json` 并标记已完成（同步更新已有扫描库状态，不触发实际上传统计新增）。
+4. **跨账号防重复计工时校验**：本地存在 `qc_record.json` 但云端对账未赋予当前账号可恢复 `review` 时，严格比对 `qc_record.json` 内 `inspector.id`/`username`，禁止由非原质检账号代提 review。
+5. **授权期完整性校验与二次校验**：
+   - 计算 `<uuid>/` 全部合法文件 SHA-256（过滤 `.` 开头文件、`meta.before-qc.json`、系统缩略图/临时目录，若遇 `.qc_fail`、符号链接或未知非常规文件直接中止）。
+   - `/authorize` 返回 `409 RESUME_METADATA_MISMATCH` 且附带 `original-pass-metadata` 时，校验 UUID 一致后备份本地 `meta.json` 至 `.qc-cloud-recovery/` + `upload_metadata_backups` 表，覆写修复后保持其余文件清单完全一致再重试授权。
+   - **授权凭据兼容性**：同时支持带 `SecurityToken` 的临时 STS Token 与 `SecurityToken` 为空的云端直发子账号 AK/SK。
+   - **二次 Manifest 校验**：全部文件上传完毕后重算 `afterManifest`，确认与上传前 `diskManifest` 一字不差，才调用 `/api/uploads/:id/complete`。
+
+---
+
+## 4. 纯 Go 高效 OSS 传输层设计
+
+参考 `umi_upload_go` 的高吞吐架构，基于纯 Go `github.com/aliyun/alibabacloud-oss-go-sdk-v2` 实现（见 [oss_transfer.go](../internal/uploader/oss_transfer.go)、[bandwidth.go](../internal/uploader/bandwidth.go)）：
+
+- **共享连接池**：全局复用 `HTTP/1.1 Keep-Alive` `http.Transport`（`MaxIdleConns = 256`、`MaxIdleConnsPerHost = 128`、`IdleConnTimeout = 90s`、`TLSHandshakeTimeout = 10s`、`ExpectContinueTimeout = 1s`），取消 `WriteTimeout` 防止高延迟弱网大块写入误中断。
+- **自适应分片与阶梯并发公式**：
+  - 文件大小 `<= 16 MiB`：单次 `PutObject` 直传（Header 携带 `x-oss-meta-sha256` 校验元数据）。
+  - 文件大小 `> 16 MiB`：`CalcAdaptivePartSize` 按 `fileSize / 1000` 起步、必要时放大至目标分片数 `<= 500` 且以 `1 MiB` 向上对齐，钳位在 `[4 MiB, 64 MiB]` 区间（兜底不超过 OSS `10000` 分片硬限制）。
+  - `CalcAdaptiveParallel` 按总分片数阶梯分配单文件分片并发：`1 (<2片)` / `2 (<4片)` / `4 (<=20片)` / `8 (<=300片)` / `10 (<=500片)` / `12 (>500片)`，受限于全局包并发换算的文件槽上限 `fileConcurrencyForPackages(pkgConcurrency) = clamp(pkgConcurrency * 2, 4, 12)` 与 `DynamicLimiter` 动态信号量。
+- **完整校验秒跳与断点续传**：
+  - 上传前优先执行 `HeadObject`，仅当远端 `ContentLength == file.Size` **且** `Metadata["x-oss-meta-sha256"] == entry.SHA256`（或对无自定义头的 `.ucp` 等场景做校验）时才秒跳。
+  - 分片上传依托稳定键生成 `.ucp` 文件，中断后恢复可秒级续传已完成分片。
+- **三重容错与实时看板**：
+  - **STS 过期自愈**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件。
+  - **断网等待恢复**：在 `NetWaitMinutes` 预算内（默认 `30` 分钟，`0` 表示不等待）按指数探测等待网络恢复后从断点继续，并向 SSE 广播等待秒数。
+  - **无进展看门狗与实时指标**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；10 秒级全局平滑测速器 `Meter` 通过 `GET /api/upload/events`（SSE）实时向前端推送汇总进度、分片参数摘要、速率与递增日志尾。
+
+---
+
+## 5. 全链路时序图与传输执行图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as "前端数据上传页签"
+    participant Mgr as "Go 上传总控 (Manager)"
+    participant DB as "SQLite (v2 upload_* + stats)"
+    participant Disk as "采集目录 (<uuid>/)"
+    participant Cloud as "MCAP Inspector 云端"
+    participant OSS as "阿里云 OSS (cn-beijing)"
+
+    UI->>Mgr: "POST /api/upload/auth/login"
+    Mgr->>Cloud: "POST /api/login -> GET /api/policy (1.2.17) -> GET /api/bootstrap"
+    Cloud-->>Mgr: "token + 租约(10~60s) + tasks/items/policy"
+    Mgr->>DB: "持久化账号与状态至 upload_accounts"
+
+    UI->>Mgr: "POST /api/upload/root (选定目录)"
+    Mgr->>Disk: "扫描两级结构 + 唯一 FIN.mcap + .qc_upload.json 指纹"
+    Mgr-->>UI: "立即返回待传列表 (绝不自动开始上传)"
+    Mgr->>Cloud: "后台只读对账: POST /api/packages + /api/uploads/status"
+    Cloud-->>Mgr: "已上传确认 uploads[] 与 reviews[]"
+    Mgr->>Disk: "已确认条目补写 .qc_upload.json (只刷新已扫描状态)"
+
+    alt "用户点击【查看 OSS 配置】按需申请凭据"
+        UI->>Mgr: "POST /api/upload/oss/credentials"
+        Mgr->>Disk: "校验 Manifest 与 SHA-256"
+        Mgr->>Cloud: "POST /api/uploads/authorize (不上传文件)"
+        Cloud-->>Mgr: "Bucket / Prefix / AK / SK (+可选 SecurityToken)"
+        Mgr->>DB: "持久化至 upload_sts_credentials 并明文返回展示"
+    end
+
+    UI->>Mgr: "用户点击【开始上传】(/reconcile Enqueue=true 或 /enqueue)"
+    Mgr->>Cloud: "POST /api/uploads/authorize (metadataPolicy=cloud-original)"
+    alt "RESUME_METADATA_MISMATCH"
+        Cloud-->>Mgr: "409 + original-pass-metadata"
+        Mgr->>DB: "写 upload_metadata_backups 审计并备份修复本地 meta.json 后重授权"
+    else "PASS_REQUIRED / REVIEW_NOT_FOUND"
+        Cloud-->>Mgr: "POST /api/uploads/recover-record"
+        Mgr->>DB: "写恢复审计并恢复本地 meta.json + qc_record.json + .qc_pass"
+    end
+    Cloud-->>Mgr: "200 authorized (AK/SK/SecurityToken)"
+    Mgr->>DB: "写 upload_records (status=uploading + 冻结 meta/qc_record/manifest JSON)"
+
+    Mgr->>OSS: "HeadObject 秒跳检验 / PutObject 直传 / 自适应分片 .ucp 断点续传"
+    OSS-->>Mgr: "上传完成 (x-oss-meta-sha256)"
+    Mgr->>Disk: "二次校验 Manifest 与上传前一致"
+    Mgr->>Cloud: "POST /api/uploads/{uploadId}/complete"
+    Cloud-->>Mgr: "200 completedAt"
+    Mgr->>Disk: "原子写入 .qc_upload.json"
+    Mgr->>DB: "更新 upload_records (receipt_json) + 调用 UpsertUploadedEpisode 计入人员统计"
+```

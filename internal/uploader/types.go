@@ -6,10 +6,10 @@ import (
 )
 
 const (
-	// DefaultCloudAPIURL 默认云端服务地址（与 MCAP Inspector 1.2.16 一致）
+	// DefaultCloudAPIURL 默认云端服务地址
 	DefaultCloudAPIURL = "http://8.141.26.175"
-	// ClientVersion 上报给云端的客户端版本号
-	ClientVersion = "1.2.16"
+	// ClientVersion 上报给云端的默认兼容客户端版本号
+	ClientVersion = "1.2.17"
 
 	// PublicOSSEndpoint 阿里云北京 OSS 公网端点
 	PublicOSSEndpoint = "oss-cn-beijing.aliyuncs.com"
@@ -35,10 +35,29 @@ const (
 
 // UploadSettings 描述上传模块的持久化设置
 type UploadSettings struct {
-	APIURL              string  `json:"apiUrl"`              // 云端接口根地址
-	UseInternalEndpoint bool    `json:"useInternalEndpoint"` // 是否使用 OSS 内网端点
-	Concurrency         int     `json:"concurrency"`         // 同时上传的数据包数（1..6）
-	NetWaitMinutes      float64 `json:"netWaitMinutes"`      // 断网等待恢复上限（分钟，0 表示不等待）
+	APIURL              string  `json:"apiUrl"`                  // 云端接口根地址
+	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.17）
+	UseInternalEndpoint bool    `json:"useInternalEndpoint"`     // 是否使用 OSS 内网端点
+	Concurrency         int     `json:"concurrency"`             // 同时上传的数据包数（1..6）
+	NetWaitMinutes      float64 `json:"netWaitMinutes"`          // 断网等待恢复上限（分钟，0 表示不等待）
+}
+
+// ActualUploadCompletedInfo 描述单条数据实际上传经 /complete 确认后的统计直入库信息
+type ActualUploadCompletedInfo struct {
+	EpisodeID        string        // 数据文件夹名（uuid）
+	SourceID         string        // 归一化来源 ID（task/uuid）
+	Directory        string        // 数据目录绝对路径
+	TaskDir          string        // 任务目录名
+	PrimaryFinFile   string        // 主 FIN.mcap 文件名
+	FinFileSize      int64         // 主 FIN.mcap 大小（字节）
+	FinMtimeNS       int64         // 主 FIN.mcap 修改时间（Unix 纳秒）
+	GlobalStartNS    uint64        // FIN.mcap 起始时间戳（纳秒）
+	GlobalEndNS      uint64        // FIN.mcap 结束时间戳（纳秒）
+	GlobalDurationNS uint64        // FIN.mcap 全局时长（纳秒）
+	MetaJSONRaw      string        // meta.json 原文
+	QCRecordRaw      string        // qc_record.json 原文
+	FinFiles         []string      // FIN.mcap 文件名列表
+	Receipt          UploadReceipt // .qc_upload.json 回执详情
 }
 
 // CloudSupplier 描述云端供应商选项

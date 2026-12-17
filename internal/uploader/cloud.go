@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"mcap-time/internal/statsdb"
 )
 
 var reSemver3 = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
@@ -83,16 +85,18 @@ type progressThrottleEntry struct {
 
 // CloudClientOptions 描述 CloudClient 初始化参数
 type CloudClientOptions struct {
-	StateDir   string        // 本地状态持久化目录
-	APIURL     string        // 云端服务根地址
-	AppVersion string        // 客户端版本号（默认 1.2.16）
-	HTTPClient *http.Client  // 可选自定义 HTTP 客户端（供测试注入）
-	OnChange   func()        // 状态发生变化时触发通知
+	Store      *statsdb.Store // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
+	StateDir   string         // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
+	APIURL     string         // 云端服务根地址
+	AppVersion string         // 客户端版本号（默认 1.2.17）
+	HTTPClient *http.Client   // 可选自定义 HTTP 客户端（供测试注入）
+	OnChange   func()         // 状态发生变化时触发通知
 }
 
 // CloudClient 封装 MCAP Inspector 云端认证、租约刷新、质检同步与上传授权接口
 type CloudClient struct {
 	mu                sync.Mutex
+	store             *statsdb.Store
 	stateDir          string
 	apiURL            string
 	appVersion        string
@@ -125,14 +129,16 @@ type CloudClient struct {
 	progressReports   map[string]progressThrottleEntry
 }
 
-// NewCloudClient 创建并初始化云端客户端（从磁盘加载已有凭据与任务状态）
+// NewCloudClient 创建并初始化云端客户端（优先从 SQLite upload_accounts 加载凭据与任务状态）
 func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 	dir := strings.TrimSpace(opts.StateDir)
-	if dir == "" {
-		return nil, fmt.Errorf("云端状态目录不能为空")
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("创建云端状态目录失败: %w", err)
+	if opts.Store == nil {
+		if dir == "" {
+			return nil, fmt.Errorf("云端状态目录或 SQLite 存储不能为空")
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("创建云端状态目录失败: %w", err)
+		}
 	}
 	ver := strings.TrimSpace(opts.AppVersion)
 	if ver == "" {
@@ -159,6 +165,7 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 	}
 
 	c := &CloudClient{
+		store:           opts.Store,
 		stateDir:        dir,
 		apiURL:          apiURL,
 		appVersion:      ver,
@@ -208,6 +215,24 @@ func decodeLocalCredential(encoded string) ([]byte, error) {
 }
 
 func (c *CloudClient) loadPersistedLocked() {
+	if c.store != nil {
+		if acct, found, err := c.store.LoadActiveUploadAccount(); err == nil && found {
+			c.applyAccountRecordLocked(acct)
+			c.normalizeLocalMapsLocked()
+			c.updateSyncWarningLocked()
+			return
+		}
+		// 仅当 SQLite 无活跃账号且存在旧版磁盘凭据时执行一次性迁移导入
+		if c.stateDir != "" && c.migrateLegacyFilesLocked() {
+			c.normalizeLocalMapsLocked()
+			c.updateSyncWarningLocked()
+			return
+		}
+		c.normalizeLocalMapsLocked()
+		c.updateSyncWarningLocked()
+		return
+	}
+
 	devPath := filepath.Join(c.stateDir, "device.json")
 	if raw, err := os.ReadFile(devPath); err == nil {
 		var sf storedDeviceFile
@@ -234,6 +259,110 @@ func (c *CloudClient) loadPersistedLocked() {
 	c.updateSyncWarningLocked()
 }
 
+func (c *CloudClient) migrateLegacyFilesLocked() bool {
+	devPath := filepath.Join(c.stateDir, "device.json")
+	raw, err := os.ReadFile(devPath)
+	if err != nil {
+		return false
+	}
+	var sf storedDeviceFile
+	if json.Unmarshal(raw, &sf) != nil || sf.Credential == "" {
+		return false
+	}
+	plain, err := decodeLocalCredential(sf.Credential)
+	if err != nil {
+		return false
+	}
+	var dev DeviceCredential
+	if json.Unmarshal(plain, &dev) != nil || dev.Token == "" || dev.User.ID == "" {
+		return false
+	}
+	c.device = &dev
+	statePath := filepath.Join(c.stateDir, "cloud-state.json")
+	if stRaw, err := os.ReadFile(statePath); err == nil {
+		var st CloudLocalState
+		if json.Unmarshal(stRaw, &st) == nil {
+			c.local = st
+		}
+	}
+	c.local.OwnerID = dev.User.ID
+	c.normalizeLocalMapsLocked()
+	_ = c.store.SaveUploadAccount(buildUploadAccountRecord(c.device, c.local, c.statistics, true))
+	return true
+}
+
+func (c *CloudClient) applyAccountRecordLocked(acct statsdb.UploadAccountRecord) {
+	if acct.DeviceCredentialEncoded != "" {
+		if plain, dErr := decodeLocalCredential(acct.DeviceCredentialEncoded); dErr == nil {
+			var dev DeviceCredential
+			if json.Unmarshal(plain, &dev) == nil && dev.Token != "" && dev.User.ID != "" {
+				c.device = &dev
+			}
+		}
+	}
+	c.local = CloudLocalState{
+		OwnerID:     acct.UserID,
+		ReviewCount: acct.ReviewCount,
+	}
+	if strings.TrimSpace(acct.UploadsStateJSON) != "" {
+		_ = json.Unmarshal([]byte(acct.UploadsStateJSON), &c.local.Uploads)
+	}
+	if strings.TrimSpace(acct.PendingReviewsJSON) != "" {
+		_ = json.Unmarshal([]byte(acct.PendingReviewsJSON), &c.local.PendingReviews)
+	}
+	if strings.TrimSpace(acct.ReviewsCacheJSON) != "" {
+		_ = json.Unmarshal([]byte(acct.ReviewsCacheJSON), &c.local.Reviews)
+	}
+	if strings.TrimSpace(acct.ReviewSyncFailuresJSON) != "" {
+		_ = json.Unmarshal([]byte(acct.ReviewSyncFailuresJSON), &c.local.ReviewSyncFailures)
+	}
+	if strings.TrimSpace(acct.StatisticsJSON) != "" {
+		var st CloudStatistics
+		if json.Unmarshal([]byte(acct.StatisticsJSON), &st) == nil {
+			c.statistics = &st
+		}
+	}
+}
+
+func buildUploadAccountRecord(dev *DeviceCredential, local CloudLocalState, stats *CloudStatistics, active bool) statsdb.UploadAccountRecord {
+	var userID, username, supplier, abbr, credEncoded string
+	if dev != nil {
+		userID = dev.User.ID
+		username = dev.User.Username
+		supplier = dev.User.Supplier
+		abbr = dev.User.SupplierAbbr
+		if plain, err := json.Marshal(dev); err == nil {
+			credEncoded = encodeLocalCredential(plain)
+		}
+	} else {
+		userID = local.OwnerID
+	}
+	uploadsB, _ := json.Marshal(local.Uploads)
+	pendingB, _ := json.Marshal(local.PendingReviews)
+	reviewsB, _ := json.Marshal(local.Reviews)
+	failuresB, _ := json.Marshal(local.ReviewSyncFailures)
+	var statsStr string
+	if stats != nil {
+		if sb, err := json.Marshal(stats); err == nil {
+			statsStr = string(sb)
+		}
+	}
+	return statsdb.UploadAccountRecord{
+		UserID:                  userID,
+		Username:                username,
+		Supplier:                supplier,
+		SupplierAbbr:            abbr,
+		IsActive:                active,
+		DeviceCredentialEncoded: credEncoded,
+		ReviewCount:             local.ReviewCount,
+		UploadsStateJSON:        string(uploadsB),
+		PendingReviewsJSON:      string(pendingB),
+		ReviewsCacheJSON:        string(reviewsB),
+		ReviewSyncFailuresJSON:  string(failuresB),
+		StatisticsJSON:          statsStr,
+	}
+}
+
 func (c *CloudClient) normalizeLocalMapsLocked() {
 	if c.local.Uploads == nil {
 		c.local.Uploads = make(map[string]UploadTaskState)
@@ -256,6 +385,16 @@ func (c *CloudClient) updateSyncWarningLocked() {
 
 func (c *CloudClient) persistLocalSnapshot() error {
 	c.mu.Lock()
+	var devCopy *DeviceCredential
+	if c.device != nil {
+		d := *c.device
+		devCopy = &d
+	}
+	var statsCopy *CloudStatistics
+	if c.statistics != nil {
+		s := *c.statistics
+		statsCopy = &s
+	}
 	copyState := CloudLocalState{
 		OwnerID:            c.local.OwnerID,
 		ReviewCount:        c.local.ReviewCount,
@@ -274,8 +413,35 @@ func (c *CloudClient) persistLocalSnapshot() error {
 		copyState.ReviewSyncFailures[k] = v
 	}
 	stateDir := c.stateDir
+	store := c.store
 	c.mu.Unlock()
+	if store != nil {
+		rec := buildUploadAccountRecord(devCopy, copyState, statsCopy, devCopy != nil)
+		if rec.UserID == "" {
+			return nil
+		}
+		return store.SaveUploadAccount(rec)
+	}
 	return AtomicWriteJSON(filepath.Join(stateDir, "cloud-state.json"), copyState)
+}
+
+// SetAppVersion 热更新上报给云端的客户端兼容版本号
+func (c *CloudClient) SetAppVersion(ver string) {
+	trimmed := strings.TrimSpace(ver)
+	if trimmed == "" {
+		trimmed = ClientVersion
+	}
+	c.mu.Lock()
+	changed := c.appVersion != trimmed
+	c.appVersion = trimmed
+	if changed {
+		c.updateRequired = false
+		c.lastVerified = time.Time{}
+	}
+	c.mu.Unlock()
+	if changed {
+		c.emitChange()
+	}
 }
 
 func (c *CloudClient) emitChange() {
@@ -917,17 +1083,27 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 	}
 
 	dev := DeviceCredential{Token: resp.Token, User: *resp.User}
-	plain, _ := json.Marshal(dev)
-	if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
-		Credential: encodeLocalCredential(plain),
-	}); err != nil {
-		return err
-	}
-
 	var restored CloudLocalState
-	acctPath := filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", resp.User.ID))
-	if raw, err := os.ReadFile(acctPath); err == nil {
-		_ = json.Unmarshal(raw, &restored)
+	if c.store != nil {
+		if prevAcct, found, _ := c.store.LoadUploadAccountByID(resp.User.ID); found {
+			restored.OwnerID = prevAcct.UserID
+			restored.ReviewCount = prevAcct.ReviewCount
+			_ = json.Unmarshal([]byte(prevAcct.UploadsStateJSON), &restored.Uploads)
+			_ = json.Unmarshal([]byte(prevAcct.PendingReviewsJSON), &restored.PendingReviews)
+			_ = json.Unmarshal([]byte(prevAcct.ReviewsCacheJSON), &restored.Reviews)
+			_ = json.Unmarshal([]byte(prevAcct.ReviewSyncFailuresJSON), &restored.ReviewSyncFailures)
+		}
+	} else {
+		plain, _ := json.Marshal(dev)
+		if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
+			Credential: encodeLocalCredential(plain),
+		}); err != nil {
+			return err
+		}
+		acctPath := filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", resp.User.ID))
+		if raw, err := os.ReadFile(acctPath); err == nil {
+			_ = json.Unmarshal(raw, &restored)
+		}
 	}
 
 	c.mu.Lock()
@@ -967,11 +1143,13 @@ func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
 	}
 
 	dev := DeviceCredential{Token: resp.Token, User: *resp.User}
-	plain, _ := json.Marshal(dev)
-	if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
-		Credential: encodeLocalCredential(plain),
-	}); err != nil {
-		return err
+	if c.store == nil {
+		plain, _ := json.Marshal(dev)
+		if err := AtomicWriteJSON(filepath.Join(c.stateDir, "device.json"), storedDeviceFile{
+			Credential: encodeLocalCredential(plain),
+		}); err != nil {
+			return err
+		}
 	}
 
 	c.mu.Lock()
@@ -1026,10 +1204,17 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 		c.statistics = logoutResp.Statistics
 	}
 	acctCopy := c.local
+	statsCopy := c.statistics
+	devCopy := c.device
 	c.mu.Unlock()
 
-	_ = AtomicWriteJSON(filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", userID)), acctCopy)
-	_ = os.Remove(filepath.Join(c.stateDir, "device.json"))
+	if c.store != nil {
+		_ = c.store.SaveUploadAccount(buildUploadAccountRecord(devCopy, acctCopy, statsCopy, false))
+		_ = c.store.DeactivateUploadAccount(userID)
+	} else {
+		_ = AtomicWriteJSON(filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", userID)), acctCopy)
+		_ = os.Remove(filepath.Join(c.stateDir, "device.json"))
+	}
 
 	c.mu.Lock()
 	c.signedOut = true

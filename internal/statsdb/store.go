@@ -3,6 +3,7 @@ package statsdb
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,17 @@ import (
 	"mcap-time/internal/schedule"
 )
 
+// CurrentSchemaVersion 标识当前 SQLite 数据库架构版本号（v2 为重构后的统计+上传双域范式结构）
+const CurrentSchemaVersion = "2"
+
 const schemaDDL = `
+-- 数据库元信息表：记录当前 Schema 版本号与最近升级时间
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,                       -- 元信息键（如 schema_version）
+  value TEXT NOT NULL DEFAULT '',             -- 元信息值
+  updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
+);
+
 -- 排班规则表：存储界面维护或导入的人员工作时间段（当磁盘根目录不存在 人员.txt 时生效）
 CREATE TABLE IF NOT EXISTS schedule_rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,       -- 自增主键
@@ -46,31 +57,30 @@ CREATE TABLE IF NOT EXISTS scan_runs (
   created_at TEXT NOT NULL                    -- 扫描完成时间（RFC3339）
 );
 
--- 单条采集数据主表：以文件夹名 episode_id 作为全局唯一主键，多盘持续增量 Upsert
+-- 单条采集数据主表：保留高频统计、筛选与摘要列，以文件夹名 episode_id 作为全局唯一主键
 CREATE TABLE IF NOT EXISTS episodes (
-  episode_id TEXT PRIMARY KEY,                -- 数据唯一标识（单条数据文件夹名，如 20261209_095538_942_uuid）
+  episode_id TEXT PRIMARY KEY,                -- 数据唯一标识（单条数据文件夹名，如 20261216_090552_324_uuid）
   relative_path TEXT NOT NULL DEFAULT '',     -- 不含盘符的正斜杠相对路径
-  source_bucket TEXT NOT NULL DEFAULT '',     -- 数据来源桶（data_original/fail_data/custom）
-  task_dir TEXT NOT NULL DEFAULT '',          -- 任务目录名（如 PRT-544_site_001_op02）
-  task_code TEXT NOT NULL DEFAULT '',         -- 提取的标准任务编号（如 PRT-544）
-  site_code TEXT NOT NULL DEFAULT '',         -- 提取的站点编号（如 site_001）
-  dir_operator_suffix TEXT NOT NULL DEFAULT '', -- 任务目录名末尾人员后缀（如 op02）
+  source_bucket TEXT NOT NULL DEFAULT '',     -- 数据来源桶（data_original/fail_data/upload/custom）
+  task_dir TEXT NOT NULL DEFAULT '',          -- 任务目录名（如 PRT-584_site_006_op11）
+  task_code TEXT NOT NULL DEFAULT '',         -- 提取的标准任务编号（如 PRT-584）
+  site_code TEXT NOT NULL DEFAULT '',         -- 提取的站点编号（如 site_006）
+  dir_operator_suffix TEXT NOT NULL DEFAULT '', -- 任务目录名末尾人员后缀（如 op11）
   operate_time TEXT NOT NULL DEFAULT '',      -- 本地操作时间（YYYY-MM-DD HH:MM:SS.mmm）
   operate_unix_ns INTEGER NOT NULL DEFAULT 0, -- 操作时间 Unix 纳秒时间戳
   operate_date TEXT NOT NULL DEFAULT '',      -- 操作日期（YYYY-MM-DD）
   operate_time_source TEXT NOT NULL DEFAULT '', -- 操作时间来源（folder_name/mcap_first_frame/mcap_global_start/qc_record/unknown）
-  operator_code TEXT NOT NULL DEFAULT '',     -- 最终归属采集人员编号（如 op01/未分配）
-  operator_source TEXT NOT NULL DEFAULT '',   -- 人员归属来源（disk_schedule/db_schedule/dir_suffix/unassigned）
+  operator_code TEXT NOT NULL DEFAULT '',     -- 最终归属采集人员编号（如 op11/未分配）
+  operator_source TEXT NOT NULL DEFAULT '',   -- 人员归属来源（disk_schedule/db_schedule/dir_suffix/meta_json/unassigned）
   matched_schedule_rule TEXT NOT NULL DEFAULT '', -- 命中的排班规则描述快照
   schedule_warning TEXT NOT NULL DEFAULT '',  -- 排班时间范围未覆盖告警提示
   scan_status TEXT NOT NULL DEFAULT '',       -- MCAP 扫描状态（ok/missing_fin/multi_fin/invalid_mcap/no_video_topic）
   scan_error TEXT NOT NULL DEFAULT '',        -- MCAP 扫描异常说明
-  fin_files_json TEXT NOT NULL DEFAULT '[]',  -- 目录内 FIN.mcap 文件名列表（JSON 数组）
   primary_fin_file TEXT NOT NULL DEFAULT '',  -- 主 FIN.mcap 文件名（用于缓存校验）
-  fin_file_size INTEGER NOT NULL DEFAULT 0,   -- FIN.mcap 文件总大小（字节）
+  fin_file_size INTEGER NOT NULL DEFAULT 0,   -- 主 FIN.mcap 文件字节数
   fin_mtime_ns INTEGER NOT NULL DEFAULT 0,    -- 主 FIN.mcap 修改时间（Unix 纳秒）
-  primary_topic TEXT NOT NULL DEFAULT '',     -- 主视频 Topic 名称
-  primary_duration_ns INTEGER NOT NULL DEFAULT 0, -- 主视频 Topic 精确时长（纳秒，人员统计唯一汇总口径）
+  primary_topic TEXT NOT NULL DEFAULT '',     -- 主视频 Topic 名称（仅上传直入库时为 upload_global）
+  primary_duration_ns INTEGER NOT NULL DEFAULT 0, -- 主统计时长（纳秒，人员统计唯一汇总口径）
   primary_frame_count INTEGER NOT NULL DEFAULT 0, -- 主视频 Topic 总帧数
   global_start_ns INTEGER NOT NULL DEFAULT 0, -- MCAP 全局消息最小时间戳（纳秒）
   global_end_ns INTEGER NOT NULL DEFAULT 0,   -- MCAP 全局消息最大时间戳（纳秒）
@@ -78,7 +88,7 @@ CREATE TABLE IF NOT EXISTS episodes (
   total_messages INTEGER NOT NULL DEFAULT 0,  -- MCAP 总消息数
   video_topic_count INTEGER NOT NULL DEFAULT 0, -- 识别到的视频 Topic 总数
   qc_status TEXT NOT NULL DEFAULT 'pending',  -- 质检状态（pass=合格/fail=不合格/pending=待质检）
-  qc_status_source TEXT NOT NULL DEFAULT '',  -- 质检状态判定来源（fail_dir+.qc_fail/.qc_fail/.qc_pass/qc_record/default_pending）
+  qc_status_source TEXT NOT NULL DEFAULT '',  -- 质检状态判定来源（fail_dir+.qc_fail/.qc_fail/.qc_pass/qc_record/upload_complete/default_pending）
   has_pass_marker INTEGER NOT NULL DEFAULT 0, -- 是否存在 .qc_pass（0/1）
   has_fail_marker INTEGER NOT NULL DEFAULT 0, -- 是否存在 .qc_fail（0/1）
   marker_warning TEXT NOT NULL DEFAULT '',    -- 标记文件异常告警（如非 0 字节）
@@ -103,13 +113,8 @@ CREATE TABLE IF NOT EXISTS episodes (
   qc_end_time_ns TEXT NOT NULL DEFAULT '',    -- qc_record 记录的采集结束纳秒
   qc_duration_seconds REAL NOT NULL DEFAULT 0, -- qc_record 记录的采集时长（秒）
   qc_timing_source TEXT NOT NULL DEFAULT '',  -- qc_record 时间来源（statistics/data-records 等）
-  qc_incomplete_fields_json TEXT NOT NULL DEFAULT '', -- qc_record 未填完整字段列表（JSON）
-  qc_selected_items_json TEXT NOT NULL DEFAULT '', -- qc_record 选定物品列表（JSON）
-  qc_record_raw TEXT NOT NULL DEFAULT '',     -- qc_record.json 原始文本
   meta_task_id TEXT NOT NULL DEFAULT '',      -- meta.json 中的任务 ID
   task_name TEXT NOT NULL DEFAULT '',         -- 任务名称
-  task_instruction TEXT NOT NULL DEFAULT '',  -- 任务操作指引说明
-  task_variation TEXT NOT NULL DEFAULT '',    -- 任务变体描述
   environment_id TEXT NOT NULL DEFAULT '',    -- 环境/工位编号
   scene_name TEXT NOT NULL DEFAULT '',        -- 场景名称
   meta_operator_id TEXT NOT NULL DEFAULT '',  -- meta.json 中的操作员 ID
@@ -124,21 +129,13 @@ CREATE TABLE IF NOT EXISTS episodes (
   city TEXT NOT NULL DEFAULT '',              -- 采集城市
   state_province TEXT NOT NULL DEFAULT '',    -- 采集省份
   country TEXT NOT NULL DEFAULT '',           -- 采集国家
-  collection_items_json TEXT NOT NULL DEFAULT '', -- meta.json 采集物品列表（JSON）
-  versions_json TEXT NOT NULL DEFAULT '',     -- meta.json 采集工具版本信息（JSON）
-  meta_json_raw TEXT NOT NULL DEFAULT '',     -- meta.json 原始文本
-  upload_status TEXT NOT NULL DEFAULT '',     -- .qc_upload.json 上传状态
+  upload_status TEXT NOT NULL DEFAULT '',     -- 上传状态（complete 等）
   upload_id TEXT NOT NULL DEFAULT '',         -- 云端上传任务 ID
   upload_prefix TEXT NOT NULL DEFAULT '',     -- OSS 对象存储路径前缀
   upload_completed_at TEXT NOT NULL DEFAULT '', -- 上传完成时间（ISO8601）
-  upload_final_file TEXT NOT NULL DEFAULT '', -- 上传回执校验的主 FIN 文件名
-  upload_final_size INTEGER NOT NULL DEFAULT 0, -- 上传回执校验的文件字节数
-  upload_record_sha256 TEXT NOT NULL DEFAULT '', -- 上传回执校验的 qc_record.json SHA256
-  upload_receipt_raw TEXT NOT NULL DEFAULT '', -- .qc_upload.json 原始文本
-  metadata_parse_error TEXT NOT NULL DEFAULT '', -- 质检或元数据 JSON 解析异常信息
-  last_scan_run_id INTEGER NOT NULL DEFAULT 0, -- 最近一次写入/更新的扫描批次 ID
-  first_seen_at TEXT NOT NULL,                -- 首次扫描入库时间（RFC3339）
-  last_seen_at TEXT NOT NULL                  -- 最近一次扫描更新时间（RFC3339）
+  last_scan_run_id INTEGER NOT NULL DEFAULT 0, -- 最近一次写入/更新的扫描批次 ID（上传入库为 0）
+  first_seen_at TEXT NOT NULL,                -- 首次入库时间（RFC3339）
+  last_seen_at TEXT NOT NULL                  -- 最近一次更新时间（RFC3339）
 );
 
 CREATE INDEX IF NOT EXISTS idx_episodes_operator ON episodes(operator_code);
@@ -148,9 +145,29 @@ CREATE INDEX IF NOT EXISTS idx_episodes_task_dir ON episodes(task_dir);
 CREATE INDEX IF NOT EXISTS idx_episodes_task_code ON episodes(task_code);
 CREATE INDEX IF NOT EXISTS idx_episodes_uploaded ON episodes(uploaded);
 
+-- 单条数据元数据原文附属表：剥离大 JSON 与长说明文本，保持主表紧凑高效
+CREATE TABLE IF NOT EXISTS episode_metadata (
+  episode_id TEXT PRIMARY KEY REFERENCES episodes(episode_id) ON DELETE CASCADE, -- 关联主表唯一标识
+  fin_files_json TEXT NOT NULL DEFAULT '[]',           -- 目录内 FIN.mcap 文件名列表（JSON 数组）
+  qc_incomplete_fields_json TEXT NOT NULL DEFAULT '',  -- qc_record 未填完整字段列表（JSON）
+  qc_selected_items_json TEXT NOT NULL DEFAULT '',     -- qc_record 选定物品列表（JSON）
+  qc_record_raw TEXT NOT NULL DEFAULT '',              -- qc_record.json 原始文本
+  task_instruction TEXT NOT NULL DEFAULT '',           -- 任务操作指引说明
+  task_variation TEXT NOT NULL DEFAULT '',             -- 任务变体描述
+  collection_items_json TEXT NOT NULL DEFAULT '',      -- meta.json 采集物品列表（JSON）
+  versions_json TEXT NOT NULL DEFAULT '',              -- meta.json 采集工具版本信息（JSON）
+  meta_json_raw TEXT NOT NULL DEFAULT '',              -- meta.json 原始文本
+  upload_final_file TEXT NOT NULL DEFAULT '',          -- 上传回执校验的主 FIN 文件名
+  upload_final_size INTEGER NOT NULL DEFAULT 0,        -- 上传回执校验的文件字节数
+  upload_record_sha256 TEXT NOT NULL DEFAULT '',       -- 上传回执校验的 qc_record.json SHA256
+  upload_receipt_raw TEXT NOT NULL DEFAULT '',         -- .qc_upload.json 原始文本
+  metadata_parse_error TEXT NOT NULL DEFAULT '',       -- 质检或元数据 JSON 解析异常信息
+  updated_at TEXT NOT NULL                             -- 最近更新时间（RFC3339）
+);
+
 -- 单条数据视频 Topic 明细表：记录每条数据内部所有视频通道的精确时长与帧数
 CREATE TABLE IF NOT EXISTS episode_video_topics (
-  episode_id TEXT NOT NULL,                   -- 所属数据唯一标识
+  episode_id TEXT NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE, -- 所属数据唯一标识
   topic TEXT NOT NULL,                        -- 视频 Topic 名称
   channel_id INTEGER NOT NULL DEFAULT 0,      -- MCAP 通道 ID
   schema_name TEXT NOT NULL DEFAULT '',       -- 消息 Schema 名称
@@ -176,6 +193,102 @@ CREATE TABLE IF NOT EXISTS episode_status_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_episode_status_logs_ep ON episode_status_logs(episode_id);
+
+-- 独立数据上传配置表：存储上传模块全局设置（单行表）
+CREATE TABLE IF NOT EXISTS upload_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),      -- 固定主键 1（确保全局仅一行配置）
+  api_url TEXT NOT NULL,                      -- 云端调度服务地址（如 http://8.141.26.175）
+  client_version TEXT NOT NULL DEFAULT '1.2.17', -- 上报云端的兼容客户端版本号
+  use_internal_endpoint INTEGER NOT NULL DEFAULT 0, -- 是否启用阿里云北京 OSS 内网（0/1）
+  concurrency INTEGER NOT NULL DEFAULT 4,     -- 同时上传的数据包并发数（1~6）
+  net_wait_minutes REAL NOT NULL DEFAULT 30,  -- 断网自动等待恢复上限（分钟）
+  updated_at TEXT NOT NULL                    -- 最近保存时间（RFC3339）
+);
+
+-- 上传账号会话与状态表：按账号存储登录凭据、未完成任务与云端 review 缓存
+CREATE TABLE IF NOT EXISTS upload_accounts (
+  user_id TEXT PRIMARY KEY,                   -- 云端用户唯一标识
+  username TEXT NOT NULL DEFAULT '',          -- 登录用户名
+  supplier TEXT NOT NULL DEFAULT '',          -- 所属供应商名称
+  supplier_abbr TEXT NOT NULL DEFAULT '',     -- 供应商 OSS 目录前缀（abbr）
+  is_active INTEGER NOT NULL DEFAULT 0,       -- 是否为当前设备活跃登录账号（0/1）
+  device_credential_encoded TEXT NOT NULL DEFAULT '', -- 编码后的设备 Token 与用户信息载荷
+  review_count INTEGER NOT NULL DEFAULT 0,    -- 累计提交质检计数
+  uploads_state_json TEXT NOT NULL DEFAULT '{}', -- 各条目上传任务状态映射（JSON）
+  pending_reviews_json TEXT NOT NULL DEFAULT '[]', -- 待同步云端的质检记录队列（JSON 数组）
+  reviews_cache_json TEXT NOT NULL DEFAULT '{}', -- 已确认云端 review 缓存映射（JSON）
+  review_sync_failures_json TEXT NOT NULL DEFAULT '{}', -- 质检同步异常记录映射（JSON）
+  statistics_json TEXT NOT NULL DEFAULT '',   -- 最近一次云端统计摘要（JSON）
+  updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
+);
+
+-- OSS 授权凭据缓存表：保存当前账号最近获取的 AK/SK/SecurityToken 与授权前缀
+CREATE TABLE IF NOT EXISTS upload_sts_credentials (
+  user_id TEXT PRIMARY KEY,                   -- 归属云端账号 ID
+  episode_id TEXT NOT NULL DEFAULT '',        -- 获取凭据对应的数据条目 ID（task/uuid）
+  authorized_at TEXT NOT NULL DEFAULT '',     -- 授权时间文本（YYYY-MM-DD HH:MM:SS）
+  upload_id TEXT NOT NULL DEFAULT '',         -- 授权返回的 uploadId
+  prefix TEXT NOT NULL DEFAULT '',            -- 授权允许写入的 OSS 目录前缀
+  bucket TEXT NOT NULL DEFAULT '',            -- 目标 OSS Bucket 名称
+  region TEXT NOT NULL DEFAULT '',            -- 目标 OSS Region
+  endpoint TEXT NOT NULL DEFAULT '',          -- 授权生效的 OSS Endpoint
+  access_key_id TEXT NOT NULL DEFAULT '',     -- 临时或子账号 AccessKeyId
+  access_key_secret TEXT NOT NULL DEFAULT '', -- 临时或子账号 AccessKeySecret
+  security_token TEXT NOT NULL DEFAULT '',    -- 可选 STS SecurityToken（子账号 AK 模式可为空）
+  updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
+);
+
+-- 上传任务与上传数据全量 JSON 表：留存每次授权与完成时的 meta/qc_record/manifest/receipt
+CREATE TABLE IF NOT EXISTS upload_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,       -- 自增主键
+  source_id TEXT NOT NULL DEFAULT '',         -- 归一化数据来源 ID（task/uuid）
+  episode_id TEXT NOT NULL,                   -- 单条数据唯一标识（uuid 文件夹名）
+  task_dir TEXT NOT NULL DEFAULT '',          -- 任务目录名
+  user_id TEXT NOT NULL DEFAULT '',           -- 执行上传的云端账号 ID
+  upload_id TEXT NOT NULL DEFAULT '',         -- 云端分配的 uploadId
+  review_id TEXT NOT NULL DEFAULT '',         -- 关联的云端 reviewId
+  bucket TEXT NOT NULL DEFAULT '',            -- 上传目标 Bucket
+  region TEXT NOT NULL DEFAULT '',            -- 上传目标 Region
+  endpoint TEXT NOT NULL DEFAULT '',          -- 上传实际使用的 Endpoint
+  prefix TEXT NOT NULL DEFAULT '',            -- OSS 目录前缀
+  status TEXT NOT NULL DEFAULT '',            -- 上传状态（authorized/uploading/completed/error）
+  resumed INTEGER NOT NULL DEFAULT 0,         -- 是否命中云端断点续传授权（0/1）
+  file_count INTEGER NOT NULL DEFAULT 0,      -- Manifest 包含文件总数
+  total_bytes INTEGER NOT NULL DEFAULT 0,     -- 本次上传数据总字节数
+  duration_seconds REAL NOT NULL DEFAULT 0,   -- 本次采集总时长（秒）
+  elapsed_ms INTEGER NOT NULL DEFAULT 0,      -- 实际传输耗时（毫秒）
+  meta_json TEXT NOT NULL DEFAULT '',         -- 上传校验时冻结的 meta.json 原文
+  qc_record_json TEXT NOT NULL DEFAULT '',    -- 上传校验时冻结的 qc_record.json 原文
+  manifest_json TEXT NOT NULL DEFAULT '',     -- 本次上传文件与 SHA-256 清单 JSON
+  receipt_json TEXT NOT NULL DEFAULT '',      -- 完成后生成的 .qc_upload.json 回执原文
+  error_message TEXT NOT NULL DEFAULT '',     -- 失败时的错误信息
+  started_at TEXT NOT NULL DEFAULT '',        -- 上传或授权开始时间（RFC3339）
+  completed_at TEXT NOT NULL DEFAULT '',      -- 上传完成时间（ISO8601）
+  updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_records_source_upload ON upload_records(source_id, upload_id);
+CREATE INDEX IF NOT EXISTS idx_upload_records_episode ON upload_records(episode_id);
+CREATE INDEX IF NOT EXISTS idx_upload_records_upload_id ON upload_records(upload_id);
+
+-- 元数据与两阶段事务备份表：替代本地 metadata-recovery 零散 JSON 文件
+CREATE TABLE IF NOT EXISTS upload_metadata_backups (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,       -- 自增主键
+  episode_id TEXT NOT NULL DEFAULT '',        -- 数据唯一标识
+  directory_hash TEXT NOT NULL,               -- 数据目录绝对路径 SHA-256
+  backup_kind TEXT NOT NULL,                  -- 备份类型（pending_save/before_qc/cloud_meta_recovery/cloud_quality_recovery）
+  status TEXT NOT NULL DEFAULT '',            -- 事务状态（pending/committed/rolled_back/saved）
+  review_id TEXT NOT NULL DEFAULT '',         -- 关联的云端 reviewId
+  before_meta_json TEXT NOT NULL DEFAULT '',  -- 修改前 meta.json 原始文本
+  before_qc_json TEXT NOT NULL DEFAULT '',    -- 修改前 qc_record.json 原始文本
+  after_meta_json TEXT NOT NULL DEFAULT '',   -- 修改后 meta.json 文本
+  after_qc_json TEXT NOT NULL DEFAULT '',     -- 修改后 qc_record.json 文本
+  audit_json TEXT NOT NULL DEFAULT '',        -- 恢复审计与变更字段说明 JSON
+  created_at TEXT NOT NULL,                   -- 创建时间（RFC3339）
+  updated_at TEXT NOT NULL                    -- 更新时间（RFC3339）
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_meta_backups_dir_kind ON upload_metadata_backups(directory_hash, backup_kind);
 `
 
 // Store 封装 SQLite 数据库连接及人员时长统计持久化操作
@@ -463,15 +576,22 @@ type EpisodeDetailResponse struct {
 	VideoTopics            []VideoTopicDetail      `json:"videoTopics"`            // 全部视频 Topic 明细
 }
 
-// Open 打开或创建 SQLite 数据库并初始化全部表结构与索引
+// Open 打开或创建 SQLite 数据库；若发现旧版非 v2 表结构则自动备份为 .bak.<timestamp> 后按 v2 重建
 func Open(dbPath string) (*Store, error) {
-	cleanPath := filepath.Clean(strings.TrimSpace(dbPath))
-	if cleanPath == "" || cleanPath == "." {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == "." {
 		return nil, fmt.Errorf("数据库路径不能为空")
 	}
-	if dir := filepath.Dir(cleanPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("创建数据库目录失败: %w", err)
+	cleanPath := trimmed
+	if trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:") {
+		cleanPath = filepath.Clean(trimmed)
+		if dir := filepath.Dir(cleanPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("创建数据库目录失败: %w", err)
+			}
+		}
+		if err := backupLegacyDatabaseIfNeeded(cleanPath); err != nil {
+			return nil, err
 		}
 	}
 
@@ -498,43 +618,59 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("初始化数据库表结构失败: %w", err)
 	}
-	if err := ensureEpisodeColumns(db); err != nil {
+	now := time.Now().Format(time.RFC3339)
+	if _, err := db.Exec(`
+		INSERT INTO schema_meta (key, value, updated_at)
+		VALUES ('schema_version', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, CurrentSchemaVersion, now); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("升级数据库表结构失败: %w", err)
+		return nil, fmt.Errorf("写入数据库 Schema 版本失败: %w", err)
 	}
 
 	return &Store{db: db, dbPath: cleanPath}, nil
 }
 
-// ensureEpisodeColumns 幂等补齐已有数据库中可能缺失的新列
-func ensureEpisodeColumns(db *sql.DB) error {
-	rows, err := db.Query("PRAGMA table_info(episodes)")
-	if err != nil {
-		return err
+// backupLegacyDatabaseIfNeeded 检查已有数据库文件是否为当前 v2 Schema；若为旧版且含历史表则备份后重建
+func backupLegacyDatabaseIfNeeded(cleanPath string) error {
+	info, err := os.Stat(cleanPath)
+	if err != nil || info.Size() == 0 {
+		return nil
 	}
-	defer rows.Close()
 
-	hasScheduleWarning := false
-	for rows.Next() {
-		var cid, notNull, pk int
-		var name, colType string
-		var dflt sql.NullString
-		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
-			return scanErr
-		}
-		if name == "schedule_warning" {
-			hasScheduleWarning = true
-		}
+	probeDB, err := sql.Open("sqlite", cleanPath)
+	if err != nil {
+		return fmt.Errorf("探查已有数据库失败: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	var existingTables int
+	_ = probeDB.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&existingTables)
+	var ver string
+	verErr := probeDB.QueryRow(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).Scan(&ver)
+	_ = probeDB.Close()
+
+	if existingTables == 0 || (verErr == nil && ver == CurrentSchemaVersion) {
+		return nil
 	}
-	if !hasScheduleWarning {
-		if _, execErr := db.Exec(`ALTER TABLE episodes ADD COLUMN schedule_warning TEXT NOT NULL DEFAULT ''`); execErr != nil {
-			return execErr
-		}
+
+	bakPath := fmt.Sprintf("%s.bak.%s", cleanPath, time.Now().Format("20060102_150405"))
+	if _, err := os.Stat(bakPath); err == nil {
+		bakPath = fmt.Sprintf("%s.bak.%s_%d", cleanPath, time.Now().Format("20060102_150405"), time.Now().Nanosecond())
 	}
+	if err := os.Rename(cleanPath, bakPath); err != nil {
+		return fmt.Errorf("备份旧版数据库失败（%s -> %s）: %w", cleanPath, bakPath, err)
+	}
+	_ = os.Remove(cleanPath + "-wal")
+	_ = os.Remove(cleanPath + "-shm")
+	log.Printf("检测到旧版 SQLite 表结构，已自动备份至 %s 并按 v%s Schema 重建", bakPath, CurrentSchemaVersion)
 	return nil
+}
+
+// DB 返回底层只读/测试用 SQLite 连接句柄
+func (s *Store) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
 }
 
 // Close 关闭底层 SQLite 连接

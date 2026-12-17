@@ -178,26 +178,27 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 
 	err := s.db.QueryRow(`
 		SELECT
-			episode_id, relative_path, source_bucket, task_dir, task_code, task_name,
-			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded,
-			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at,
-			site_code, dir_operator_suffix, operate_unix_ns, operate_time_source, matched_schedule_rule,
-			scan_error, fin_files_json, primary_fin_file, fin_mtime_ns,
-			global_start_ns, global_end_ns, global_duration_ns, total_messages, video_topic_count,
-			qc_status_source, has_pass_marker, has_fail_marker, marker_warning,
-			has_qc_record, has_meta_json, has_meta_before_qc, has_metadata_yaml, has_upload_receipt,
-			inspector_id, inspector_supplier, collector_id, collector_username, collector_supplier,
-			inspection_started_at, inspection_updated_at, inspection_ended_at,
-			qc_start_time_unix, qc_end_time_unix, qc_start_time_ns, qc_end_time_ns,
-			qc_duration_seconds, qc_timing_source, qc_incomplete_fields_json, qc_selected_items_json,
-			meta_task_id, task_instruction, task_variation, environment_id, scene_name,
-			meta_operator_id, source_recording_id, device_sn, robot_id, robot_model, device_kit_id,
-			software_baseline, sop_version, task_list_version, city, state_province, country,
-			collection_items_json, versions_json,
-			upload_status, upload_id, upload_prefix, upload_completed_at, upload_final_file, upload_final_size, upload_record_sha256,
-			metadata_parse_error, first_seen_at, qc_record_raw, meta_json_raw, upload_receipt_raw
-		FROM episodes
-		WHERE episode_id = ?
+			e.episode_id, e.relative_path, e.source_bucket, e.task_dir, e.task_code, e.task_name,
+			e.operate_time, e.operate_date, e.operator_code, e.operator_source, e.scan_status, e.qc_status, e.uploaded,
+			e.primary_topic, e.primary_duration_ns, e.primary_frame_count, e.fin_file_size, e.inspector_username, e.schedule_warning, e.last_seen_at,
+			e.site_code, e.dir_operator_suffix, e.operate_unix_ns, e.operate_time_source, e.matched_schedule_rule,
+			e.scan_error, COALESCE(m.fin_files_json, '[]'), e.primary_fin_file, e.fin_mtime_ns,
+			e.global_start_ns, e.global_end_ns, e.global_duration_ns, e.total_messages, e.video_topic_count,
+			e.qc_status_source, e.has_pass_marker, e.has_fail_marker, e.marker_warning,
+			e.has_qc_record, e.has_meta_json, e.has_meta_before_qc, e.has_metadata_yaml, e.has_upload_receipt,
+			e.inspector_id, e.inspector_supplier, e.collector_id, e.collector_username, e.collector_supplier,
+			e.inspection_started_at, e.inspection_updated_at, e.inspection_ended_at,
+			e.qc_start_time_unix, e.qc_end_time_unix, e.qc_start_time_ns, e.qc_end_time_ns,
+			e.qc_duration_seconds, e.qc_timing_source, COALESCE(m.qc_incomplete_fields_json, ''), COALESCE(m.qc_selected_items_json, ''),
+			e.meta_task_id, COALESCE(m.task_instruction, ''), COALESCE(m.task_variation, ''), e.environment_id, e.scene_name,
+			e.meta_operator_id, e.source_recording_id, e.device_sn, e.robot_id, e.robot_model, e.device_kit_id,
+			e.software_baseline, e.sop_version, e.task_list_version, e.city, e.state_province, e.country,
+			COALESCE(m.collection_items_json, ''), COALESCE(m.versions_json, ''),
+			e.upload_status, e.upload_id, e.upload_prefix, e.upload_completed_at, COALESCE(m.upload_final_file, ''), COALESCE(m.upload_final_size, 0), COALESCE(m.upload_record_sha256, ''),
+			COALESCE(m.metadata_parse_error, ''), e.first_seen_at, COALESCE(m.qc_record_raw, ''), COALESCE(m.meta_json_raw, ''), COALESCE(m.upload_receipt_raw, '')
+		FROM episodes e
+		LEFT JOIN episode_metadata m ON m.episode_id = e.episode_id
+		WHERE e.episode_id = ?
 	`, episodeID).Scan(
 		&d.EpisodeID, &d.RelativePath, &d.SourceBucket, &d.TaskDir, &d.TaskCode, &d.TaskName,
 		&d.OperateTime, &d.OperateDate, &d.OperatorCode, &d.OperatorSource, &d.ScanStatus, &d.QCStatus, &uploadedInt,

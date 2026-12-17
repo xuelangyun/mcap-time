@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"mcap-time/internal/statsdb"
 )
 
 func buildMinimalMCAPWithStats(t *testing.T, startNS, endNS uint64) string {
@@ -126,5 +128,58 @@ func TestRestoreCloudMetadataAndQuality(t *testing.T) {
 	st, err := ReadEpisodeStatus(dir, "pending")
 	if err != nil || st != "pass" {
 		t.Fatalf("恢复后质检标记异常: st=%s err=%v", st, err)
+	}
+}
+
+func TestRecoveryMetadataWithSQLiteStore(t *testing.T) {
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "rec.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	stateDir := t.TempDir()
+	recRoot := ""
+	epDir := filepath.Join(t.TempDir(), "PRT-584_site_006_op11", "20261216_090552_324_ep2")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origMeta := []byte(`{"episode-uuid":"20261216_090552_324_ep2","operator-id":"op11"}`)
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), origMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"episode_uuid":"20261216_090552_324_ep2","status":"pending"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcMCAP := buildMinimalMCAPWithStats(t, 1765245338_000000000, 1765245358_000000000)
+
+	_, err = SaveAutoAcceptMetadata(SaveAutoAcceptMetadataRequest{
+		Store:        store,
+		RecoveryRoot: recRoot,
+		Row: EpisodeRow{
+			ID:        "PRT-584_site_006_op11/20261216_090552_324_ep2",
+			Task:      "PRT-584_site_006_op11",
+			UUID:      "20261216_090552_324_ep2",
+			Directory: epDir,
+			File:      srcMCAP,
+		},
+		Task:       CloudTask{ID: "PRT-584", Name: "桌面清理"},
+		EnvID:      "site_006",
+		OperatorID: "op11",
+		User:       CloudUser{ID: "u1", Username: "inspector1"},
+		Timing:     RecordingTiming{StartTimeNs: "1765245338000000000", EndTimeNs: "1765245358000000000", DurationSeconds: 20, Source: "statistics"},
+	})
+	if err != nil {
+		t.Fatalf("SaveAutoAcceptMetadata(Store) 失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "metadata-recovery")); !os.IsNotExist(err) {
+		t.Fatalf("启用 SQLite 后不应生成 metadata-recovery 目录")
+	}
+	if hasOrig, err := store.HasOriginalMetaBackup(directorySHA256(epDir)); err != nil || !hasOrig {
+		t.Fatalf("未将原 before_qc 备份写入 upload_metadata_backups: hasOrig=%v err=%v", hasOrig, err)
+	}
+	var totalBackups int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM upload_metadata_backups`).Scan(&totalBackups); err != nil || totalBackups < 2 {
+		t.Fatalf("期望至少存在 before_qc 与 pending_save 两条备份记录，实际 %d (err=%v)", totalBackups, err)
 	}
 }

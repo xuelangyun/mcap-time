@@ -3,9 +3,12 @@ package statsdb
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
+	"strings"
 	"time"
 
 	"mcap-time/internal/mcap"
+	"mcap-time/internal/qcmeta"
 )
 
 // LookupMcapCache 按 episode_id 及主 FIN.mcap 文件特征查询可复用的已解析结果
@@ -129,7 +132,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			episode_id, relative_path, source_bucket, task_dir, task_code, site_code, dir_operator_suffix,
 			operate_time, operate_unix_ns, operate_date, operate_time_source,
 			operator_code, operator_source, matched_schedule_rule, schedule_warning,
-			scan_status, scan_error, fin_files_json, primary_fin_file, fin_file_size, fin_mtime_ns,
+			scan_status, scan_error, primary_fin_file, fin_file_size, fin_mtime_ns,
 			primary_topic, primary_duration_ns, primary_frame_count,
 			global_start_ns, global_end_ns, global_duration_ns, total_messages, video_topic_count,
 			qc_status, qc_status_source, has_pass_marker, has_fail_marker, marker_warning,
@@ -138,18 +141,17 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			collector_id, collector_username, collector_supplier,
 			inspection_started_at, inspection_updated_at, inspection_ended_at,
 			qc_start_time_unix, qc_end_time_unix, qc_start_time_ns, qc_end_time_ns,
-			qc_duration_seconds, qc_timing_source, qc_incomplete_fields_json, qc_selected_items_json, qc_record_raw,
-			meta_task_id, task_name, task_instruction, task_variation, environment_id, scene_name,
+			qc_duration_seconds, qc_timing_source,
+			meta_task_id, task_name, environment_id, scene_name,
 			meta_operator_id, source_recording_id, device_sn, robot_id, robot_model, device_kit_id,
 			software_baseline, sop_version, task_list_version, city, state_province, country,
-			collection_items_json, versions_json, meta_json_raw,
-			upload_status, upload_id, upload_prefix, upload_completed_at, upload_final_file, upload_final_size, upload_record_sha256, upload_receipt_raw,
-			metadata_parse_error, last_scan_run_id, first_seen_at, last_seen_at
+			upload_status, upload_id, upload_prefix, upload_completed_at,
+			last_scan_run_id, first_seen_at, last_seen_at
 		) VALUES (
 			?, ?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?, ?, ?, ?,
+			?, ?, ?, ?, ?,
 			?, ?, ?,
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?,
@@ -158,13 +160,12 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			?, ?, ?,
 			?, ?, ?,
 			?, ?, ?, ?,
-			?, ?, ?, ?, ?,
+			?, ?,
+			?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
-			?, ?, ?, ?, ?, ?,
-			?, ?, ?,
-			?, ?, ?, ?, ?, ?, ?, ?,
-			?, ?, ?, ?
+			?, ?, ?, ?,
+			?, ?, ?
 		)
 		ON CONFLICT(episode_id) DO UPDATE SET
 			relative_path = excluded.relative_path,
@@ -183,7 +184,6 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			schedule_warning = excluded.schedule_warning,
 			scan_status = excluded.scan_status,
 			scan_error = excluded.scan_error,
-			fin_files_json = excluded.fin_files_json,
 			primary_fin_file = excluded.primary_fin_file,
 			fin_file_size = excluded.fin_file_size,
 			fin_mtime_ns = excluded.fin_mtime_ns,
@@ -221,13 +221,8 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			qc_end_time_ns = excluded.qc_end_time_ns,
 			qc_duration_seconds = excluded.qc_duration_seconds,
 			qc_timing_source = excluded.qc_timing_source,
-			qc_incomplete_fields_json = excluded.qc_incomplete_fields_json,
-			qc_selected_items_json = excluded.qc_selected_items_json,
-			qc_record_raw = excluded.qc_record_raw,
 			meta_task_id = excluded.meta_task_id,
 			task_name = excluded.task_name,
-			task_instruction = excluded.task_instruction,
-			task_variation = excluded.task_variation,
 			environment_id = excluded.environment_id,
 			scene_name = excluded.scene_name,
 			meta_operator_id = excluded.meta_operator_id,
@@ -242,18 +237,10 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			city = excluded.city,
 			state_province = excluded.state_province,
 			country = excluded.country,
-			collection_items_json = excluded.collection_items_json,
-			versions_json = excluded.versions_json,
-			meta_json_raw = excluded.meta_json_raw,
 			upload_status = excluded.upload_status,
 			upload_id = excluded.upload_id,
 			upload_prefix = excluded.upload_prefix,
 			upload_completed_at = excluded.upload_completed_at,
-			upload_final_file = excluded.upload_final_file,
-			upload_final_size = excluded.upload_final_size,
-			upload_record_sha256 = excluded.upload_record_sha256,
-			upload_receipt_raw = excluded.upload_receipt_raw,
-			metadata_parse_error = excluded.metadata_parse_error,
 			last_scan_run_id = excluded.last_scan_run_id,
 			last_seen_at = excluded.last_seen_at
 	`)
@@ -261,6 +248,35 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 		return summary, err
 	}
 	defer upsertEpisodeStmt.Close()
+
+	upsertMetaStmt, err := tx.Prepare(`
+		INSERT INTO episode_metadata (
+			episode_id, fin_files_json, qc_incomplete_fields_json, qc_selected_items_json, qc_record_raw,
+			task_instruction, task_variation, collection_items_json, versions_json, meta_json_raw,
+			upload_final_file, upload_final_size, upload_record_sha256, upload_receipt_raw,
+			metadata_parse_error, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(episode_id) DO UPDATE SET
+			fin_files_json = excluded.fin_files_json,
+			qc_incomplete_fields_json = excluded.qc_incomplete_fields_json,
+			qc_selected_items_json = excluded.qc_selected_items_json,
+			qc_record_raw = excluded.qc_record_raw,
+			task_instruction = excluded.task_instruction,
+			task_variation = excluded.task_variation,
+			collection_items_json = excluded.collection_items_json,
+			versions_json = excluded.versions_json,
+			meta_json_raw = excluded.meta_json_raw,
+			upload_final_file = excluded.upload_final_file,
+			upload_final_size = excluded.upload_final_size,
+			upload_record_sha256 = excluded.upload_record_sha256,
+			upload_receipt_raw = excluded.upload_receipt_raw,
+			metadata_parse_error = excluded.metadata_parse_error,
+			updated_at = excluded.updated_at
+	`)
+	if err != nil {
+		return summary, err
+	}
+	defer upsertMetaStmt.Close()
 
 	deleteTopicsStmt, err := tx.Prepare(`DELETE FROM episode_video_topics WHERE episode_id = ?`)
 	if err != nil {
@@ -320,7 +336,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			ep.EpisodeID, ep.RelativePath, ep.SourceBucket, ep.TaskDir, ep.TaskCode, ep.SiteCode, ep.DirOperatorSuffix,
 			ep.OperateTime, ep.OperateUnixNS, ep.OperateDate, ep.OperateTimeSource,
 			ep.OperatorCode, ep.OperatorSource, ep.MatchedScheduleRule, ep.ScheduleWarning,
-			ep.ScanStatus, ep.ScanError, string(finJSONBytes), ep.PrimaryFinFile, ep.FinFileSize, ep.FinMtimeNS,
+			ep.ScanStatus, ep.ScanError, ep.PrimaryFinFile, ep.FinFileSize, ep.FinMtimeNS,
 			ep.PrimaryTopic, int64(ep.PrimaryDurationNS), int64(ep.PrimaryFrameCount),
 			int64(ep.GlobalStartNS), int64(ep.GlobalEndNS), int64(ep.GlobalDurationNS), int64(ep.TotalMessages), len(ep.VideoTopics),
 			ep.QC.QCStatus, ep.QC.QCStatusSource, boolToInt(ep.QC.HasPassMarker), boolToInt(ep.QC.HasFailMarker), ep.QC.MarkerWarning,
@@ -329,13 +345,21 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			ep.QC.CollectorID, ep.QC.CollectorUsername, ep.QC.CollectorSupplier,
 			ep.QC.InspectionStartedAt, ep.QC.InspectionUpdatedAt, ep.QC.InspectionEndedAt,
 			ep.QC.QCStartTimeUnix, ep.QC.QCEndTimeUnix, ep.QC.QCStartTimeNS, ep.QC.QCEndTimeNS,
-			ep.QC.QCDurationSeconds, ep.QC.QCTimingSource, ep.QC.QCIncompleteFieldsJSON, ep.QC.QCSelectedItemsJSON, ep.QC.QCRecordRaw,
-			ep.QC.TaskID, ep.QC.TaskName, ep.QC.TaskInstruction, ep.QC.TaskVariation, ep.QC.EnvironmentID, ep.QC.SceneName,
+			ep.QC.QCDurationSeconds, ep.QC.QCTimingSource,
+			ep.QC.TaskID, ep.QC.TaskName, ep.QC.EnvironmentID, ep.QC.SceneName,
 			ep.QC.MetaOperatorID, ep.QC.SourceRecordingID, ep.QC.DeviceSN, ep.QC.RobotID, ep.QC.RobotModel, ep.QC.DeviceKitID,
 			ep.QC.SoftwareBaseline, ep.QC.SOPVersion, ep.QC.TaskListVersion, ep.QC.City, ep.QC.StateProvince, ep.QC.Country,
-			ep.QC.CollectionItemsJSON, ep.QC.VersionsJSON, ep.QC.MetaJSONRaw,
-			ep.QC.UploadStatus, ep.QC.UploadID, ep.QC.UploadPrefix, ep.QC.UploadCompletedAt, ep.QC.UploadFinalFile, ep.QC.UploadFinalSize, ep.QC.UploadRecordSHA256, ep.QC.UploadReceiptRaw,
-			ep.QC.MetadataParseError, runID, firstSeen, now,
+			ep.QC.UploadStatus, ep.QC.UploadID, ep.QC.UploadPrefix, ep.QC.UploadCompletedAt,
+			runID, firstSeen, now,
+		); err != nil {
+			return summary, err
+		}
+
+		if _, err := upsertMetaStmt.Exec(
+			ep.EpisodeID, string(finJSONBytes), ep.QC.QCIncompleteFieldsJSON, ep.QC.QCSelectedItemsJSON, ep.QC.QCRecordRaw,
+			ep.QC.TaskInstruction, ep.QC.TaskVariation, ep.QC.CollectionItemsJSON, ep.QC.VersionsJSON, ep.QC.MetaJSONRaw,
+			ep.QC.UploadFinalFile, ep.QC.UploadFinalSize, ep.QC.UploadRecordSHA256, ep.QC.UploadReceiptRaw,
+			ep.QC.MetadataParseError, now,
 		); err != nil {
 			return summary, err
 		}
@@ -382,13 +406,19 @@ type UploadReceiptUpdate struct {
 	UploadReceiptRaw   string // .qc_upload.json 原始 JSON 文本
 }
 
-// MarkEpisodeUploaded 当 SQLite 中已存在对应 episode_id 时同步更新其上传回执字段
+// MarkEpisodeUploaded 当 SQLite 中已存在对应 episode_id 时同步更新其上传回执字段（不新增未扫描记录）
 func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 	if s == nil || s.db == nil || req.EpisodeID == "" {
 		return nil
 	}
 	now := time.Now().Format(time.RFC3339)
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`
 		UPDATE episodes
 		SET has_upload_receipt = 1,
 		    uploaded = 1,
@@ -396,23 +426,394 @@ func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 		    upload_id = ?,
 		    upload_prefix = ?,
 		    upload_completed_at = ?,
-		    upload_final_file = ?,
-		    upload_final_size = ?,
-		    upload_record_sha256 = ?,
-		    upload_receipt_raw = ?,
 		    last_seen_at = ?
 		WHERE episode_id = ?
-	`,
-		req.UploadStatus,
-		req.UploadID,
-		req.UploadPrefix,
-		req.UploadCompletedAt,
-		req.UploadFinalFile,
-		req.UploadFinalSize,
-		req.UploadRecordSHA256,
-		req.UploadReceiptRaw,
+	`, req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, req.EpisodeID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := tx.Exec(`
+			INSERT INTO episode_metadata (
+				episode_id, upload_final_file, upload_final_size, upload_record_sha256, upload_receipt_raw, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(episode_id) DO UPDATE SET
+				upload_final_file = excluded.upload_final_file,
+				upload_final_size = excluded.upload_final_size,
+				upload_record_sha256 = excluded.upload_record_sha256,
+				upload_receipt_raw = excluded.upload_receipt_raw,
+				updated_at = excluded.updated_at
+		`, req.EpisodeID, req.UploadFinalFile, req.UploadFinalSize, req.UploadRecordSHA256, req.UploadReceiptRaw, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UploadedEpisodeIngestRequest 描述「本次实际上传完成」直接计入人员时长统计的具名参数
+type UploadedEpisodeIngestRequest struct {
+	EpisodeID          string // 单条数据文件夹名（唯一主键）
+	RelativePath       string // 不含盘符的正斜杠相对路径
+	SourceBucket       string // 数据来源桶（data_original/upload）
+	TaskDir            string // 任务目录名（如 PRT-584_site_006_op11）
+	PrimaryFinFile     string // 主 FIN.mcap 文件名
+	FinFileSize        int64  // 主 FIN.mcap 大小（字节）
+	FinMtimeNS         int64  // 主 FIN.mcap 修改时间（Unix 纳秒）
+	GlobalStartNS      uint64 // FIN.mcap 起始时间戳（纳秒）
+	GlobalEndNS        uint64 // FIN.mcap 结束时间戳（纳秒）
+	GlobalDurationNS   uint64 // FIN.mcap 全局时长（纳秒）
+	UploadStatus       string // 上传状态（complete）
+	UploadID           string // 云端 uploadId
+	UploadPrefix       string // OSS 对象前缀
+	UploadCompletedAt  string // 上传完成时间（ISO8601）
+	UploadFinalFile    string // 回执校验的主 FIN 文件名
+	UploadFinalSize    int64  // 回执校验的文件大小（字节）
+	UploadRecordSHA256 string // 回执校验的 qc_record.json SHA-256
+	UploadReceiptRaw   string // .qc_upload.json 原文
+	MetaJSONRaw        string // meta.json 原文
+	QCRecordRaw        string // qc_record.json 原文
+	FinFilesJSON       string // FIN.mcap 文件名数组 JSON
+}
+
+// UpsertUploadedEpisode 将本次实际上传完成的数据计入人员时长统计（已有扫描记录仅刷新上传与质检状态，保留原主视频时长与排班人员）
+func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
+	if s == nil || s.db == nil || strings.TrimSpace(req.EpisodeID) == "" {
+		return nil
+	}
+	now := time.Now().Format(time.RFC3339)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID string
+	err = tx.QueryRow(`SELECT episode_id FROM episodes WHERE episode_id = ?`, req.EpisodeID).Scan(&existingID)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	exists := err == nil
+
+	if exists {
+		if _, err := tx.Exec(`
+			UPDATE episodes
+			SET qc_status = 'pass',
+			    qc_status_source = 'upload_complete',
+			    has_pass_marker = 1,
+			    has_fail_marker = 0,
+			    has_qc_record = CASE WHEN ? <> '' THEN 1 ELSE has_qc_record END,
+			    has_meta_json = CASE WHEN ? <> '' THEN 1 ELSE has_meta_json END,
+			    has_upload_receipt = 1,
+			    uploaded = 1,
+			    upload_status = ?,
+			    upload_id = ?,
+			    upload_prefix = ?,
+			    upload_completed_at = ?,
+			    last_seen_at = ?
+			WHERE episode_id = ?
+		`, strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),
+			req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, req.EpisodeID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO episode_metadata (
+				episode_id, fin_files_json, qc_record_raw, meta_json_raw,
+				upload_final_file, upload_final_size, upload_record_sha256, upload_receipt_raw, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(episode_id) DO UPDATE SET
+				fin_files_json = COALESCE(NULLIF(excluded.fin_files_json, ''), episode_metadata.fin_files_json),
+				qc_record_raw = COALESCE(NULLIF(excluded.qc_record_raw, ''), episode_metadata.qc_record_raw),
+				meta_json_raw = COALESCE(NULLIF(excluded.meta_json_raw, ''), episode_metadata.meta_json_raw),
+				upload_final_file = excluded.upload_final_file,
+				upload_final_size = excluded.upload_final_size,
+				upload_record_sha256 = excluded.upload_record_sha256,
+				upload_receipt_raw = excluded.upload_receipt_raw,
+				updated_at = excluded.updated_at
+		`, req.EpisodeID, nonEmptyJSON(req.FinFilesJSON, "[]"), req.QCRecordRaw, req.MetaJSONRaw,
+			req.UploadFinalFile, req.UploadFinalSize, req.UploadRecordSHA256, req.UploadReceiptRaw, now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	// 新条目（此前未通过目录扫描入库）：零额外磁盘 I/O，直接以 FIN.mcap 全局时长与目录后缀/meta 入库
+	taskInfo := qcmeta.ParseTaskDir(req.TaskDir)
+	parsedMeta := parseUploadedMetaSummary(req.MetaJSONRaw)
+	parsedQC := parseUploadedQCSummary(req.QCRecordRaw)
+
+	taskCode := taskInfo.TaskCode
+	if taskCode == "" {
+		taskCode = parsedMeta.TaskID
+	}
+	if taskCode == "" {
+		taskCode = parsedQC.TaskID
+	}
+
+	operatorCode := taskInfo.OperatorSuffix
+	operatorSource := "dir_suffix"
+	if operatorCode == "" {
+		if parsedMeta.OperatorID != "" {
+			operatorCode = parsedMeta.OperatorID
+			operatorSource = "meta_json"
+		} else {
+			operatorCode = "未分配"
+			operatorSource = "unassigned"
+		}
+	}
+
+	opTime := qcmeta.ParseOperateTime(req.EpisodeID, 0, req.GlobalStartNS, parsedQC.StartTimeNS)
+	bucket := strings.TrimSpace(req.SourceBucket)
+	if bucket == "" {
+		bucket = "upload"
+	}
+	finFilesJSON := strings.TrimSpace(req.FinFilesJSON)
+	if finFilesJSON == "" && req.PrimaryFinFile != "" {
+		b, _ := json.Marshal([]string{req.PrimaryFinFile})
+		finFilesJSON = string(b)
+	} else if finFilesJSON == "" {
+		finFilesJSON = "[]"
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO episodes (
+			episode_id, relative_path, source_bucket, task_dir, task_code, site_code, dir_operator_suffix,
+			operate_time, operate_unix_ns, operate_date, operate_time_source,
+			operator_code, operator_source, matched_schedule_rule, schedule_warning,
+			scan_status, scan_error, primary_fin_file, fin_file_size, fin_mtime_ns,
+			primary_topic, primary_duration_ns, primary_frame_count,
+			global_start_ns, global_end_ns, global_duration_ns, total_messages, video_topic_count,
+			qc_status, qc_status_source, has_pass_marker, has_fail_marker, marker_warning,
+			has_qc_record, has_meta_json, has_meta_before_qc, has_metadata_yaml, has_upload_receipt, uploaded,
+			inspector_id, inspector_username, inspector_supplier,
+			collector_id, collector_username, collector_supplier,
+			inspection_started_at, inspection_updated_at, inspection_ended_at,
+			qc_start_time_unix, qc_end_time_unix, qc_start_time_ns, qc_end_time_ns,
+			qc_duration_seconds, qc_timing_source,
+			meta_task_id, task_name, environment_id, scene_name,
+			meta_operator_id, source_recording_id, device_sn, robot_id, robot_model, device_kit_id,
+			software_baseline, sop_version, task_list_version, city, state_province, country,
+			upload_status, upload_id, upload_prefix, upload_completed_at,
+			last_scan_run_id, first_seen_at, last_seen_at
+		) VALUES (
+			?, ?, ?, ?, ?, ?, ?,
+			?, ?, ?, ?,
+			?, ?, '', '',
+			'ok', '', ?, ?, ?,
+			'upload_global', ?, 0,
+			?, ?, ?, 0, 0,
+			'pass', 'upload_complete', 1, 0, '',
+			?, ?, 0, 0, 1, 1,
+			?, ?, ?,
+			?, ?, ?,
+			?, ?, ?,
+			?, ?, ?, ?,
+			?, ?,
+			?, ?, ?, ?,
+			?, ?, ?, ?, ?, ?,
+			?, ?, ?, ?, ?, ?,
+			?, ?, ?, ?,
+			0, ?, ?
+		)
+	`, req.EpisodeID, req.RelativePath, bucket, req.TaskDir, taskCode, taskInfo.SiteCode, taskInfo.OperatorSuffix,
+		opTime.OperateTime, opTime.OperateUnixNS, opTime.OperateDate, opTime.TimeSource,
+		operatorCode, operatorSource,
+		req.PrimaryFinFile, req.FinFileSize, req.FinMtimeNS,
+		int64(req.GlobalDurationNS),
+		int64(req.GlobalStartNS), int64(req.GlobalEndNS), int64(req.GlobalDurationNS),
+		boolToInt(strings.TrimSpace(req.QCRecordRaw) != ""), boolToInt(strings.TrimSpace(req.MetaJSONRaw) != ""),
+		parsedQC.InspectorID, parsedQC.InspectorUsername, parsedQC.InspectorSupplier,
+		parsedQC.CollectorID, parsedQC.CollectorUsername, parsedQC.CollectorSupplier,
+		parsedQC.InspectionStartedAt, parsedQC.InspectionUpdatedAt, parsedQC.InspectionEndedAt,
+		parsedQC.StartTimeUnix, parsedQC.EndTimeUnix, parsedQC.StartTimeNS, parsedQC.EndTimeNS,
+		parsedQC.DurationSeconds, parsedQC.TimingSource,
+		parsedMeta.TaskID, parsedMeta.TaskName, parsedMeta.EnvironmentID, parsedMeta.SceneName,
+		parsedMeta.OperatorID, parsedMeta.SourceRecordingID, parsedMeta.DeviceSN, parsedMeta.RobotID, parsedMeta.RobotModel, parsedMeta.DeviceKitID,
+		parsedMeta.SoftwareBaseline, parsedMeta.SOPVersion, parsedMeta.TaskListVersion, parsedMeta.City, parsedMeta.StateProvince, parsedMeta.Country,
+		req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt,
+		now, now,
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO episode_metadata (
+			episode_id, fin_files_json, qc_incomplete_fields_json, qc_selected_items_json, qc_record_raw,
+			task_instruction, task_variation, collection_items_json, versions_json, meta_json_raw,
+			upload_final_file, upload_final_size, upload_record_sha256, upload_receipt_raw,
+			metadata_parse_error, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+	`, req.EpisodeID, finFilesJSON, parsedQC.IncompleteFieldsJSON, parsedQC.SelectedItemsJSON, req.QCRecordRaw,
+		parsedMeta.TaskInstruction, parsedMeta.TaskVariation, parsedMeta.CollectionItemsJSON, parsedMeta.VersionsJSON, req.MetaJSONRaw,
+		req.UploadFinalFile, req.UploadFinalSize, req.UploadRecordSHA256, req.UploadReceiptRaw,
 		now,
-		req.EpisodeID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+type uploadedMetaSummary struct {
+	TaskID              string
+	TaskName            string
+	TaskInstruction     string
+	TaskVariation       string
+	EnvironmentID       string
+	SceneName           string
+	OperatorID          string
+	SourceRecordingID   string
+	DeviceSN            string
+	RobotID             string
+	RobotModel          string
+	DeviceKitID         string
+	SoftwareBaseline    string
+	SOPVersion          string
+	TaskListVersion     string
+	City                string
+	StateProvince       string
+	Country             string
+	CollectionItemsJSON string
+	VersionsJSON        string
+	Collector           *qcmeta.AccountInfo
+}
+
+func parseUploadedMetaSummary(raw string) uploadedMetaSummary {
+	var parsed struct {
+		DeviceSN          string              `json:"device_sn"`
+		RobotID           string              `json:"robot-id"`
+		RobotModel        string              `json:"robot_model"`
+		DeviceKitID       string              `json:"device_kit_id"`
+		SoftwareBaseline  string              `json:"software_baseline"`
+		SOPVersion        string              `json:"sop_version"`
+		TaskListVersion   string              `json:"task_list_version"`
+		City              string              `json:"city"`
+		StateProvince     string              `json:"state_province"`
+		Country           string              `json:"country"`
+		TaskID            string              `json:"task-id"`
+		TaskName          string              `json:"task_name"`
+		TaskInstruction   string              `json:"task_instruction"`
+		TaskVariation     string              `json:"task_variation"`
+		EnvironmentID     string              `json:"environment-id"`
+		SceneName         string              `json:"scene_name"`
+		OperatorID        string              `json:"operator-id"`
+		SourceRecordingID string              `json:"source_recording_id"`
+		CollectionItems   json.RawMessage     `json:"collection_items"`
+		Versions          json.RawMessage     `json:"versions"`
+		Collector         *qcmeta.AccountInfo `json:"collector"`
+	}
+	if strings.TrimSpace(raw) == "" {
+		return uploadedMetaSummary{}
+	}
+	if json.Unmarshal([]byte(raw), &parsed) != nil {
+		return uploadedMetaSummary{}
+	}
+	return uploadedMetaSummary{
+		TaskID:              strings.TrimSpace(parsed.TaskID),
+		TaskName:            strings.TrimSpace(parsed.TaskName),
+		TaskInstruction:     strings.TrimSpace(parsed.TaskInstruction),
+		TaskVariation:       strings.TrimSpace(parsed.TaskVariation),
+		EnvironmentID:       strings.TrimSpace(parsed.EnvironmentID),
+		SceneName:           strings.TrimSpace(parsed.SceneName),
+		OperatorID:          strings.TrimSpace(parsed.OperatorID),
+		SourceRecordingID:   strings.TrimSpace(parsed.SourceRecordingID),
+		DeviceSN:            strings.TrimSpace(parsed.DeviceSN),
+		RobotID:             strings.TrimSpace(parsed.RobotID),
+		RobotModel:          strings.TrimSpace(parsed.RobotModel),
+		DeviceKitID:         strings.TrimSpace(parsed.DeviceKitID),
+		SoftwareBaseline:    strings.TrimSpace(parsed.SoftwareBaseline),
+		SOPVersion:          strings.TrimSpace(parsed.SOPVersion),
+		TaskListVersion:     strings.TrimSpace(parsed.TaskListVersion),
+		City:                strings.TrimSpace(parsed.City),
+		StateProvince:       strings.TrimSpace(parsed.StateProvince),
+		Country:             strings.TrimSpace(parsed.Country),
+		CollectionItemsJSON: strings.TrimSpace(string(parsed.CollectionItems)),
+		VersionsJSON:        strings.TrimSpace(string(parsed.Versions)),
+		Collector:           parsed.Collector,
+	}
+}
+
+type uploadedQCSummary struct {
+	TaskID               string
+	InspectorID          string
+	InspectorUsername    string
+	InspectorSupplier    string
+	CollectorID          string
+	CollectorUsername    string
+	CollectorSupplier    string
+	InspectionStartedAt  string
+	InspectionUpdatedAt  string
+	InspectionEndedAt    string
+	StartTimeUnix        string
+	EndTimeUnix          string
+	StartTimeNS          string
+	EndTimeNS            string
+	DurationSeconds      float64
+	TimingSource         string
+	IncompleteFieldsJSON string
+	SelectedItemsJSON    string
+}
+
+func parseUploadedQCSummary(raw string) uploadedQCSummary {
+	var parsed struct {
+		InspectionStartedAt string              `json:"inspection_started_at"`
+		InspectionUpdatedAt string              `json:"inspection_updated_at"`
+		InspectionEndedAt   string              `json:"inspection_ended_at"`
+		StartTimeUnix       json.RawMessage     `json:"start_time_unix"`
+		EndTimeUnix         json.RawMessage     `json:"end_time_unix"`
+		StartTimeNS         json.RawMessage     `json:"start_time_ns"`
+		EndTimeNS           json.RawMessage     `json:"end_time_ns"`
+		DurationSeconds     float64             `json:"collection_duration_seconds"`
+		TimingSource        string              `json:"timing_source"`
+		IncompleteFields    json.RawMessage     `json:"incomplete_fields"`
+		Inspector           *qcmeta.AccountInfo `json:"inspector"`
+		Collector           *qcmeta.AccountInfo `json:"collector"`
+		TaskID              string              `json:"task_id"`
+		SelectedItems       json.RawMessage     `json:"selected_items"`
+	}
+	if strings.TrimSpace(raw) == "" {
+		return uploadedQCSummary{}
+	}
+	if json.Unmarshal([]byte(raw), &parsed) != nil {
+		return uploadedQCSummary{}
+	}
+	out := uploadedQCSummary{
+		TaskID:               strings.TrimSpace(parsed.TaskID),
+		InspectionStartedAt:  strings.TrimSpace(parsed.InspectionStartedAt),
+		InspectionUpdatedAt:  strings.TrimSpace(parsed.InspectionUpdatedAt),
+		InspectionEndedAt:    strings.TrimSpace(parsed.InspectionEndedAt),
+		StartTimeUnix:        rawJSONScalar(parsed.StartTimeUnix),
+		EndTimeUnix:          rawJSONScalar(parsed.EndTimeUnix),
+		StartTimeNS:          rawJSONScalar(parsed.StartTimeNS),
+		EndTimeNS:            rawJSONScalar(parsed.EndTimeNS),
+		DurationSeconds:      parsed.DurationSeconds,
+		TimingSource:         strings.TrimSpace(parsed.TimingSource),
+		IncompleteFieldsJSON: strings.TrimSpace(string(parsed.IncompleteFields)),
+		SelectedItemsJSON:    strings.TrimSpace(string(parsed.SelectedItems)),
+	}
+	if parsed.Inspector != nil {
+		out.InspectorID = strings.TrimSpace(parsed.Inspector.ID)
+		out.InspectorUsername = strings.TrimSpace(parsed.Inspector.Username)
+		out.InspectorSupplier = strings.TrimSpace(parsed.Inspector.Supplier)
+	}
+	if parsed.Collector != nil {
+		out.CollectorID = strings.TrimSpace(parsed.Collector.ID)
+		out.CollectorUsername = strings.TrimSpace(parsed.Collector.Username)
+		out.CollectorSupplier = strings.TrimSpace(parsed.Collector.Supplier)
+	}
+	return out
+}
+
+func rawJSONScalar(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) {
+		if unq, err := strconv.Unquote(trimmed); err == nil {
+			return strings.TrimSpace(unq)
+		}
+	}
+	return trimmed
 }

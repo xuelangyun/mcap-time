@@ -442,6 +442,10 @@
         </label>
         <div class="upload-settings-grid">
           <label class="filter-field">
+            <span>兼容客户端版本</span>
+            <input type="text" id="upSetClientVersion" pattern="\d+\.\d+\.\d+" required placeholder="1.2.17">
+          </label>
+          <label class="filter-field">
             <span>同时上传的数据包数（1-6）</span>
             <input type="number" id="upSetConcurrency" min="1" max="6" required>
           </label>

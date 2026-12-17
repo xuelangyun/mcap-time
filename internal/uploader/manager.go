@@ -11,19 +11,24 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"mcap-time/internal/statsdb"
 )
 
 // ManagerOptions 描述上传总控管理器的初始化参数
 type ManagerOptions struct {
-	StateDir          string                                         // 状态持久化根目录
-	CloudHTTPClient   *http.Client                                   // 可选自定义云端 HTTP 客户端（测试用）
-	OSSHTTPClient     *http.Client                                   // 可选自定义 OSS HTTP 客户端（测试用）
-	OverrideOSSEndpoint string                                       // 测试用：覆盖 OSS 上传地址
-	UseOSSPathStyle   bool                                           // 测试用：启用 OSS PathStyle
-	OnUploaded        func(episodeID string, receipt UploadReceipt)  // 单条上传完成回调（同步更新 SQLite）
+	StateDir                string                                        // 状态持久化根目录
+	Store                   *statsdb.Store                                // 可选 SQLite 持久化存储（设置、账号、STS、记录与备份）
+	CloudHTTPClient         *http.Client                                  // 可选自定义云端 HTTP 客户端（测试用）
+	OSSHTTPClient           *http.Client                                  // 可选自定义 OSS HTTP 客户端（测试用）
+	OverrideOSSEndpoint     string                                        // 测试用：覆盖 OSS 上传地址
+	UseOSSPathStyle         bool                                          // 测试用：启用 OSS PathStyle
+	OnUploaded              func(episodeID string, receipt UploadReceipt) // 单条上传状态确认回调（更新已入库状态）
+	OnActualUploadCompleted func(info ActualUploadCompletedInfo)          // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
 }
 
 type activeTaskHandle struct {
@@ -38,6 +43,9 @@ type lastOSSAuthSummary struct {
 	AuthorizedAt    string `json:"authorizedAt,omitempty"`    // 获取授权时间
 	UploadID        string `json:"uploadId,omitempty"`        // 授权 uploadId
 	Prefix          string `json:"prefix,omitempty"`          // 授权 OSS 前缀
+	Bucket          string `json:"bucket,omitempty"`          // 目标 Bucket
+	Region          string `json:"region,omitempty"`          // 目标 Region
+	Endpoint        string `json:"endpoint,omitempty"`        // 授权生效 Endpoint
 	AccessKeyID     string `json:"accessKeyId,omitempty"`     // STS 临时 AccessKeyId
 	AccessKeySecret string `json:"accessKeySecret,omitempty"` // STS 临时 AccessKeySecret
 	SecurityToken   string `json:"securityToken,omitempty"`   // STS 临时 SecurityToken
@@ -55,6 +63,7 @@ type Manager struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	opts       ManagerOptions
+	store      *statsdb.Store
 	stateDir   string
 	settingsMu sync.RWMutex
 	settings   UploadSettings
@@ -66,24 +75,25 @@ type Manager struct {
 	fileLimiter *DynamicLimiter
 	sse         *SSEHub
 
-	mu              sync.Mutex
-	queue           map[string]EpisodeRow
-	active          map[string]*activeTaskHandle
-	cancelled       map[string]bool
-	paused          bool
-	reconciling     bool
-	lastReconcile   *ReconcileResult
-	lastAuth        lastOSSAuthSummary
-	netWaitNotice   string
-	logs            []string
-	logSeq          uint64
-	reconcileMu     sync.Mutex
-	bgWG            sync.WaitGroup
+	mu            sync.Mutex
+	queue         map[string]EpisodeRow
+	active        map[string]*activeTaskHandle
+	cancelled     map[string]bool
+	paused        bool
+	reconciling   bool
+	lastReconcile *ReconcileResult
+	lastAuth      lastOSSAuthSummary
+	netWaitNotice string
+	logs          []string
+	logSeq        uint64
+	reconcileMu   sync.Mutex
+	bgWG          sync.WaitGroup
 }
 
 func defaultUploadSettings() UploadSettings {
 	return UploadSettings{
 		APIURL:              DefaultCloudAPIURL,
+		ClientVersion:       ClientVersion,
 		UseInternalEndpoint: false,
 		Concurrency:         DefaultUploadConcurrency,
 		NetWaitMinutes:      30,
@@ -96,6 +106,10 @@ func normalizeUploadSettings(in UploadSettings) UploadSettings {
 		in.APIURL = def.APIURL
 	}
 	in.APIURL = strings.TrimRight(strings.TrimSpace(in.APIURL), "/")
+	in.ClientVersion = strings.TrimSpace(in.ClientVersion)
+	if in.ClientVersion == "" {
+		in.ClientVersion = def.ClientVersion
+	}
 	if in.Concurrency < 1 || in.Concurrency > MaxUploadConcurrency {
 		in.Concurrency = DefaultUploadConcurrency
 	}
@@ -130,13 +144,14 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 	cleanupCredentialDirs(dir)
 
-	settings := loadUploadSettings(filepath.Join(dir, "upload-settings.json"))
+	settings := loadUploadSettingsWithStore(opts.Store, filepath.Join(dir, "upload-settings.json"))
 	ctx, cancel := context.WithCancel(context.Background())
 
 	m := &Manager{
 		ctx:       ctx,
 		cancel:    cancel,
 		opts:      opts,
+		store:     opts.Store,
 		stateDir:  dir,
 		settings:  settings,
 		library:   NewUploadLibrary(),
@@ -150,9 +165,10 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.sse = newSSEHub(m.captureSnapshotForSSE)
 
 	cloudCli, err := NewCloudClient(CloudClientOptions{
+		Store:      opts.Store,
 		StateDir:   filepath.Join(dir, "cloud"),
 		APIURL:     settings.APIURL,
-		AppVersion: ClientVersion,
+		AppVersion: settings.ClientVersion,
 		HTTPClient: opts.CloudHTTPClient,
 		OnChange: func() {
 			m.onCloudStateChanged()
@@ -164,7 +180,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 	m.cloud = cloudCli
 	if cSnap := m.cloud.Snapshot(); cSnap.Session != nil {
-		m.lastAuth = loadLastOSSAuth(dir, cSnap.Session.ID)
+		m.lastAuth = loadLastOSSAuthWithStore(opts.Store, dir, cSnap.Session.ID)
 	}
 
 	// 将上次中断时的在途任务恢复为 paused，避免启动后未经确认自动续传
@@ -202,9 +218,27 @@ func cleanupCredentialDirs(baseDir string) {
 	}
 }
 
-func loadUploadSettings(path string) UploadSettings {
+func (m *Manager) legacyRecoveryRoot() string {
+	if m.store != nil {
+		return ""
+	}
+	return filepath.Join(m.stateDir, "metadata-recovery")
+}
+
+func loadUploadSettingsWithStore(store *statsdb.Store, legacyPath string) UploadSettings {
 	def := defaultUploadSettings()
-	raw, err := os.ReadFile(path)
+	if store != nil {
+		if rec, found, err := store.LoadUploadSettings(); err == nil && found {
+			return normalizeUploadSettings(UploadSettings{
+				APIURL:              rec.APIURL,
+				ClientVersion:       rec.ClientVersion,
+				UseInternalEndpoint: rec.UseInternalEndpoint,
+				Concurrency:         rec.Concurrency,
+				NetWaitMinutes:      rec.NetWaitMinutes,
+			})
+		}
+	}
+	raw, err := os.ReadFile(legacyPath)
 	if err != nil {
 		return def
 	}
@@ -212,18 +246,58 @@ func loadUploadSettings(path string) UploadSettings {
 	if json.Unmarshal(raw, &loaded) != nil {
 		return def
 	}
-	return normalizeUploadSettings(loaded)
+	norm := normalizeUploadSettings(loaded)
+	if store != nil {
+		_ = store.SaveUploadSettings(statsdb.UploadSettingsRecord{
+			APIURL:              norm.APIURL,
+			ClientVersion:       norm.ClientVersion,
+			UseInternalEndpoint: norm.UseInternalEndpoint,
+			Concurrency:         norm.Concurrency,
+			NetWaitMinutes:      norm.NetWaitMinutes,
+		})
+	}
+	return norm
+}
+
+func saveUploadSettingsWithStore(store *statsdb.Store, stateDir string, norm UploadSettings) error {
+	if store != nil {
+		return store.SaveUploadSettings(statsdb.UploadSettingsRecord{
+			APIURL:              norm.APIURL,
+			ClientVersion:       norm.ClientVersion,
+			UseInternalEndpoint: norm.UseInternalEndpoint,
+			Concurrency:         norm.Concurrency,
+			NetWaitMinutes:      norm.NetWaitMinutes,
+		})
+	}
+	return AtomicWriteJSON(filepath.Join(stateDir, "upload-settings.json"), norm)
 }
 
 func lastOSSAuthPath(stateDir string) string {
 	return filepath.Join(stateDir, "last-oss-auth.json")
 }
 
-// loadLastOSSAuth 从本地缓存读取与当前账号匹配的最近一次 OSS STS 凭据
-func loadLastOSSAuth(stateDir, expectedUserID string) lastOSSAuthSummary {
+// loadLastOSSAuthWithStore 从 SQLite（或历史文件迁移）读取与当前账号匹配的最近一次 OSS 凭据
+func loadLastOSSAuthWithStore(store *statsdb.Store, stateDir, expectedUserID string) lastOSSAuthSummary {
 	expectedUserID = strings.TrimSpace(expectedUserID)
 	if expectedUserID == "" {
 		return lastOSSAuthSummary{}
+	}
+	if store != nil {
+		if rec, found, err := store.LoadUploadSTSCredential(expectedUserID); err == nil && found && rec.AccessKeyID != "" && rec.AccessKeySecret != "" {
+			return lastOSSAuthSummary{
+				UserID:          rec.UserID,
+				EpisodeID:       rec.EpisodeID,
+				AuthorizedAt:    rec.AuthorizedAt,
+				UploadID:        rec.UploadID,
+				Prefix:          rec.Prefix,
+				Bucket:          rec.Bucket,
+				Region:          rec.Region,
+				Endpoint:        rec.Endpoint,
+				AccessKeyID:     rec.AccessKeyID,
+				AccessKeySecret: rec.AccessKeySecret,
+				SecurityToken:   rec.SecurityToken,
+			}
+		}
 	}
 	raw, err := os.ReadFile(lastOSSAuthPath(stateDir))
 	if err != nil {
@@ -236,17 +310,40 @@ func loadLastOSSAuth(stateDir, expectedUserID string) lastOSSAuthSummary {
 	if loaded.UserID != expectedUserID || loaded.AccessKeyID == "" || loaded.AccessKeySecret == "" {
 		return lastOSSAuthSummary{}
 	}
+	if store != nil {
+		saveLastOSSAuthWithStore(store, stateDir, loaded)
+	}
 	return loaded
 }
 
-func saveLastOSSAuth(stateDir string, auth lastOSSAuthSummary) {
+func saveLastOSSAuthWithStore(store *statsdb.Store, stateDir string, auth lastOSSAuthSummary) {
 	if auth.UserID == "" || auth.AccessKeyID == "" || auth.AccessKeySecret == "" {
+		return
+	}
+	if store != nil {
+		_ = store.SaveUploadSTSCredential(statsdb.UploadSTSCredentialRecord{
+			UserID:          auth.UserID,
+			EpisodeID:       auth.EpisodeID,
+			AuthorizedAt:    auth.AuthorizedAt,
+			UploadID:        auth.UploadID,
+			Prefix:          auth.Prefix,
+			Bucket:          auth.Bucket,
+			Region:          auth.Region,
+			Endpoint:        auth.Endpoint,
+			AccessKeyID:     auth.AccessKeyID,
+			AccessKeySecret: auth.AccessKeySecret,
+			SecurityToken:   auth.SecurityToken,
+		})
 		return
 	}
 	_ = AtomicWriteJSON(lastOSSAuthPath(stateDir), auth)
 }
 
-func clearLastOSSAuth(stateDir string) {
+func clearLastOSSAuthWithStore(store *statsdb.Store, stateDir, userID string) {
+	if store != nil {
+		_ = store.DeleteUploadSTSCredential(userID)
+		return
+	}
 	_ = os.Remove(lastOSSAuthPath(stateDir))
 }
 
@@ -264,6 +361,9 @@ func (m *Manager) recordLastOSSAuth(episodeID string, authResp UploadAuthorizeRe
 		AuthorizedAt:    time.Now().Format("2006-01-02 15:04:05"),
 		UploadID:        authResp.UploadID,
 		Prefix:          authResp.Prefix,
+		Bucket:          authResp.Bucket,
+		Region:          authResp.Region,
+		Endpoint:        authResp.Endpoint,
 		AccessKeyID:     authResp.Credentials.AccessKeyID,
 		AccessKeySecret: authResp.Credentials.AccessKeySecret,
 		SecurityToken:   authResp.Credentials.SecurityToken,
@@ -271,7 +371,7 @@ func (m *Manager) recordLastOSSAuth(episodeID string, authResp UploadAuthorizeRe
 	m.mu.Lock()
 	m.lastAuth = summary
 	m.mu.Unlock()
-	saveLastOSSAuth(m.stateDir, summary)
+	saveLastOSSAuthWithStore(m.store, m.stateDir, summary)
 	m.sse.Notify()
 }
 
@@ -326,14 +426,15 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 	if err := m.cloud.SetAPIURL(norm.APIURL); err != nil {
 		return UploadSettings{}, err
 	}
-	if err := AtomicWriteJSON(filepath.Join(m.stateDir, "upload-settings.json"), norm); err != nil {
+	m.cloud.SetAppVersion(norm.ClientVersion)
+	if err := saveUploadSettingsWithStore(m.store, m.stateDir, norm); err != nil {
 		return UploadSettings{}, err
 	}
 	m.settingsMu.Lock()
 	m.settings = norm
 	m.settingsMu.Unlock()
 	m.fileLimiter.SetLimit(fileConcurrencyForPackages(norm.Concurrency))
-	m.appendLog(fmt.Sprintf("已更新上传设置（同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
+	m.appendLog(fmt.Sprintf("已更新上传设置（版本=%s，同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.ClientVersion, norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
 	m.wake()
 	m.sse.Notify()
 	if snap := m.cloud.Snapshot(); snap.Configured && !snap.Online {
@@ -348,13 +449,10 @@ func (m *Manager) Login(ctx context.Context, req LoginRequest) (LiveStateSnapsho
 		return LiveStateSnapshot{}, err
 	}
 	if sess, ok := m.cloud.CurrentSessionCopy(); ok {
-		restored := loadLastOSSAuth(m.stateDir, sess.User.ID)
+		restored := loadLastOSSAuthWithStore(m.store, m.stateDir, sess.User.ID)
 		m.mu.Lock()
 		m.lastAuth = restored
 		m.mu.Unlock()
-		if restored.AccessKeyID == "" {
-			clearLastOSSAuth(m.stateDir)
-		}
 	}
 	m.appendLog(fmt.Sprintf("已登录云端账号：%s", req.Username))
 	if m.library.Snapshot().Root != "" {
@@ -373,7 +471,6 @@ func (m *Manager) Register(ctx context.Context, req RegisterRequest) (LiveStateS
 	m.mu.Lock()
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
-	clearLastOSSAuth(m.stateDir)
 	m.appendLog(fmt.Sprintf("已注册并登录云端账号：%s（%s）", req.Username, req.Supplier))
 	if m.library.Snapshot().Root != "" {
 		go func() {
@@ -386,11 +483,15 @@ func (m *Manager) Register(ctx context.Context, req RegisterRequest) (LiveStateS
 // Logout 安全退出当前云端账号（暂停并等待活跃上传释放，保留断点）
 func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	m.stopActiveTasks()
+	var currentUserID string
+	if sess, ok := m.cloud.CurrentSessionCopy(); ok {
+		currentUserID = sess.User.ID
+	}
 	m.mu.Lock()
 	m.queue = make(map[string]EpisodeRow)
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
-	clearLastOSSAuth(m.stateDir)
+	clearLastOSSAuthWithStore(m.store, m.stateDir, currentUserID)
 	if err := m.cloud.Logout(ctx); err != nil {
 		return LiveStateSnapshot{}, err
 	}
@@ -540,7 +641,7 @@ func (m *Manager) EnqueueIDs(ids []string) (ReconcileResult, error) {
 			if len(stResp.Reviews) > 0 && stResp.Reviews[0].Status == "pass" && (stResp.Reviews[0].UserID == sess.User.ID || stResp.Reviews[0].Resumable) {
 				m.cloud.SaveReviewCache(sourceID, stResp.Reviews[0])
 			} else {
-				metaBundle, loadErr := LoadEpisodeMetadata(filepath.Join(m.stateDir, "metadata-recovery"), row.Directory)
+				metaBundle, loadErr := LoadEpisodeMetadataWithStore(m.store, m.legacyRecoveryRoot(), row.Directory)
 				if loadErr == nil && len(metaBundle.Meta) > 0 && metaBundle.Inspection != nil && metaBundle.Inspection.Status == "pass" {
 					insp := metaBundle.Inspection.Inspector
 					if insp == nil || (insp.ID != "" && insp.ID != sess.User.ID) || (insp.ID == "" && insp.Username != sess.User.Username) {
@@ -928,7 +1029,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 			if hasRev && rev.Status == "pass" && (rev.UserID == sess.User.ID || rev.Resumable) {
 				m.cloud.SaveReviewCache(sourceID, rev)
 			} else if _, cached := m.cloud.HasReview(sourceID, row.UUID); !cached {
-				metaBundle, loadErr := LoadEpisodeMetadata(filepath.Join(m.stateDir, "metadata-recovery"), row.Directory)
+				metaBundle, loadErr := LoadEpisodeMetadataWithStore(m.store, m.legacyRecoveryRoot(), row.Directory)
 				if loadErr != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
 					if m.isReserved(row.ID) {
 						if opts.Retry {
@@ -1056,8 +1157,8 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 	if st, err := ReadEpisodeStatus(row.Directory, "pending"); err == nil && st == "fail" {
 		return fmt.Errorf("历史不合格数据已保留")
 	}
-	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
-	existing, _ := LoadEpisodeMetadata(recRoot, row.Directory)
+	recRoot := m.legacyRecoveryRoot()
+	existing, _ := LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
 	tasks, _, defaults := m.cloud.TasksAndDefaults()
 	inferred := InferCollection(row.Task, tasks)
 
@@ -1110,6 +1211,7 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 	}
 
 	_, err = SaveAutoAcceptMetadata(SaveAutoAcceptMetadataRequest{
+		Store:        m.store,
 		RecoveryRoot: recRoot,
 		Row:          row,
 		Task:         *matchedTask,
@@ -1169,8 +1271,9 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 	if err != nil {
 		return EpisodeMetadataBundle{}, err
 	}
-	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	recRoot := m.legacyRecoveryRoot()
 	if err := RestoreCloudQuality(RestoreQualityRequest{
+		Store:        m.store,
 		RecoveryRoot: recRoot,
 		Directory:    row.Directory,
 		Reference:    resp.Reference,
@@ -1186,11 +1289,11 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 		st.Error = ""
 	}, true)
 	m.appendLog(fmt.Sprintf("已恢复云端质检记录：%s（%s）", row.ID, resp.Reference.Review.Status))
-	return LoadEpisodeMetadata(recRoot, row.Directory)
+	return LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
 }
 
 func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *activeTaskHandle) {
-	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	recRoot := m.legacyRecoveryRoot()
 	checkActive := func() error {
 		if ctx.Err() != nil {
 			return fmt.Errorf("上传已暂停，将在恢复后继续")
@@ -1207,7 +1310,7 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 	var metaBundle EpisodeMetadataBundle
 	var err error
 	if err = checkActive(); err == nil {
-		metaBundle, err = LoadEpisodeMetadata(recRoot, row.Directory)
+		metaBundle, err = LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
 		if err != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" || (metaBundle.Inspection.EpisodeUUID != "" && metaBundle.Inspection.EpisodeUUID != row.UUID) {
 			metaBundle, err = m.recoverCloudRecord(ctx, row)
 		}
@@ -1341,6 +1444,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		return fmt.Errorf("数据目录缺少 meta.json 或 qc_record.json")
 	}
 
+	startedAt := time.Now()
 	authRes, err := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive)
 	if err != nil {
 		return err
@@ -1368,6 +1472,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	for _, entry := range diskManifest {
 		totalBytes += entry.Size
 	}
+	m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "uploading", "", totalBytes, startedAt, "")
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 		st.TotalBytes = totalBytes
 		st.TransferredBytes = 0
@@ -1378,6 +1483,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 
 	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID)
 	if err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
 
@@ -1586,18 +1692,23 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	wg.Wait()
 
 	if firstErr != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", firstErr.Error(), totalBytes, startedAt, "")
 		return firstErr
 	}
 	if err := checkActive(); err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
 
 	afterManifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
 	if err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
 	if !ManifestEqual(afterManifest, diskManifest) {
-		return fmt.Errorf("上传期间目录发生变化，云端不会确认完成，请重新质检")
+		changeErr := fmt.Errorf("上传期间目录发生变化，云端不会确认完成，请重新质检")
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", changeErr.Error(), totalBytes, startedAt, "")
+		return changeErr
 	}
 
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
@@ -1608,17 +1719,26 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	}, true)
 
 	if err := checkActive(); err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
 	compResp, err := m.cloud.CompleteUpload(ctx, authResp.UploadID, authResp.Resumed)
 	if err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
 	completedAt := ""
 	if compResp.Upload != nil {
 		completedAt = compResp.Upload.CompletedAt
 	}
-	return m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, completedAt)
+	receipt, err := m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, completedAt)
+	if err != nil {
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, completedAt)
+		return err
+	}
+	m.persistUploadRecord(row, authResp, diskManifest, metaBundle, receipt, "completed", "", totalBytes, startedAt, completedAt)
+	m.notifyActualUploadCompleted(row, authResp, diskManifest, metaBundle, receipt, completedAt)
+	return nil
 }
 
 func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, diskManifest []ManifestEntry, checkActive func() error) (episodeAuthResult, error) {
@@ -1671,6 +1791,7 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 						}
 					}
 					if restErr := RestoreCloudMetadata(RestoreMetadataRequest{
+						Store:     m.store,
 						Directory: row.Directory,
 						MetaRaw:   rec.Meta,
 						Expected:  metaExpected,
@@ -1707,9 +1828,15 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 	}
 
 	if authResp.Status == "complete" {
-		if err := m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, authResp.CompletedAt); err != nil {
+		receipt, err := m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, authResp.CompletedAt)
+		if err != nil {
 			return episodeAuthResult{}, err
 		}
+		var totalBytes int64
+		for _, entry := range diskManifest {
+			totalBytes += entry.Size
+		}
+		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, receipt, "completed", "", totalBytes, time.Time{}, authResp.CompletedAt)
 		return episodeAuthResult{authResp: authResp, manifest: diskManifest, metaRaw: metaBundle.Meta, completed: true}, nil
 	}
 
@@ -1798,7 +1925,7 @@ func (m *Manager) FetchOSSCredentials(ctx context.Context, episodeID string) (Li
 		return m.cloud.AssertAllowed()
 	}
 
-	recRoot := filepath.Join(m.stateDir, "metadata-recovery")
+	recRoot := m.legacyRecoveryRoot()
 	var lastErr error
 	allAlreadyCompleted := true
 
@@ -1812,7 +1939,7 @@ func (m *Manager) FetchOSSCredentials(ctx context.Context, episodeID string) (Li
 			continue
 		}
 
-		metaBundle, merr := LoadEpisodeMetadata(recRoot, row.Directory)
+		metaBundle, merr := LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
 		if merr != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" || (metaBundle.Inspection.EpisodeUUID != "" && metaBundle.Inspection.EpisodeUUID != row.UUID) {
 			metaBundle, merr = m.recoverCloudRecord(ctx, row)
 		}
@@ -1946,7 +2073,220 @@ func (m *Manager) newOSSClientForAuth(auth UploadAuthorizeResponse, settings Upl
 	})
 }
 
-func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, completedAt string) error {
+func (m *Manager) persistUploadRecord(
+	row EpisodeRow,
+	authResp UploadAuthorizeResponse,
+	manifest []ManifestEntry,
+	metaBundle EpisodeMetadataBundle,
+	receipt *UploadReceipt,
+	status string,
+	errText string,
+	totalBytes int64,
+	startedAt time.Time,
+	completedAt string,
+) {
+	if m.store == nil {
+		return
+	}
+	userID := ""
+	if sess, ok := m.cloud.CurrentSessionCopy(); ok {
+		userID = sess.User.ID
+	}
+	reviewID := ""
+	qcRaw := ""
+	if metaBundle.Inspection != nil {
+		qcRaw = string(metaBundle.Inspection.Raw)
+	}
+	if rev, ok := m.cloud.HasReview(strings.ReplaceAll(row.ID, "\\", "/"), row.UUID); ok {
+		reviewID = rev.ID
+	}
+	manifestBytes, _ := json.Marshal(manifest)
+	receiptText := ""
+	if receipt != nil {
+		if raw, err := json.Marshal(receipt); err == nil {
+			receiptText = string(raw)
+		}
+	}
+	var elapsedMS int64
+	startedText := ""
+	if !startedAt.IsZero() {
+		startedText = startedAt.Format(time.RFC3339)
+		if status == "completed" {
+			elapsedMS = time.Since(startedAt).Milliseconds()
+		}
+	}
+	effEndpoint := PublicOSSEndpoint
+	if m.Settings().UseInternalEndpoint {
+		effEndpoint = InternalOSSEndpoint
+	}
+	if m.opts.OverrideOSSEndpoint != "" {
+		effEndpoint = m.opts.OverrideOSSEndpoint
+	}
+	if strings.TrimSpace(authResp.Endpoint) != "" && m.opts.OverrideOSSEndpoint == "" {
+		effEndpoint = authResp.Endpoint
+	}
+	bucket := authResp.Bucket
+	if bucket == "" {
+		bucket = AllowedBucket
+	}
+	region := authResp.Region
+	if region == "" {
+		region = AllowedRegion
+	}
+	_ = m.store.UpsertUploadRecord(statsdb.UploadRecordEntry{
+		SourceID:        strings.ReplaceAll(row.ID, "\\", "/"),
+		EpisodeID:       row.UUID,
+		TaskDir:         row.Task,
+		UserID:          userID,
+		UploadID:        authResp.UploadID,
+		ReviewID:        reviewID,
+		Bucket:          bucket,
+		Region:          region,
+		Endpoint:        effEndpoint,
+		Prefix:          authResp.Prefix,
+		Status:          status,
+		Resumed:         authResp.Resumed,
+		FileCount:       len(manifest),
+		TotalBytes:      totalBytes,
+		DurationSeconds: row.DurationSeconds,
+		ElapsedMS:       elapsedMS,
+		MetaJSON:        string(metaBundle.Meta),
+		QCRecordJSON:    qcRaw,
+		ManifestJSON:    string(manifestBytes),
+		ReceiptJSON:     receiptText,
+		ErrorMessage:    errText,
+		StartedAt:       startedText,
+		CompletedAt:     completedAt,
+	})
+}
+
+func parseDecimalUnixNS(nsStr, secStr string) uint64 {
+	if s := strings.TrimSpace(nsStr); s != "" {
+		if v, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return v
+		}
+	}
+	s := strings.TrimSpace(secStr)
+	if s == "" {
+		return 0
+	}
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		secPart := s[:dot]
+		fracPart := s[dot+1:]
+		if len(fracPart) > 9 {
+			fracPart = fracPart[:9]
+		} else if len(fracPart) < 9 {
+			fracPart += strings.Repeat("0", 9-len(fracPart))
+		}
+		secVal, err1 := strconv.ParseUint(secPart, 10, 64)
+		nsecVal, err2 := strconv.ParseUint(fracPart, 10, 64)
+		if err1 == nil && err2 == nil {
+			return secVal*1_000_000_000 + nsecVal
+		}
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
+		return uint64(f * 1e9)
+	}
+	return 0
+}
+
+func (m *Manager) notifyActualUploadCompleted(
+	row EpisodeRow,
+	authResp UploadAuthorizeResponse,
+	manifest []ManifestEntry,
+	metaBundle EpisodeMetadataBundle,
+	receipt *UploadReceipt,
+	completedAt string,
+) {
+	if m.opts.OnActualUploadCompleted == nil {
+		return
+	}
+	var mcapBytes int64
+	mcapName := row.FileName
+	if mcapName == "" {
+		mcapName = filepath.Base(row.File)
+	}
+	var finFiles []string
+	for _, entry := range manifest {
+		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+			finFiles = append(finFiles, filepath.Base(entry.Path))
+		}
+		if entry.Path == mcapName || strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+			if mcapBytes == 0 {
+				mcapBytes = entry.Size
+			}
+		}
+	}
+	if mcapBytes == 0 {
+		mcapBytes = row.Size
+	}
+	if len(finFiles) == 0 && mcapName != "" {
+		finFiles = []string{mcapName}
+	}
+	qcRaw := ""
+	if metaBundle.Inspection != nil {
+		qcRaw = string(metaBundle.Inspection.Raw)
+	}
+	var rec UploadReceipt
+	if receipt != nil {
+		rec = *receipt
+	} else {
+		rec = UploadReceipt{
+			Status:      "complete",
+			UploadID:    authResp.UploadID,
+			Prefix:      authResp.Prefix,
+			CompletedAt: completedAt,
+			Identity: RecordingIdentity{
+				FinalFile: mcapName,
+				Size:      mcapBytes,
+				MtimeMs:   row.MtimeMs,
+			},
+		}
+	}
+	if rec.CompletedAt == "" {
+		rec.CompletedAt = completedAt
+	}
+	var startNS, endNS uint64
+	durSec := row.DurationSeconds
+	if metaBundle.Timing != nil {
+		startNS = parseDecimalUnixNS(metaBundle.Timing.StartTimeNs, metaBundle.Timing.StartTimeUnix)
+		endNS = parseDecimalUnixNS(metaBundle.Timing.EndTimeNs, metaBundle.Timing.EndTimeUnix)
+		if durSec <= 0 && metaBundle.Timing.DurationSeconds > 0 {
+			durSec = metaBundle.Timing.DurationSeconds
+		}
+	}
+	if startNS == 0 {
+		startNS = parseDecimalUnixNS("", row.StartTimeUnix)
+	}
+	if endNS == 0 {
+		endNS = parseDecimalUnixNS("", row.EndTimeUnix)
+	}
+	var durNS uint64
+	if endNS > startNS && startNS > 0 {
+		durNS = endNS - startNS
+	} else if durSec > 0 {
+		durNS = uint64(durSec * 1e9)
+	}
+	finMtimeNS := int64(row.MtimeMs * 1e6)
+	m.opts.OnActualUploadCompleted(ActualUploadCompletedInfo{
+		EpisodeID:        row.UUID,
+		SourceID:         strings.ReplaceAll(row.ID, "\\", "/"),
+		Directory:        row.Directory,
+		TaskDir:          row.Task,
+		PrimaryFinFile:   mcapName,
+		FinFileSize:      mcapBytes,
+		FinMtimeNS:       finMtimeNS,
+		GlobalStartNS:    startNS,
+		GlobalEndNS:      endNS,
+		GlobalDurationNS: durNS,
+		MetaJSONRaw:      string(metaBundle.Meta),
+		QCRecordRaw:      qcRaw,
+		FinFiles:         finFiles,
+		Receipt:          rec,
+	})
+}
+
+func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, completedAt string) (*UploadReceipt, error) {
 	if completedAt == "" {
 		completedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -1957,7 +2297,7 @@ func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, complet
 		Persisted:   false,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 		st.Status = "completed"
@@ -1971,7 +2311,7 @@ func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, complet
 		m.opts.OnUploaded(row.UUID, *receipt)
 	}
 	m.appendLog(fmt.Sprintf("✔ 上传完成并写入回执：%s", row.ID))
-	return nil
+	return receipt, nil
 }
 
 func manifestEqualIgnoringMeta(a, b []ManifestEntry) bool {

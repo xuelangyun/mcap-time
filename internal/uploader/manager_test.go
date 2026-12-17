@@ -10,6 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"mcap-time/internal/schedule"
+	"mcap-time/internal/statsdb"
 )
 
 func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
@@ -28,8 +31,8 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 		case "/api/policy":
 			_ = json.NewEncoder(w).Encode(CloudPolicy{
 				Locked:          false,
-				RequiredVersion: "1.2.16",
-				LatestVersion:   "1.2.16",
+				RequiredVersion: "1.2.17",
+				LatestVersion:   "1.2.17",
 				LeaseSeconds:    30,
 				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
 				Statistics:      &CloudStatistics{TotalPassDurationSeconds: 120},
@@ -144,8 +147,15 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 	var uploadedMu sync.Mutex
 	var uploadedCallbackID string
 
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "upload-stats.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
 	stateDir := t.TempDir()
 	mgr, err := NewManager(ManagerOptions{
+		Store:               store,
 		StateDir:            stateDir,
 		CloudHTTPClient:     cloudSrv.Client(),
 		OSSHTTPClient:       ossSrv.Client(),
@@ -156,6 +166,37 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 			uploadedCallbackID = episodeID
 			uploadedMu.Unlock()
 		},
+		OnActualUploadCompleted: func(info ActualUploadCompletedInfo) {
+			rawBytes, _ := json.Marshal(info.Receipt)
+			var recSHA string
+			if info.Receipt.Identity.RecordSHA256 != nil {
+				recSHA = *info.Receipt.Identity.RecordSHA256
+			}
+			finBytes, _ := json.Marshal(info.FinFiles)
+			_ = store.UpsertUploadedEpisode(statsdb.UploadedEpisodeIngestRequest{
+				EpisodeID:          info.EpisodeID,
+				RelativePath:       schedule.StripDriveToRelativePath(info.Directory),
+				SourceBucket:       "data_original",
+				TaskDir:            info.TaskDir,
+				PrimaryFinFile:     info.PrimaryFinFile,
+				FinFileSize:        info.FinFileSize,
+				FinMtimeNS:         info.FinMtimeNS,
+				GlobalStartNS:      info.GlobalStartNS,
+				GlobalEndNS:        info.GlobalEndNS,
+				GlobalDurationNS:   info.GlobalDurationNS,
+				UploadStatus:       info.Receipt.Status,
+				UploadID:           info.Receipt.UploadID,
+				UploadPrefix:       info.Receipt.Prefix,
+				UploadCompletedAt:  info.Receipt.CompletedAt,
+				UploadFinalFile:    info.Receipt.Identity.FinalFile,
+				UploadFinalSize:    info.Receipt.Identity.Size,
+				UploadRecordSHA256: recSHA,
+				UploadReceiptRaw:   string(rawBytes),
+				MetaJSONRaw:        info.MetaJSONRaw,
+				QCRecordRaw:        info.QCRecordRaw,
+				FinFilesJSON:       string(finBytes),
+			})
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewManager 失败: %v", err)
@@ -164,6 +205,7 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 
 	if _, err := mgr.UpdateSettings(UploadSettings{
 		APIURL:         cloudSrv.URL,
+		ClientVersion:  "1.2.17",
 		Concurrency:    2,
 		NetWaitMinutes: 5,
 	}); err != nil {
@@ -208,8 +250,13 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(epDir, ".qc_upload.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("仅获取凭据不应提前生成 .qc_upload.json, err=%v", statErr)
 	}
-	if _, statErr := os.Stat(filepath.Join(stateDir, "last-oss-auth.json")); statErr != nil {
-		t.Fatalf("未持久化 last-oss-auth.json: %v", statErr)
+	for _, unexpected := range []string{"upload-settings.json", "last-oss-auth.json", "cloud", "metadata-recovery"} {
+		if _, statErr := os.Stat(filepath.Join(stateDir, unexpected)); !os.IsNotExist(statErr) {
+			t.Fatalf("接入 SQLite 后 stateDir 不应生成 %s, err=%v", unexpected, statErr)
+		}
+	}
+	if _, found, err := store.LoadUploadSTSCredential("user-1"); err != nil || !found {
+		t.Fatalf("未将 STS 凭据持久化到 SQLite upload_sts_credentials: found=%v err=%v", found, err)
 	}
 	cloudMu.Lock()
 	preCompN := len(completedIDs)
@@ -267,10 +314,28 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 		finalSnap.OSSConfig.LastSecurityToken != "sts-1" {
 		t.Fatalf("上传完成后 OSSConfig 未更新完整 STS 凭据: %+v", finalSnap.OSSConfig)
 	}
+	// 校验 SQLite upload_records 落盘、统计直入库与不生成多余本地文件
+	upRecs, err := store.ListUploadRecords(10)
+	if err != nil || len(upRecs) == 0 || upRecs[0].Status != "completed" || upRecs[0].ReceiptJSON == "" || upRecs[0].ManifestJSON == "" {
+		t.Fatalf("SQLite upload_records 未记录完整上传 JSON: err=%v recs=%+v", err, upRecs)
+	}
+	dash, err := store.QuerySummary(statsdb.StatsFilter{})
+	if err != nil || dash.KPI.UploadedCount != 1 || dash.KPI.PassCount != 1 || dash.KPI.PassDurationNS == 0 {
+		t.Fatalf("本次实际上传完成后未计入人员时长统计: err=%v kpi=%+v", err, dash.KPI)
+	}
+	if hasOrig, err := store.HasOriginalMetaBackup(directorySHA256(epDir)); err != nil || !hasOrig {
+		// RESUME_METADATA_MISMATCH 会触发 cloud_meta_recovery 记录
+		recs := 0
+		_ = store.DB().QueryRow(`SELECT COUNT(*) FROM upload_metadata_backups WHERE backup_kind = 'cloud_meta_recovery'`).Scan(&recs)
+		if recs == 0 {
+			t.Fatalf("RESUME_METADATA_MISMATCH 未将审计与恢复备份写入 upload_metadata_backups (hasOrig=%v err=%v)", hasOrig, err)
+		}
+	}
 
-	// 验证重启复用 stateDir 后自动恢复已落盘的 OSS 凭据，且退出登录时清空
+	// 验证重启复用 SQLite 后自动恢复已落盘的 OSS 凭据，且退出登录时清空
 	mgr.Close()
 	mgr2, err := NewManager(ManagerOptions{
+		Store:           store,
 		StateDir:        stateDir,
 		CloudHTTPClient: cloudSrv.Client(),
 		OSSHTTPClient:   ossSrv.Client(),
@@ -294,7 +359,117 @@ func TestManagerEndToEndUploadAndMetadataRecovery(t *testing.T) {
 	if loggedOutSnap.OSSConfig.LastAccessKeyID != "" || loggedOutSnap.OSSConfig.LastAccessKeySecret != "" {
 		t.Fatalf("退出登录后应清空 OSS 凭据: %+v", loggedOutSnap.OSSConfig)
 	}
-	if _, statErr := os.Stat(filepath.Join(stateDir, "last-oss-auth.json")); !os.IsNotExist(statErr) {
-		t.Fatalf("退出登录后应移除 last-oss-auth.json, err=%v", statErr)
+	if _, found, err := store.LoadUploadSTSCredential("user-1"); err != nil || found {
+		t.Fatalf("退出登录后应删除 SQLite upload_sts_credentials: found=%v err=%v", found, err)
+	}
+}
+
+func TestReconcileHistoricalUploadDoesNotInsertStatsEpisode(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: "1.2.17",
+				LatestVersion:   "1.2.17",
+				LeaseSeconds:    30,
+				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-hist",
+				"user":  CloudUser{ID: "user-h", Username: "hist1", Supplier: "测试供应商", SupplierAbbr: "testsup"},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  CloudUser{ID: "user-h", Username: "hist1", Supplier: "测试供应商", SupplierAbbr: "testsup"},
+				"tasks": []CloudTask{{ID: "PRT-002", Name: "历史对账"}},
+				"items": []CloudItem{},
+			})
+		case "/api/packages", "/api/uploads/progress":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Uploads: []UploadStatusConfirmed{
+					{
+						SourceID:    "PRT-002/ep-hist-1",
+						UploadID:    "up-hist-1",
+						Prefix:      "testsup/PRT-002/ep-hist-1/",
+						CompletedAt: "2026-12-16T08:00:00Z",
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	rootDir := t.TempDir()
+	epDir := filepath.Join(rootDir, "data_original", "PRT-002", "ep-hist-1")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcMCAP := buildMinimalMCAPWithStats(t, 1765245338_000000000, 1765245368_000000000)
+	mcapBytes, _ := os.ReadFile(srcMCAP)
+	_ = os.WriteFile(filepath.Join(epDir, "ep-hist-1.FIN.mcap"), mcapBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o600)
+	_ = os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"ep-hist-1"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"episode_uuid":"ep-hist-1","status":"pass"}`), 0o600)
+
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "hist.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var onUploadedCalled bool
+	var onActualCalled bool
+	mgr, err := NewManager(ManagerOptions{
+		Store:           store,
+		StateDir:        t.TempDir(),
+		CloudHTTPClient: cloudSrv.Client(),
+		OnUploaded: func(episodeID string, receipt UploadReceipt) {
+			onUploadedCalled = true
+			_ = store.MarkEpisodeUploaded(statsdb.UploadReceiptUpdate{
+				EpisodeID:    episodeID,
+				UploadStatus: receipt.Status,
+				UploadID:     receipt.UploadID,
+				UploadPrefix: receipt.Prefix,
+			})
+		},
+		OnActualUploadCompleted: func(info ActualUploadCompletedInfo) {
+			onActualCalled = true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	_, _ = mgr.UpdateSettings(UploadSettings{APIURL: cloudSrv.URL, ClientVersion: "1.2.17", Concurrency: 2})
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "hist1", Password: "password123"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.OpenRoot(context.Background(), rootDir); err != nil {
+		t.Fatal(err)
+	}
+	recRes, err := mgr.Reconcile(context.Background(), ReconcileOptions{Retry: false, Enqueue: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recRes.Confirmed != 1 {
+		t.Fatalf("期望对账确认 1 条历史已传数据，实际: %+v", recRes)
+	}
+	if !onUploadedCalled || onActualCalled {
+		t.Fatalf("历史对账只应触发 OnUploaded 而不触发 OnActualUploadCompleted: uploaded=%v actual=%v", onUploadedCalled, onActualCalled)
+	}
+	sum, err := store.QuerySummary(statsdb.StatsFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.KPI.TotalCount != 0 {
+		t.Fatalf("历史云端对账不应凭空新增未扫描条目到 episodes，实际 TotalCount=%d", sum.KPI.TotalCount)
 	}
 }
