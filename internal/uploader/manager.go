@@ -1005,7 +1005,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 	}()
 
 	result := ReconcileResult{}
-	candidates := m.library.UploadCandidates(automatic)
+	candidates := m.library.ReconcileCandidates(automatic, opts.IncludeUploaded)
 
 	for offset := 0; offset < len(candidates); offset += 100 {
 		if ctx.Err() != nil || m.cloud.AssertAllowed() != nil {
@@ -1069,6 +1069,45 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 			}
 			result.Checked++
 			sourceID := strings.ReplaceAll(cand.Row.ID, "\\", "/")
+
+			// 本地已标“已上传”的条目：仅做云端复核，不删除本地回执、不触发入队上传
+			if cand.Row.Uploaded {
+				if conf, ok := confirmedMap[sourceID]; ok {
+					result.Verified++
+					prevState, hasPrev := m.cloud.GetUploadState(cand.Row.ID)
+					if !hasPrev || prevState.Status != "completed" || prevState.Error != "" {
+						m.cloud.UpdateUploadState(cand.Row.ID, func(st *UploadTaskState) {
+							if st.UUID == "" {
+								st.UUID = cand.Row.UUID
+							}
+							if conf.UploadID != "" {
+								st.UploadID = conf.UploadID
+							}
+							if conf.Prefix != "" {
+								st.Prefix = conf.Prefix
+							}
+							st.Status = "completed"
+							st.Progress = 1
+							if conf.CompletedAt != "" {
+								st.CompletedAt = conf.CompletedAt
+							}
+							st.CurrentFile = ""
+							st.Error = ""
+							st.RetryAtUnixMs = 0
+							st.RetryCount = 0
+							st.ManualRetryOnly = false
+							st.SpeedBytesPerSecond = 0
+						}, true)
+					}
+				} else {
+					result.MissingOnCloud++
+					result.Errors = append(result.Errors, ReconcileError{
+						ID:    cand.Row.ID,
+						Error: "本地已标已上传（存在 .qc_upload.json），但云端未查到上传完成记录",
+					})
+				}
+				continue
+			}
 
 			if conf, ok := confirmedMap[sourceID]; ok {
 				if automatic {
@@ -1208,9 +1247,11 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 	m.lastReconcile = &resCopy
 	m.mu.Unlock()
 
-	if result.Queued > 0 || result.Confirmed > 0 {
+	if result.Queued > 0 || result.Confirmed > 0 || result.Verified > 0 || result.MissingOnCloud > 0 {
 		if opts.Enqueue {
 			m.appendLog(fmt.Sprintf("核对与入队：检查 %d 条，云端已确认 %d 条，加入上传队列 %d 条", result.Checked, result.Confirmed, result.Queued))
+		} else if opts.IncludeUploaded {
+			m.appendLog(fmt.Sprintf("云端核对：检查 %d 条，已上传复核通过 %d 条，新确认补回执 %d 条，云端缺失 %d 条", result.Checked, result.Verified, result.Confirmed, result.MissingOnCloud))
 		} else {
 			m.appendLog(fmt.Sprintf("云端核对：检查 %d 条，已确认完成 %d 条", result.Checked, result.Confirmed))
 		}

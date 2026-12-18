@@ -309,8 +309,9 @@ type OSSConfigSnapshot struct {
 
 // ReconcileOptions 描述对账与入队控制的具名参数
 type ReconcileOptions struct {
-	Retry   bool // 是否重试处于退避冷却期内的失败条目
-	Enqueue bool // 是否将待上传合格条目加入上传队列（false 表示仅核对云端状态，不自动上传）
+	Retry           bool // 是否重试处于退避冷却期内的失败条目
+	Enqueue         bool // 是否将待上传合格条目加入上传队列（false 表示仅核对云端状态，不自动上传）
+	IncludeUploaded bool // 是否同时复核本地已标“已上传”（存在 .qc_upload.json）的条目
 }
 
 // LiveStateSnapshot 描述推送给前端的完整实时状态快照
@@ -336,10 +337,12 @@ type ReconcileError struct {
 
 // ReconcileResult 描述一次对账/恢复上传统计结果
 type ReconcileResult struct {
-	Checked   int              `json:"checked"`   // 已向云端核对条数
-	Confirmed int              `json:"confirmed"` // 已核对确认完成条数
-	Queued    int              `json:"queued"`    // 新加入上传队列条数
-	Errors    []ReconcileError `json:"errors"`    // 异常条目列表
+	Checked        int              `json:"checked"`        // 已向云端核对条数
+	Confirmed      int              `json:"confirmed"`      // 本地原未标已上传、经云端确认补写回执条数
+	Verified       int              `json:"verified"`       // 本地已标已上传、经云端复核确认一致条数
+	MissingOnCloud int              `json:"missingOnCloud"` // 本地已标已上传、但云端未查到完成记录的异常条数
+	Queued         int              `json:"queued"`         // 新加入上传队列条数
+	Errors         []ReconcileError `json:"errors"`         // 异常条目列表
 }
 
 // CloudAPIError 描述云端接口返回的业务错误（含状态码与恢复详情）

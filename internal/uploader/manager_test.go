@@ -723,3 +723,119 @@ func TestRecordTaskErrorStateClassification(t *testing.T) {
 		t.Fatalf("临时错误状态异常: %+v", st2)
 	}
 }
+
+func TestReconcileIncludeUploaded(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: ClientVersion,
+				LatestVersion:   ClientVersion,
+				LeaseSeconds:    30,
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-reconcile",
+				"user":  CloudUser{ID: "u-rec", Username: "inspector-rec"},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  CloudUser{ID: "u-rec", Username: "inspector-rec"},
+				"tasks": []CloudTask{},
+				"items": []CloudItem{},
+			})
+		case "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Uploads: []UploadStatusConfirmed{
+					{SourceID: "T1/ep-ok", UploadID: "up-ok", Prefix: "p/ok", CompletedAt: "2026-12-17T00:00:00Z"},
+					{SourceID: "T1/ep-backfill", UploadID: "up-bf", Prefix: "p/bf", CompletedAt: "2026-12-17T00:01:00Z"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dataRoot := filepath.Join(t.TempDir(), "data_original")
+	makeEpisode := func(uuid string, withReceipt bool) string {
+		dir := filepath.Join(dataRoot, "T1", uuid)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fin := filepath.Join(dir, uuid+"_FIN.mcap")
+		if err := os.WriteFile(fin, []byte("mcap-data-"+uuid), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteEpisodeStatus(dir, "pass"); err != nil {
+			t.Fatal(err)
+		}
+		if withReceipt {
+			if _, err := WriteUploadReceipt(dir, fin, UploadConfirmation{
+				UploadID:    "up-local-" + uuid,
+				Prefix:      "p/" + uuid,
+				CompletedAt: "2026-12-17T00:00:00Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	makeEpisode("ep-ok", true)
+	missingDir := makeEpisode("ep-missing", true)
+	makeEpisode("ep-backfill", false)
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:        t.TempDir(),
+		CloudHTTPClient: cloudSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:         cloudSrv.URL,
+		ClientVersion:  ClientVersion,
+		Concurrency:    2,
+		NetWaitMinutes: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector-rec", Password: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.library.Open(dataRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认 IncludeUploaded=false：跳过已上传的 2 条，仅检查 ep-backfill 并补回执 + 同步 upload_tasks
+	res1, err := mgr.Reconcile(context.Background(), ReconcileOptions{Enqueue: false, IncludeUploaded: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Checked != 1 || res1.Confirmed != 1 || res1.Verified != 0 || res1.MissingOnCloud != 0 {
+		t.Fatalf("默认仅核对结果异常: %+v", res1)
+	}
+	if st, ok := mgr.cloud.GetUploadState("T1/ep-backfill"); !ok || st.Status != "completed" || st.UploadID != "up-bf" {
+		t.Fatalf("补回执后 upload_tasks 状态未同步为 completed: ok=%v st=%+v", ok, st)
+	}
+
+	// 2. IncludeUploaded=true：复核全部 3 条已上传条目（2 条一致，1 条云端缺失且不删除本地回执）
+	res2, err := mgr.Reconcile(context.Background(), ReconcileOptions{Enqueue: false, IncludeUploaded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Checked != 3 || res2.Verified != 2 || res2.Confirmed != 0 || res2.MissingOnCloud != 1 || len(res2.Errors) != 1 {
+		t.Fatalf("全量复核结果异常: %+v", res2)
+	}
+	if res2.Errors[0].ID != "T1/ep-missing" {
+		t.Fatalf("期望异常条目为 T1/ep-missing，实际=%+v", res2.Errors)
+	}
+	if _, err := os.Stat(filepath.Join(missingDir, uploadReceiptFile)); err != nil {
+		t.Fatalf("复核模式不应删除本地 .qc_upload.json: %v", err)
+	}
+}

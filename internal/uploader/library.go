@@ -682,6 +682,11 @@ type UploadCandidate struct {
 
 // UploadCandidates 筛选符合上传条件的候选列表（合格且未上传；自动模式下包含待质检），并在多目录间轮询交错排布
 func (l *UploadLibrary) UploadCandidates(automatic bool) []UploadCandidate {
+	return l.ReconcileCandidates(automatic, false)
+}
+
+// ReconcileCandidates 筛选参与云端状态核对的候选列表；当 includeUploaded 为 true 时，额外包含本地已标已上传的条目用于复核
+func (l *UploadLibrary) ReconcileCandidates(automatic, includeUploaded bool) []UploadCandidate {
 	snap := l.Snapshot()
 	// 按目录顺序分组，随后轮询交错挑选，均衡多块硬盘的读写吞吐（对齐 1.2.18 candidateBatches）
 	rootOrder := make([]string, 0, len(snap.Directories))
@@ -690,7 +695,7 @@ func (l *UploadLibrary) UploadCandidates(automatic bool) []UploadCandidate {
 		rootOrder = append(rootOrder, d.Path)
 	}
 	for _, ep := range snap.Episodes {
-		if ep.Error != "" || ep.Uploaded {
+		if ep.Error != "" || (!includeUploaded && ep.Uploaded) {
 			continue
 		}
 		if ep.Status != "pass" && !(automatic && ep.Status == "pending") {

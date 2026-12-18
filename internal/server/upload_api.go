@@ -21,8 +21,9 @@ type uploadIDRequest struct {
 }
 
 type uploadReconcileRequest struct {
-	Retry   bool  `json:"retry"`   // 是否强制重试处于退避期的失败条目
-	Enqueue *bool `json:"enqueue"` // 是否加入队列并立即开始上传（nil 时默认 true）
+	Retry           bool  `json:"retry"`           // 是否强制重试处于退避期的失败条目
+	Enqueue         *bool `json:"enqueue"`         // 是否加入队列并立即开始上传（nil 时默认 true）
+	IncludeUploaded bool  `json:"includeUploaded"` // 是否同时复核本地已标“已上传”的条目
 }
 
 type uploadOSSCredentialsRequest struct {
@@ -231,8 +232,9 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			enqueue = *req.Enqueue
 		}
 		res, err := mgr.Reconcile(r.Context(), uploader.ReconcileOptions{
-			Retry:   req.Retry,
-			Enqueue: enqueue,
+			Retry:           req.Retry,
+			Enqueue:         enqueue,
+			IncludeUploaded: req.IncludeUploaded,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})

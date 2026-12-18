@@ -204,8 +204,16 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadCheckOnlyBtn.disabled = true;
       el.uploadCheckOnlyBtn.textContent = "核对中...";
       try {
-        const res = await apiJSON("/api/upload/reconcile", "POST", { retry: false, enqueue: false });
-        showNotice(`云端核对完成：检查 ${res.checked || 0} 条，已确认上传 ${res.confirmed || 0} 条（未触发上传）${res.errors?.length ? `，${res.errors.length} 条异常` : ""}`);
+        const res = await apiJSON("/api/upload/reconcile", "POST", { retry: false, enqueue: false, includeUploaded: true });
+        const parts = [
+          `检查 ${res.checked || 0} 条`,
+          `已上传复核通过 ${res.verified || 0} 条`,
+          `新确认补回执 ${res.confirmed || 0} 条`,
+        ];
+        if (res.missingOnCloud > 0) {
+          parts.push(`云端未查到 ${res.missingOnCloud} 条`);
+        }
+        showNotice(`云端核对完成：${parts.join("，")}（未触发上传）${res.errors?.length ? `，${res.errors.length} 条异常` : ""}`);
         if (res.errors?.length) {
           showError(res.errors.slice(0, 6).map((e) => `${e.id}: ${e.error}`).join("；"));
         }
