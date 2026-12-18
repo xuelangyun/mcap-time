@@ -2125,12 +2125,15 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		st.Error = ""
 	}, true)
 
+	prepStart := time.Now()
 	if err := m.cloud.AssertReviewSynced(row.ID); err != nil {
 		return err
 	}
+	hashStart := time.Now()
 	m.activeHashWaiters.Add(1)
 	diskManifest, err := createManifestWithGate(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
 	m.activeHashWaiters.Add(-1)
+	hashDur := time.Since(hashStart)
 	if err != nil {
 		return err
 	}
@@ -2159,11 +2162,15 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	}
 
 	startedAt := time.Now()
+	authStart := time.Now()
 	authRes, err := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive)
+	authDur := time.Since(authStart)
 	if err != nil {
+		m.appendLog(fmt.Sprintf("⚠ 校验/授权中断：%s（CreateManifest %s，AuthorizeUpload %s）", row.ID, formatElapsed(hashDur), formatElapsed(authDur)))
 		return err
 	}
 	if authRes.completed {
+		m.appendLog(fmt.Sprintf("ℹ 校验/授权耗时：%s（CreateManifest %s，AuthorizeUpload %s，云端已完成）", row.ID, formatElapsed(hashDur), formatElapsed(authDur)))
 		return nil
 	}
 	authResp := authRes.authResp
@@ -2193,7 +2200,8 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		st.Status = "uploading"
 	}, true)
 
-	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s）", row.ID, len(diskManifest), formatByteSize(totalBytes)))
+	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s；CreateManifest %s，AuthorizeUpload %s）", row.ID, len(diskManifest), formatByteSize(totalBytes), formatElapsed(hashDur), formatElapsed(authDur)))
+	transferStart := time.Now()
 
 	endpointHost := m.resolveUploadEndpoint(ctx, settings.UseInternalEndpoint)
 	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID, endpointHost)
@@ -2397,6 +2405,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		}(entry)
 	}
 	wg.Wait()
+	transferDur := time.Since(transferStart)
 
 	if firstErr != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", firstErr.Error(), totalBytes, startedAt, "")
@@ -2429,7 +2438,9 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
 		return err
 	}
+	completeStart := time.Now()
 	compResp, err := m.cloud.CompleteUpload(ctx, authResp.UploadID, authResp.Resumed)
+	completeDur := time.Since(completeStart)
 	if err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
 		return err
@@ -2438,7 +2449,8 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	if compResp.Upload != nil {
 		completedAt = compResp.Upload.CompletedAt
 	}
-	receipt, err := m.completeLocalReceipt(row, authResp.UploadID, authResp.Prefix, completedAt)
+	timingSuffix := fmt.Sprintf("（传输 %s，确认 %s，总计 %s）", formatElapsed(transferDur), formatElapsed(completeDur), formatElapsed(time.Since(prepStart)))
+	receipt, err := m.completeLocalReceiptWithLog(row, authResp.UploadID, authResp.Prefix, completedAt, timingSuffix)
 	if err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, completedAt)
 		return err
@@ -3087,6 +3099,10 @@ func (m *Manager) notifyActualUploadCompleted(
 }
 
 func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, completedAt string) (*UploadReceipt, error) {
+	return m.completeLocalReceiptWithLog(row, uploadID, prefix, completedAt, "")
+}
+
+func (m *Manager) completeLocalReceiptWithLog(row EpisodeRow, uploadID, prefix, completedAt, logSuffix string) (*UploadReceipt, error) {
 	if completedAt == "" {
 		completedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -3125,7 +3141,7 @@ func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, complet
 	if receipt != nil && m.opts.OnUploaded != nil {
 		m.opts.OnUploaded(row.UUID, *receipt)
 	}
-	m.appendLog(fmt.Sprintf("✔ 上传完成并写入回执：%s", row.ID))
+	m.appendLog(fmt.Sprintf("✔ 上传完成并写入回执：%s%s", row.ID, logSuffix))
 	return receipt, nil
 }
 
