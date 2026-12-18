@@ -453,7 +453,7 @@ func (m *Manager) Close() {
 	m.cancel()
 	m.stopActiveTasks()
 	m.bgWG.Wait()
-	_ = m.cloud.persistLocalSnapshot()
+	_ = m.cloud.persistAccountMeta()
 }
 
 func (m *Manager) appendLog(msg string) {

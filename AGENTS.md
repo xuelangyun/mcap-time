@@ -22,12 +22,12 @@
   - `discover.go`：目录联动展开，识别父目录下的 `data_original` 与 `fail_data`（自动忽略 `yujian` 等无关目录），支持选 `data_original` 时自动联动同级 `fail_data`。
 - `internal/qcmeta/`：只读解析单条数据目录内的 `.qc_pass`、`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json`、`meta.before-qc.json`、`metadata.yaml`，提取操作时间与任务目录结构。
 - `internal/schedule/`：解析 `人员.txt`（支持默认时段、按日期排班与跨午夜时段），按优先规则匹配采集人员，提供 `StripDriveToRelativePath` 剥离盘符生成相对路径。
-- `internal/statsdb/`：SQLite v2 持久化与统计查询导出（`store.go`、`upload_store.go`、`ingest.go`、`query.go`、`export.go`），含全量 13 张表 DDL 中文注释、旧版库自动 `.bak.<timestamp>` 备份重建、上传域 6 张表 CRUD、上传直入库合并、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
+- `internal/statsdb/`：SQLite v3 持久化与统计查询导出（`store.go`、`upload_store.go`、`ingest.go`、`query.go`、`export.go`），含全量 15 张表 DDL 中文注释、旧版库自动 `.bak.<timestamp>` 备份重建、上传域 8 张表 CRUD（含行级 `upload_tasks` / `upload_reviews`）、上传直入库合并、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
-- `internal/uploader/`：独立「数据上传」业务引擎与高效纯 Go OSS 传输器，业务逻辑对齐 MCAP Inspector `1.2.18`（可配置客户端版本号、云端账号登录/注册/租约、多目录并发挂载与防重叠/跨盘去重/轮询调度、两级目录与清单 SHA-256 校验、`/api/uploads/status` 对账、`/api/uploads/authorize` 授权与 `RESUME_METADATA_MISMATCH` / `PASS_REQUIRED` / `REVIEW_NOT_FOUND` 自动恢复、`.qc_upload.json` 原子回执、自动验收、定时 `/api/packages` 按盘清单同步与进度上报、OSS 内网端点 60s 自动探测与 10m 失败回退公网；配置、多目录列表、账号、STS/AK 凭据、全量上传 JSON 记录与元数据防损备份全部写入 SQLite，磁盘仅留 `checkpoints/`；添加目录后仅核对状态、由用户手动触发上传，已登录状态可查看完整 OSS 配置与授权凭据，支持未开传前按需获取并复制；实际上传完成经 `/complete` 后直接计入人员时长统计），传输层采用共享 Keep-Alive 连接池、自适应分片（4~64 MiB）与分片并发阶梯分配（1~12 路）、`.ucp` 断点续传、`HeadObject` 完整校验秒跳、`DynamicLimiter` 并发控制、断网等待恢复及无进展看门狗。
+- `internal/uploader/`：独立「数据上传」业务引擎与高效纯 Go OSS 传输器，业务逻辑对齐 MCAP Inspector `1.2.19`（可配置客户端版本号、云端账号登录/注册/租约、多目录并发挂载与防重叠/跨盘去重/轮询调度、两级目录与清单 SHA-256 校验、`/api/uploads/status` 对账、`/api/uploads/authorize` 授权与 `RESUME_METADATA_MISMATCH` / `PASS_REQUIRED` / `REVIEW_NOT_FOUND` 自动恢复、`.qc_upload.json` 原子回执、自动验收与错误分级重试、定时 `/api/packages` 按盘清单同步与进度上报、OSS 内网端点 60s 自动探测与 10m 失败回退公网；配置、多目录列表、账号、行级任务/质检同步状态、STS/AK 凭据、全量上传 JSON 记录与元数据防损备份全部写入 SQLite，磁盘仅留 `checkpoints/`；添加目录后仅核对状态、由用户手动触发上传，已登录状态可查看完整 OSS 配置与授权凭据，支持未开传前按需获取并复制；实际上传完成经 `/complete` 后直接计入人员时长统计），传输层采用共享 Keep-Alive 连接池、自适应分片（4~64 MiB）与分片并发阶梯分配（1~12 路）、`.ucp` 断点续传、`HeadObject` 完整校验秒跳、`DynamicLimiter` 并发控制、断网等待恢复及无进展看门狗。
 - `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`upload_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理、独立数据上传及视频流/MP4 播放。
 - `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染，明细表分批构建并采用行级事件委托；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/upload.js` 按需加载独立「数据上传」页签与 SSE 实时看板；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
-- `docs/`：按模块拆分为 5 份独立技术文档——[scan.md](docs/scan.md)（目录扫描与视频播放）、[stats.md](docs/stats.md)（质检排班与统计导出）、[upload.md](docs/upload.md)（独立上传引擎与云端/OSS 协议）、[database.md](docs/database.md)（SQLite Schema v2 架构与迁移）及 [data-fixtures.md](docs/data-fixtures.md)（脱敏样本格式规范与离线构造基准）。
+- `docs/`：按模块拆分为 5 份独立技术文档——[scan.md](docs/scan.md)（目录扫描与视频播放）、[stats.md](docs/stats.md)（质检排班与统计导出）、[upload.md](docs/upload.md)（独立上传引擎与云端/OSS 协议）、[database.md](docs/database.md)（SQLite Schema v3 架构与 exe 对照迁移）及 [data-fixtures.md](docs/data-fixtures.md)（脱敏样本格式规范与离线构造基准）。
 
 ## 3. 核心业务规则与防回归红线
 
@@ -85,6 +85,8 @@
   ```
 
 ## 5. 持续改进记录
+
+- **2026-12-17**：完成 SQLite Schema v3 行级重构（[internal/statsdb](internal/statsdb)、[internal/uploader/cloud.go](internal/uploader/cloud.go)）：业务表由 13 张升级为 15 张，将 `upload_accounts` 中整块覆写的 4 个大 JSON 列拆分为行级表 `upload_tasks`（对应 exe `cloud-state.json` `local.uploads[id]`，仅状态跃迁单行 `UPSERT`，高频进度纯内存）与 `upload_reviews`（按 `sync_status`=`pending|synced|failed` 与 `seq` FIFO 合并对应 exe 的 `pendingReviews`/`reviews`/`reviewSyncFailures`）；同步 `upload_settings.client_version` 默认值至 `1.2.19`，补充 `episodes`/`upload_records` 高频组合索引，并在 [docs/database.md](docs/database.md) 新增与 MCAP-Inspector（exe）持久化逻辑 1:1 对照表便于后续 AI 对比升级。
 
 - **2026-12-17**：遵循 [Chrome Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance) 优化前端整体布局、视觉层次与运行性能，并将该指南固化进 `AGENTS.md`：启用 `scrollbar-gutter: stable` 消除切页布局抖动，升级吸顶毛玻璃顶栏、胶囊分段页签、KPI 卡片容器查询自适应（`@container`）及 `<dialog>` 原生 `@starting-style` 进出场过渡；为数据表格行与卡片启用 `content-visibility: auto` 与 `contain: layout style`；重构「数据上传」列表渲染为复用表格骨架与保留滚动位置，并将折叠态实时日志改为按需展开渲染以显著降低高频 SSE 下的主线程开销。
 

@@ -17,7 +17,7 @@ type UploadSettingsRecord struct {
 	UpdatedAt           string  // 最近更新时间（RFC3339）
 }
 
-// UploadAccountRecord 描述云端账号凭据与会话本地状态记录（对应 upload_accounts 表）
+// UploadAccountRecord 描述云端账号凭据与汇总计数记录（对应 upload_accounts 表，及 exe device.json + cloud-state.json 顶层字段）
 type UploadAccountRecord struct {
 	UserID                  string // 云端用户唯一标识
 	Username                string // 登录用户名
@@ -25,13 +25,54 @@ type UploadAccountRecord struct {
 	SupplierAbbr            string // 供应商 OSS 前缀
 	IsActive                bool   // 是否为当前活跃登录账号
 	DeviceCredentialEncoded string // 编码后的设备凭据载荷
-	ReviewCount             int    // 累计质检提交计数
-	UploadsStateJSON        string // 上传状态映射 JSON
-	PendingReviewsJSON      string // 待同步质检记录队列 JSON
-	ReviewsCacheJSON        string // 已确认云端 review 缓存 JSON
-	ReviewSyncFailuresJSON  string // 质检同步失败记录 JSON
-	StatisticsJSON          string // 最近一次云端统计 JSON
+	ReviewCount             int    // 累计质检提交计数（对应 exe local.reviewCount）
+	StatisticsJSON          string // 最近一次云端统计 JSON（对应 exe state.statistics）
 	UpdatedAt               string // 最近更新时间（RFC3339）
+}
+
+// UploadTaskRow 描述单条数据的实时上传任务状态行（对应 upload_tasks 表，及 exe cloud-state.json local.uploads[sourceId]）
+type UploadTaskRow struct {
+	UserID           string  // 归属云端账号 ID
+	SourceID         string  // 归一化条目两级 ID（task/uuid）
+	EpisodeID        string  // 数据 UUID 文件夹名
+	Status           string  // 任务状态（queued/preparing/uploading/verifying/completed/paused/error/cancelled）
+	UploadID         string  // 云端授权 ID
+	Prefix           string  // OSS 目标前缀
+	Progress         float64 // 传输进度（0..1）
+	TransferredBytes int64   // 已传输字节数
+	TotalBytes       int64   // 数据包总字节数
+	SpeedBytesPerSec float64 // 最近滑窗速率（B/s）
+	CurrentFile      string  // 当前传输的相对文件
+	PartSize         int64   // 当前文件分片大小
+	PartCount        int     // 当前文件分片数
+	PartParallel     int     // 当前文件分片并发度
+	ErrorMessage     string  // 最近错误信息
+	RecoveryNote     string  // 云端元数据恢复提示
+	RetryAtUnixMs    int64   // 下次自动重试时间戳（毫秒）
+	RetryCount       int     // 连续自动重试次数
+	ManualRetryOnly  bool    // 是否需人工修正（禁止自动重试）
+	CompletedAt      string  // 完成时间（ISO8601）
+	UpdatedAt        string  // 最近更新时间（RFC3339Nano）
+}
+
+// UploadReviewRow 描述单条数据的质检同步状态行（对应 upload_reviews 表，合并对应 exe pendingReviews / reviews / reviewSyncFailures）
+type UploadReviewRow struct {
+	UserID         string // 归属云端账号 ID
+	SourceID       string // 归一化条目 ID（task/uuid）
+	EpisodeID      string // 数据 UUID 文件夹名
+	SyncStatus     string // 同步状态：pending | synced | failed
+	ReviewID       string // 云端确认返回的 reviewId（synced 时有效）
+	ReviewStatus   string // 质检结论（pass/fail/pending）
+	ReviewUserID   string // 云端质检员用户 ID
+	Resumable      bool   // 是否允许跨账号断点续传
+	UploadStatus   string // 云端关联上传状态
+	ErrorCode      string // 同步失败错误码（failed 时有效）
+	ErrorMessage   string // 同步失败说明（failed 时有效）
+	FailedAt       string // 同步失败时间（failed 时有效）
+	SubmissionJSON string // 原始提交载荷 JSON（pending / failed 时有效）
+	ReviewJSON     string // 云端确认返回的 CloudReviewRecord JSON（synced 时有效）
+	Seq            int64  // 待同步入队顺序（保证 pending 按 FIFO 顺序 flush）
+	UpdatedAt      string // 最近更新时间（RFC3339Nano）
 }
 
 // UploadSTSCredentialRecord 描述当前账号最近获取的 OSS 授权凭据缓存（对应 upload_sts_credentials 表）
@@ -127,7 +168,7 @@ func (s *Store) SaveUploadSettings(rec UploadSettingsRecord) error {
 	now := time.Now().Format(time.RFC3339)
 	ver := strings.TrimSpace(rec.ClientVersion)
 	if ver == "" {
-		ver = "1.2.18"
+		ver = "1.2.19"
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO upload_settings (id, api_url, client_version, auto_follow_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at)
@@ -144,15 +185,14 @@ func (s *Store) SaveUploadSettings(rec UploadSettingsRecord) error {
 	return err
 }
 
-// LoadActiveUploadAccount 读取当前设备的活跃登录账号及状态快照
+// LoadActiveUploadAccount 读取当前设备的活跃登录账号（对应 exe device.json 活跃账号）
 func (s *Store) LoadActiveUploadAccount() (UploadAccountRecord, bool, error) {
 	if s == nil || s.db == nil {
 		return UploadAccountRecord{}, false, nil
 	}
 	return s.scanUploadAccount(`
 		SELECT user_id, username, supplier, supplier_abbr, is_active, device_credential_encoded,
-		       review_count, uploads_state_json, pending_reviews_json, reviews_cache_json, review_sync_failures_json,
-		       statistics_json, updated_at
+		       review_count, statistics_json, updated_at
 		FROM upload_accounts
 		WHERE is_active = 1
 		ORDER BY updated_at DESC
@@ -160,15 +200,14 @@ func (s *Store) LoadActiveUploadAccount() (UploadAccountRecord, bool, error) {
 	`)
 }
 
-// LoadUploadAccountByID 按用户 ID 读取已保存的账号状态快照（用于切换登录恢复历史缓存）
+// LoadUploadAccountByID 按用户 ID 读取已保存的账号元数据（用于切换登录恢复账号上下文）
 func (s *Store) LoadUploadAccountByID(userID string) (UploadAccountRecord, bool, error) {
 	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" {
 		return UploadAccountRecord{}, false, nil
 	}
 	return s.scanUploadAccount(`
 		SELECT user_id, username, supplier, supplier_abbr, is_active, device_credential_encoded,
-		       review_count, uploads_state_json, pending_reviews_json, reviews_cache_json, review_sync_failures_json,
-		       statistics_json, updated_at
+		       review_count, statistics_json, updated_at
 		FROM upload_accounts
 		WHERE user_id = ?
 	`, strings.TrimSpace(userID))
@@ -179,8 +218,7 @@ func (s *Store) scanUploadAccount(query string, args ...any) (UploadAccountRecor
 	var activeInt int
 	err := s.db.QueryRow(query, args...).Scan(
 		&rec.UserID, &rec.Username, &rec.Supplier, &rec.SupplierAbbr, &activeInt, &rec.DeviceCredentialEncoded,
-		&rec.ReviewCount, &rec.UploadsStateJSON, &rec.PendingReviewsJSON, &rec.ReviewsCacheJSON, &rec.ReviewSyncFailuresJSON,
-		&rec.StatisticsJSON, &rec.UpdatedAt,
+		&rec.ReviewCount, &rec.StatisticsJSON, &rec.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return UploadAccountRecord{}, false, nil
@@ -192,7 +230,7 @@ func (s *Store) scanUploadAccount(query string, args ...any) (UploadAccountRecor
 	return rec, true, nil
 }
 
-// SaveUploadAccount 保存或更新云端账号记录及其全量 JSON 状态；活跃账号会互斥取消其他账号的活跃标记
+// SaveUploadAccount 保存或更新云端账号基础信息与汇总计数；活跃账号会互斥取消其他账号的活跃标记
 func (s *Store) SaveUploadAccount(rec UploadAccountRecord) error {
 	if s == nil || s.db == nil || strings.TrimSpace(rec.UserID) == "" {
 		return nil
@@ -210,17 +248,11 @@ func (s *Store) SaveUploadAccount(rec UploadAccountRecord) error {
 		}
 	}
 
-	uploadsJSON := nonEmptyJSON(rec.UploadsStateJSON, "{}")
-	pendingJSON := nonEmptyJSON(rec.PendingReviewsJSON, "[]")
-	reviewsJSON := nonEmptyJSON(rec.ReviewsCacheJSON, "{}")
-	failuresJSON := nonEmptyJSON(rec.ReviewSyncFailuresJSON, "{}")
-
 	if _, err := tx.Exec(`
 		INSERT INTO upload_accounts (
 			user_id, username, supplier, supplier_abbr, is_active, device_credential_encoded,
-			review_count, uploads_state_json, pending_reviews_json, reviews_cache_json, review_sync_failures_json,
-			statistics_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			review_count, statistics_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id) DO UPDATE SET
 			username = excluded.username,
 			supplier = excluded.supplier,
@@ -228,21 +260,17 @@ func (s *Store) SaveUploadAccount(rec UploadAccountRecord) error {
 			is_active = excluded.is_active,
 			device_credential_encoded = excluded.device_credential_encoded,
 			review_count = excluded.review_count,
-			uploads_state_json = excluded.uploads_state_json,
-			pending_reviews_json = excluded.pending_reviews_json,
-			reviews_cache_json = excluded.reviews_cache_json,
-			review_sync_failures_json = excluded.review_sync_failures_json,
 			statistics_json = excluded.statistics_json,
 			updated_at = excluded.updated_at
 	`, rec.UserID, rec.Username, rec.Supplier, rec.SupplierAbbr, boolToInt(rec.IsActive), rec.DeviceCredentialEncoded,
-		rec.ReviewCount, uploadsJSON, pendingJSON, reviewsJSON, failuresJSON, rec.StatisticsJSON, now); err != nil {
+		rec.ReviewCount, rec.StatisticsJSON, now); err != nil {
 		return err
 	}
 
 	return tx.Commit()
 }
 
-// DeactivateUploadAccount 安全退出时停用账号并清除设备登录凭据（保留历史状态 JSON）
+// DeactivateUploadAccount 安全退出时停用账号并清除设备登录凭据（保留关联 upload_tasks / upload_reviews 历史行）
 func (s *Store) DeactivateUploadAccount(userID string) error {
 	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" {
 		return nil
@@ -255,6 +283,182 @@ func (s *Store) DeactivateUploadAccount(userID string) error {
 		    updated_at = ?
 		WHERE user_id = ?
 	`, now, strings.TrimSpace(userID))
+	return err
+}
+
+// LoadUploadTasksByUser 按账号加载全部上传任务状态行（对应 exe 初始化/登录时读取 local.uploads）
+func (s *Store) LoadUploadTasksByUser(userID string) ([]UploadTaskRow, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, source_id, episode_id, status, upload_id, prefix,
+		       progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+		       current_file, part_size, part_count, part_parallel,
+		       error_message, recovery_note, retry_at_unix_ms, retry_count, manual_retry_only,
+		       completed_at, updated_at
+		FROM upload_tasks
+		WHERE user_id = ?
+	`, strings.TrimSpace(userID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UploadTaskRow
+	for rows.Next() {
+		var r UploadTaskRow
+		var manualInt int
+		if err := rows.Scan(
+			&r.UserID, &r.SourceID, &r.EpisodeID, &r.Status, &r.UploadID, &r.Prefix,
+			&r.Progress, &r.TransferredBytes, &r.TotalBytes, &r.SpeedBytesPerSec,
+			&r.CurrentFile, &r.PartSize, &r.PartCount, &r.PartParallel,
+			&r.ErrorMessage, &r.RecoveryNote, &r.RetryAtUnixMs, &r.RetryCount, &manualInt,
+			&r.CompletedAt, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.ManualRetryOnly = manualInt == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertUploadTask 单行写入或更新一条上传任务状态（对应 exe cloud.cjs:uploadState(id, patch)）
+func (s *Store) UpsertUploadTask(row UploadTaskRow) error {
+	if s == nil || s.db == nil || strings.TrimSpace(row.UserID) == "" || strings.TrimSpace(row.SourceID) == "" {
+		return nil
+	}
+	updatedAt := strings.TrimSpace(row.UpdatedAt)
+	if updatedAt == "" {
+		updatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO upload_tasks (
+			user_id, source_id, episode_id, status, upload_id, prefix,
+			progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+			current_file, part_size, part_count, part_parallel,
+			error_message, recovery_note, retry_at_unix_ms, retry_count, manual_retry_only,
+			completed_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, source_id) DO UPDATE SET
+			episode_id = excluded.episode_id,
+			status = excluded.status,
+			upload_id = excluded.upload_id,
+			prefix = excluded.prefix,
+			progress = excluded.progress,
+			transferred_bytes = excluded.transferred_bytes,
+			total_bytes = excluded.total_bytes,
+			speed_bytes_per_sec = excluded.speed_bytes_per_sec,
+			current_file = excluded.current_file,
+			part_size = excluded.part_size,
+			part_count = excluded.part_count,
+			part_parallel = excluded.part_parallel,
+			error_message = excluded.error_message,
+			recovery_note = excluded.recovery_note,
+			retry_at_unix_ms = excluded.retry_at_unix_ms,
+			retry_count = excluded.retry_count,
+			manual_retry_only = excluded.manual_retry_only,
+			completed_at = excluded.completed_at,
+			updated_at = excluded.updated_at
+	`, strings.TrimSpace(row.UserID), strings.TrimSpace(row.SourceID), row.EpisodeID, row.Status, row.UploadID, row.Prefix,
+		row.Progress, row.TransferredBytes, row.TotalBytes, row.SpeedBytesPerSec,
+		row.CurrentFile, row.PartSize, row.PartCount, row.PartParallel,
+		row.ErrorMessage, row.RecoveryNote, row.RetryAtUnixMs, row.RetryCount, boolToInt(row.ManualRetryOnly),
+		row.CompletedAt, updatedAt)
+	return err
+}
+
+// DeleteUploadTask 删除单条上传任务状态行（对应 exe cloud.cjs:reopenReview 中的 delete local.uploads[id]）
+func (s *Store) DeleteUploadTask(userID, sourceID string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(sourceID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM upload_tasks WHERE user_id = ? AND source_id = ?`, strings.TrimSpace(userID), strings.TrimSpace(sourceID))
+	return err
+}
+
+// LoadUploadReviewsByUser 按账号加载全部质检同步状态行，按 seq 升序保持 pending FIFO 顺序
+func (s *Store) LoadUploadReviewsByUser(userID string) ([]UploadReviewRow, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT user_id, source_id, episode_id, sync_status,
+		       review_id, review_status, review_user_id, resumable, upload_status,
+		       error_code, error_message, failed_at,
+		       submission_json, review_json, seq, updated_at
+		FROM upload_reviews
+		WHERE user_id = ?
+		ORDER BY seq ASC, updated_at ASC
+	`, strings.TrimSpace(userID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UploadReviewRow
+	for rows.Next() {
+		var r UploadReviewRow
+		var resumableInt int
+		if err := rows.Scan(
+			&r.UserID, &r.SourceID, &r.EpisodeID, &r.SyncStatus,
+			&r.ReviewID, &r.ReviewStatus, &r.ReviewUserID, &resumableInt, &r.UploadStatus,
+			&r.ErrorCode, &r.ErrorMessage, &r.FailedAt,
+			&r.SubmissionJSON, &r.ReviewJSON, &r.Seq, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.Resumable = resumableInt == 1
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertUploadReview 单行写入或更新一条质检同步状态（对应 exe recordReview / flushPendingReviews / acceptAutomatically）
+func (s *Store) UpsertUploadReview(row UploadReviewRow) error {
+	if s == nil || s.db == nil || strings.TrimSpace(row.UserID) == "" || strings.TrimSpace(row.SourceID) == "" {
+		return nil
+	}
+	updatedAt := strings.TrimSpace(row.UpdatedAt)
+	if updatedAt == "" {
+		updatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO upload_reviews (
+			user_id, source_id, episode_id, sync_status,
+			review_id, review_status, review_user_id, resumable, upload_status,
+			error_code, error_message, failed_at,
+			submission_json, review_json, seq, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, source_id) DO UPDATE SET
+			episode_id = excluded.episode_id,
+			sync_status = excluded.sync_status,
+			review_id = excluded.review_id,
+			review_status = excluded.review_status,
+			review_user_id = excluded.review_user_id,
+			resumable = excluded.resumable,
+			upload_status = excluded.upload_status,
+			error_code = excluded.error_code,
+			error_message = excluded.error_message,
+			failed_at = excluded.failed_at,
+			submission_json = excluded.submission_json,
+			review_json = excluded.review_json,
+			seq = excluded.seq,
+			updated_at = excluded.updated_at
+	`, strings.TrimSpace(row.UserID), strings.TrimSpace(row.SourceID), row.EpisodeID, row.SyncStatus,
+		row.ReviewID, row.ReviewStatus, row.ReviewUserID, boolToInt(row.Resumable), row.UploadStatus,
+		row.ErrorCode, row.ErrorMessage, row.FailedAt,
+		row.SubmissionJSON, row.ReviewJSON, row.Seq, updatedAt)
+	return err
+}
+
+// DeleteUploadReview 删除单条质检同步状态行（对应 exe cloud.cjs:reopenReview 清理 review 状态）
+func (s *Store) DeleteUploadReview(userID, sourceID string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(sourceID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM upload_reviews WHERE user_id = ? AND source_id = ?`, strings.TrimSpace(userID), strings.TrimSpace(sourceID))
 	return err
 }
 

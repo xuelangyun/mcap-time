@@ -253,8 +253,8 @@ func TestSchemaCommentsAndMultiBatchAppend(t *testing.T) {
 			t.Fatalf("表 %s 缺少 SQL 中文注释", name)
 		}
 	}
-	if tableCount != 13 {
-		t.Fatalf("期望 13 张业务表，实际 %d", tableCount)
+	if tableCount != 15 {
+		t.Fatalf("期望 15 张业务表，实际 %d", tableCount)
 	}
 
 	// 第一批入库
@@ -339,8 +339,8 @@ func TestLegacyDatabaseAutoBackupAndRebuild(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
 		t.Fatalf("统计表数量失败: %v", err)
 	}
-	if tableCount != 13 {
-		t.Fatalf("重建后期望 13 张表，实际 %d", tableCount)
+	if tableCount != 15 {
+		t.Fatalf("重建后期望 15 张表，实际 %d", tableCount)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -369,7 +369,7 @@ func TestUploadTablesCRUD(t *testing.T) {
 	// 1. upload_settings
 	if err := store.SaveUploadSettings(UploadSettingsRecord{
 		APIURL:              "http://8.141.26.175",
-		ClientVersion:       "1.2.18",
+		ClientVersion:       "1.2.19",
 		UseInternalEndpoint: true,
 		Concurrency:         5,
 		NetWaitMinutes:      15,
@@ -377,7 +377,7 @@ func TestUploadTablesCRUD(t *testing.T) {
 		t.Fatalf("SaveUploadSettings 失败: %v", err)
 	}
 	setRec, found, err := store.LoadUploadSettings()
-	if err != nil || !found || setRec.ClientVersion != "1.2.18" || !setRec.UseInternalEndpoint || setRec.Concurrency != 5 {
+	if err != nil || !found || setRec.ClientVersion != "1.2.19" || !setRec.UseInternalEndpoint || setRec.Concurrency != 5 {
 		t.Fatalf("LoadUploadSettings 异常: found=%v err=%v rec=%+v", found, err, setRec)
 	}
 
@@ -390,10 +390,6 @@ func TestUploadTablesCRUD(t *testing.T) {
 		IsActive:                true,
 		DeviceCredentialEncoded: "enc-cred",
 		ReviewCount:             2,
-		UploadsStateJSON:        "{}",
-		PendingReviewsJSON:      "[]",
-		ReviewsCacheJSON:        "{}",
-		ReviewSyncFailuresJSON:  "{}",
 		StatisticsJSON:          "{}",
 	}); err != nil {
 		t.Fatalf("SaveUploadAccount 失败: %v", err)
@@ -402,6 +398,92 @@ func TestUploadTablesCRUD(t *testing.T) {
 	if err != nil || !found || act.UserID != "u-1" || act.ReviewCount != 2 {
 		t.Fatalf("LoadActiveUploadAccount 异常: found=%v err=%v act=%+v", found, err, act)
 	}
+
+	// 2.1 upload_tasks（行级更新与删除）
+	if err := store.UpsertUploadTask(UploadTaskRow{
+		UserID:          "u-1",
+		SourceID:        "PRT-001/ep-1",
+		EpisodeID:       "ep-1",
+		Status:          "error",
+		ErrorMessage:    "任务号不匹配",
+		RetryCount:      0,
+		ManualRetryOnly: true,
+	}); err != nil {
+		t.Fatalf("UpsertUploadTask 失败: %v", err)
+	}
+	tasks, err := store.LoadUploadTasksByUser("u-1")
+	if err != nil || len(tasks) != 1 || !tasks[0].ManualRetryOnly || tasks[0].Status != "error" {
+		t.Fatalf("LoadUploadTasksByUser 异常: err=%v tasks=%+v", err, tasks)
+	}
+	if err := store.UpsertUploadTask(UploadTaskRow{
+		UserID:          "u-1",
+		SourceID:        "PRT-001/ep-1",
+		EpisodeID:       "ep-1",
+		Status:          "completed",
+		UploadID:        "up-1",
+		Progress:        1,
+		ManualRetryOnly: false,
+	}); err != nil {
+		t.Fatalf("UpsertUploadTask 更新失败: %v", err)
+	}
+	tasks, err = store.LoadUploadTasksByUser("u-1")
+	if err != nil || len(tasks) != 1 || tasks[0].Status != "completed" || tasks[0].ManualRetryOnly {
+		t.Fatalf("LoadUploadTasksByUser 更新后异常: err=%v tasks=%+v", err, tasks)
+	}
+	if err := store.DeleteUploadTask("u-1", "PRT-001/ep-1"); err != nil {
+		t.Fatalf("DeleteUploadTask 失败: %v", err)
+	}
+	if tasks, err = store.LoadUploadTasksByUser("u-1"); err != nil || len(tasks) != 0 {
+		t.Fatalf("DeleteUploadTask 后期望为空: err=%v tasks=%+v", err, tasks)
+	}
+
+	// 2.2 upload_reviews（pending FIFO -> failed -> synced 行级流转）
+	if err := store.UpsertUploadReview(UploadReviewRow{
+		UserID:         "u-1",
+		SourceID:       "PRT-001/ep-2",
+		EpisodeID:      "ep-2",
+		SyncStatus:     "pending",
+		ReviewStatus:   "pass",
+		SubmissionJSON: `{"sourceId":"PRT-001/ep-2"}`,
+		Seq:            20,
+	}); err != nil {
+		t.Fatalf("UpsertUploadReview pending 20 失败: %v", err)
+	}
+	if err := store.UpsertUploadReview(UploadReviewRow{
+		UserID:         "u-1",
+		SourceID:       "PRT-001/ep-1",
+		EpisodeID:      "ep-1",
+		SyncStatus:     "pending",
+		ReviewStatus:   "pass",
+		SubmissionJSON: `{"sourceId":"PRT-001/ep-1"}`,
+		Seq:            10,
+	}); err != nil {
+		t.Fatalf("UpsertUploadReview pending 10 失败: %v", err)
+	}
+	revs, err := store.LoadUploadReviewsByUser("u-1")
+	if err != nil || len(revs) != 2 || revs[0].SourceID != "PRT-001/ep-1" || revs[1].SourceID != "PRT-001/ep-2" {
+		t.Fatalf("LoadUploadReviewsByUser FIFO 顺序异常: err=%v revs=%+v", err, revs)
+	}
+	if err := store.UpsertUploadReview(UploadReviewRow{
+		UserID:       "u-1",
+		SourceID:     "PRT-001/ep-1",
+		EpisodeID:    "ep-1",
+		SyncStatus:   "synced",
+		ReviewID:     "rev-1",
+		ReviewStatus: "pass",
+		Resumable:    true,
+		ReviewJSON:   `{"id":"rev-1","status":"pass"}`,
+	}); err != nil {
+		t.Fatalf("UpsertUploadReview synced 失败: %v", err)
+	}
+	if err := store.DeleteUploadReview("u-1", "PRT-001/ep-2"); err != nil {
+		t.Fatalf("DeleteUploadReview 失败: %v", err)
+	}
+	revs, err = store.LoadUploadReviewsByUser("u-1")
+	if err != nil || len(revs) != 1 || revs[0].SyncStatus != "synced" || !revs[0].Resumable {
+		t.Fatalf("LoadUploadReviewsByUser 流转后异常: err=%v revs=%+v", err, revs)
+	}
+
 	if err := store.DeactivateUploadAccount("u-1"); err != nil {
 		t.Fatalf("DeactivateUploadAccount 失败: %v", err)
 	}

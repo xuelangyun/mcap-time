@@ -16,8 +16,8 @@ import (
 	"mcap-time/internal/schedule"
 )
 
-// CurrentSchemaVersion 标识当前 SQLite 数据库架构版本号（v2 为重构后的统计+上传双域范式结构）
-const CurrentSchemaVersion = "2"
+// CurrentSchemaVersion 标识当前 SQLite 数据库架构版本号（v3 将上传任务状态与质检同步状态拆分为行级表，对齐 MCAP-Inspector exe 单条更新语义）
+const CurrentSchemaVersion = "3"
 
 const schemaDDL = `
 -- 数据库元信息表：记录当前 Schema 版本号与最近升级时间
@@ -144,6 +144,8 @@ CREATE INDEX IF NOT EXISTS idx_episodes_qc_status ON episodes(qc_status);
 CREATE INDEX IF NOT EXISTS idx_episodes_task_dir ON episodes(task_dir);
 CREATE INDEX IF NOT EXISTS idx_episodes_task_code ON episodes(task_code);
 CREATE INDEX IF NOT EXISTS idx_episodes_uploaded ON episodes(uploaded);
+CREATE INDEX IF NOT EXISTS idx_episodes_date_op ON episodes(operate_date, operator_code);
+CREATE INDEX IF NOT EXISTS idx_episodes_qc_uploaded ON episodes(qc_status, uploaded);
 
 -- 单条数据元数据原文附属表：剥离大 JSON 与长说明文本，保持主表紧凑高效
 CREATE TABLE IF NOT EXISTS episode_metadata (
@@ -194,11 +196,11 @@ CREATE TABLE IF NOT EXISTS episode_status_logs (
 
 CREATE INDEX IF NOT EXISTS idx_episode_status_logs_ep ON episode_status_logs(episode_id);
 
--- 独立数据上传配置表：存储上传模块全局设置（单行表）
+-- 独立数据上传配置表：存储上传模块全局设置（单行表，对应 exe upload-settings.json / cloud-settings.json）
 CREATE TABLE IF NOT EXISTS upload_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),      -- 固定主键 1（确保全局仅一行配置）
   api_url TEXT NOT NULL,                      -- 云端调度服务地址（如 http://8.141.26.175）
-  client_version TEXT NOT NULL DEFAULT '1.2.18', -- 上报云端的兼容客户端版本号
+  client_version TEXT NOT NULL DEFAULT '1.2.19', -- 上报云端的兼容客户端版本号
   auto_follow_version INTEGER NOT NULL DEFAULT 0, -- 是否自动跟随云端策略版本号（0/1）
   use_internal_endpoint INTEGER NOT NULL DEFAULT 0, -- 是否启用阿里云北京 OSS 内网（0/1）
   concurrency INTEGER NOT NULL DEFAULT 4,     -- 同时上传的数据包并发数（1~6）
@@ -206,22 +208,73 @@ CREATE TABLE IF NOT EXISTS upload_settings (
   updated_at TEXT NOT NULL                    -- 最近保存时间（RFC3339）
 );
 
--- 上传账号会话与状态表：按账号存储登录凭据、未完成任务与云端 review 缓存
+-- 上传账号会话表：按账号存储登录凭据与汇总计数（对应 exe device.json + cloud-state.json 顶层账号字段）
 CREATE TABLE IF NOT EXISTS upload_accounts (
-  user_id TEXT PRIMARY KEY,                   -- 云端用户唯一标识
+  user_id TEXT PRIMARY KEY,                   -- 云端用户唯一标识（对应 exe local.ownerId / device.user.id）
   username TEXT NOT NULL DEFAULT '',          -- 登录用户名
   supplier TEXT NOT NULL DEFAULT '',          -- 所属供应商名称
   supplier_abbr TEXT NOT NULL DEFAULT '',     -- 供应商 OSS 目录前缀（abbr）
-  is_active INTEGER NOT NULL DEFAULT 0,       -- 是否为当前设备活跃登录账号（0/1）
-  device_credential_encoded TEXT NOT NULL DEFAULT '', -- 编码后的设备 Token 与用户信息载荷
-  review_count INTEGER NOT NULL DEFAULT 0,    -- 累计提交质检计数
-  uploads_state_json TEXT NOT NULL DEFAULT '{}', -- 各条目上传任务状态映射（JSON）
-  pending_reviews_json TEXT NOT NULL DEFAULT '[]', -- 待同步云端的质检记录队列（JSON 数组）
-  reviews_cache_json TEXT NOT NULL DEFAULT '{}', -- 已确认云端 review 缓存映射（JSON）
-  review_sync_failures_json TEXT NOT NULL DEFAULT '{}', -- 质检同步异常记录映射（JSON）
-  statistics_json TEXT NOT NULL DEFAULT '',   -- 最近一次云端统计摘要（JSON）
+  is_active INTEGER NOT NULL DEFAULT 0,       -- 是否为当前设备活跃登录账号（0/1；对应 exe device.json 活跃态）
+  device_credential_encoded TEXT NOT NULL DEFAULT '', -- 编码后的设备 Token 与用户信息载荷（对应 exe device.json）
+  review_count INTEGER NOT NULL DEFAULT 0,    -- 累计提交质检计数（对应 exe local.reviewCount）
+  statistics_json TEXT NOT NULL DEFAULT '',   -- 最近一次云端统计摘要 JSON（对应 exe state.statistics）
   updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
 );
+
+-- 上传任务实时状态表（行级）：每条数据一行，对应 exe cloud-state.json 的 local.uploads[sourceId] 与 cloud.cjs:uploadState
+CREATE TABLE IF NOT EXISTS upload_tasks (
+  user_id TEXT NOT NULL,                      -- 归属云端账号 ID（关联 upload_accounts.user_id）
+  source_id TEXT NOT NULL,                    -- 归一化条目两级 ID（task/uuid，对应 exe local.uploads 的 key）
+  episode_id TEXT NOT NULL DEFAULT '',        -- 数据 UUID 文件夹名（对应 UploadTaskState.UUID）
+  status TEXT NOT NULL DEFAULT '',            -- 任务状态（queued/preparing/uploading/verifying/completed/paused/error/cancelled）
+  upload_id TEXT NOT NULL DEFAULT '',         -- 云端授权 ID（对应 uploadId）
+  prefix TEXT NOT NULL DEFAULT '',            -- OSS 目标前缀（对应 prefix）
+  progress REAL NOT NULL DEFAULT 0,           -- 传输进度（0..1）
+  transferred_bytes INTEGER NOT NULL DEFAULT 0, -- 已传输字节数（含续传跳过）
+  total_bytes INTEGER NOT NULL DEFAULT 0,     -- 数据包总字节数
+  speed_bytes_per_sec REAL NOT NULL DEFAULT 0, -- 最近滑窗传输速率（B/s）
+  current_file TEXT NOT NULL DEFAULT '',      -- 当前传输的相对文件路径
+  part_size INTEGER NOT NULL DEFAULT 0,       -- 当前文件分片大小（字节）
+  part_count INTEGER NOT NULL DEFAULT 0,      -- 当前文件分片总数
+  part_parallel INTEGER NOT NULL DEFAULT 0,   -- 当前文件分片并发度
+  error_message TEXT NOT NULL DEFAULT '',     -- 最近一次错误提示
+  recovery_note TEXT NOT NULL DEFAULT '',     -- 云端元数据恢复提示
+  retry_at_unix_ms INTEGER NOT NULL DEFAULT 0, -- 下次自动重试时间戳（毫秒）
+  retry_count INTEGER NOT NULL DEFAULT 0,     -- 连续自动重试次数（30s→5min 指数退避）
+  manual_retry_only INTEGER NOT NULL DEFAULT 0, -- 是否为需人工修正的确定性错误（0/1，禁止自动定时重试）
+  completed_at TEXT NOT NULL DEFAULT '',      -- 上传完成时间（ISO8601）
+  updated_at TEXT NOT NULL,                   -- 最近状态更新时间（RFC3339Nano）
+  PRIMARY KEY (user_id, source_id),
+  FOREIGN KEY (user_id) REFERENCES upload_accounts(user_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_tasks_user_status ON upload_tasks(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_upload_tasks_episode ON upload_tasks(episode_id);
+
+-- 质检记录同步状态表（行级）：合并对应 exe cloud-state.json 的 pendingReviews / reviews / reviewSyncFailures
+CREATE TABLE IF NOT EXISTS upload_reviews (
+  user_id TEXT NOT NULL,                      -- 归属云端账号 ID（关联 upload_accounts.user_id）
+  source_id TEXT NOT NULL,                    -- 归一化条目 ID（task/uuid，对应 exe review key）
+  episode_id TEXT NOT NULL DEFAULT '',        -- 数据 UUID 文件夹名
+  sync_status TEXT NOT NULL DEFAULT 'pending', -- 同步状态：pending（待同步）| synced（已确认）| failed（400/409/422 同步异常）
+  review_id TEXT NOT NULL DEFAULT '',         -- 云端确认返回的 reviewId（synced 时有效）
+  review_status TEXT NOT NULL DEFAULT '',     -- 质检结论（pass/fail/pending）
+  review_user_id TEXT NOT NULL DEFAULT '',    -- 云端质检员用户 ID
+  resumable INTEGER NOT NULL DEFAULT 0,       -- 是否允许跨账号断点续传（0/1）
+  upload_status TEXT NOT NULL DEFAULT '',     -- 云端关联上传状态
+  error_code TEXT NOT NULL DEFAULT '',        -- 同步失败错误码（如 REVIEW_UPLOAD_LOCKED；failed 时有效）
+  error_message TEXT NOT NULL DEFAULT '',     -- 同步失败说明（failed 时有效）
+  failed_at TEXT NOT NULL DEFAULT '',         -- 同步失败时间戳（RFC3339Nano；failed 时有效）
+  submission_json TEXT NOT NULL DEFAULT '',   -- 原始提交载荷 JSON（对应 exe pendingReviews / failure.record）
+  review_json TEXT NOT NULL DEFAULT '',       -- 云端确认返回的完整 CloudReviewRecord JSON（对应 exe local.reviews[id]）
+  seq INTEGER NOT NULL DEFAULT 0,             -- 待同步入队顺序（保证 pending 按 FIFO 顺序 flush，对应 exe pendingReviews 数组顺序）
+  updated_at TEXT NOT NULL,                   -- 最近更新时间（RFC3339Nano）
+  PRIMARY KEY (user_id, source_id),
+  FOREIGN KEY (user_id) REFERENCES upload_accounts(user_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_reviews_user_sync ON upload_reviews(user_id, sync_status, seq);
+CREATE INDEX IF NOT EXISTS idx_upload_reviews_episode ON upload_reviews(episode_id);
 
 -- OSS 授权凭据缓存表：保存当前账号最近获取的 AK/SK/SecurityToken 与授权前缀
 CREATE TABLE IF NOT EXISTS upload_sts_credentials (
@@ -271,6 +324,7 @@ CREATE TABLE IF NOT EXISTS upload_records (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_records_source_upload ON upload_records(source_id, upload_id);
 CREATE INDEX IF NOT EXISTS idx_upload_records_episode ON upload_records(episode_id);
 CREATE INDEX IF NOT EXISTS idx_upload_records_upload_id ON upload_records(upload_id);
+CREATE INDEX IF NOT EXISTS idx_upload_records_user_started ON upload_records(user_id, started_at DESC);
 
 -- 元数据与两阶段事务备份表：替代本地 metadata-recovery 零散 JSON 文件
 CREATE TABLE IF NOT EXISTS upload_metadata_backups (

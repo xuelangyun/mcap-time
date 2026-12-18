@@ -1,6 +1,6 @@
 # 独立数据上传引擎与云端 / OSS 协议
 
-本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.18` 云端交互协议、多目录挂载调度、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
+本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.19` 云端交互协议、多目录挂载调度、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
 
 ---
 
@@ -47,9 +47,11 @@
 
 除采集目录自身合规文件（`.qc_upload.json`、修复场景下的 `.qc_pass`/`meta.json`/`qc_record.json`/`.qc-cloud-recovery/`）外，上传管理器的全部运行状态已全面迁入 SQLite：
 
-- `upload_settings`：全局设置（云端 URL、`clientVersion`、内网开关、数据包并发数 1~6、断网等待上限）。
+- `upload_settings`：全局设置（云端 URL、`clientVersion` 默认 `1.2.19`、内网开关、数据包并发数 1~6、断网等待上限）。
 - `upload_directories`：持久化已挂载的多目录上传根目录列表（按添加顺序，启动时自动恢复）。
-- `upload_accounts`：登录账号、供应商信息、编码设备凭据、未同步/已缓存 review、上传队列任务进度、统计 JSON。
+- `upload_accounts`：轻量账号会话表（登录账号、供应商信息、编码设备凭据、`review_count`、统计 JSON）。
+- `upload_tasks`：行级上传任务状态表（主键 `(user_id, source_id)`，对应 exe `cloud-state.json` 的 `local.uploads[id]`，仅状态跃迁时单行 `UPSERT`，高频进度仅写内存）。
+- `upload_reviews`：行级质检同步状态表（主键 `(user_id, source_id)`，按 `sync_status`=`pending|synced|failed` 合并对应 exe 的 `pendingReviews`/`reviews`/`reviewSyncFailures`）。
 - `upload_sts_credentials`：当前登录账号最近获取的 AK/SK/SecurityToken 与授权前缀。
 - `upload_records`：每条任务授权与完成时的全量元数据文本（`meta_json`、`qc_record_json`、`manifest_json`、`receipt_json`）、字节数与耗时。
 - `upload_metadata_backups`：替代旧版 `metadata-recovery/` 散落 JSON 文件，持久化 `pending_save` 两阶段防损事务日志、`before_qc` 原始快照与云端恢复审计。
@@ -63,11 +65,11 @@
 
 | 接口 | 方法 | 作用与核心字段 |
 | --- | --- | --- |
-| `/api/policy` | `GET` | 每 3s 刷新版本策略（如 `requiredVersion=1.2.18`）、`leaseSeconds`、`automaticAcceptance`、`suppliers`、`locked` |
+| `/api/policy` | `GET` | 每 3s 刷新版本策略（如 `requiredVersion=1.2.19`）、`leaseSeconds`、`automaticAcceptance`、`suppliers`、`locked` |
 | `/api/register` / `/api/login` | `POST` | 注册/登录并返回 `token` 与 `user`，切换 `sessionEpoch` 并在 SQLite 恢复该账号历史缓存 |
 | `/api/logout` | `POST` | 若存在未冲刷 `pendingReviews` 则拒绝退出；否则安全停用活跃会话并删除 `upload_sts_credentials` |
 | `/api/bootstrap` | `GET` | 登录后及周期刷新 `tasks`、`items`、`metaDefaults` 与累计统计 |
-| `/api/reviews` | `POST` | 上报质检记录（含 `method="automatic"`）；`400/409/422` 隔离至 `review_sync_failures_json` |
+| `/api/reviews` | `POST` | 上报质检记录（含 `method="automatic"`）；`400/409/422` 隔离至 `upload_reviews`（`sync_status='failed'`） |
 | `/api/packages` | `POST` | 按 `500` 条分批上报磁盘采集目录状态与清单摘要 |
 | `/api/uploads/status` | `POST` | 按 `100` 条分批发送 `{sourceId, identity}`，检索云端已完成归档与有效 `pass` review |
 | `/api/uploads/authorize` | `POST` | 携带 `reviewId`、`relativeDirectory`、全量 SHA-256 `manifest`、`meta`、`metadataPolicy: "cloud-original"` 申请上传目标与凭据 |
@@ -116,15 +118,15 @@ sequenceDiagram
     autonumber
     participant UI as "前端数据上传页签"
     participant Mgr as "Go 上传总控 (Manager)"
-    participant DB as "SQLite (v2 upload_* + stats)"
+    participant DB as "SQLite (v3 upload_* + stats)"
     participant Disk as "采集目录 (<uuid>/)"
     participant Cloud as "MCAP Inspector 云端"
     participant OSS as "阿里云 OSS (cn-beijing)"
 
     UI->>Mgr: "POST /api/upload/auth/login"
-    Mgr->>Cloud: "POST /api/login -> GET /api/policy (1.2.18) -> GET /api/bootstrap"
+    Mgr->>Cloud: "POST /api/login -> GET /api/policy (1.2.19) -> GET /api/bootstrap"
     Cloud-->>Mgr: "token + 租约(10~60s) + tasks/items/policy"
-    Mgr->>DB: "持久化账号与状态至 upload_accounts"
+    Mgr->>DB: "持久化账号至 upload_accounts 并恢复 upload_tasks/upload_reviews"
 
     UI->>Mgr: "POST /api/upload/root (选定目录)"
     Mgr->>Disk: "扫描两级结构 + 唯一 FIN.mcap + .qc_upload.json 指纹"

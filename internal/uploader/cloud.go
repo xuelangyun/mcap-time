@@ -86,10 +86,10 @@ type progressThrottleEntry struct {
 
 // CloudClientOptions 描述 CloudClient 初始化参数
 type CloudClientOptions struct {
-	Store             *statsdb.Store              // SQLite 持久化存储（优先将账号与状态写入 upload_accounts 表）
+	Store             *statsdb.Store              // SQLite 持久化存储（写入 upload_accounts / upload_tasks / upload_reviews）
 	StateDir          string                      // 可选旧版状态目录（用于一次性迁移历史 device.json/cloud-state.json）
 	APIURL            string                      // 云端服务根地址
-	AppVersion        string                      // 客户端版本号（默认 1.2.18）
+	AppVersion        string                      // 客户端版本号（默认 1.2.19）
 	AutoFollowVersion bool                        // 是否在策略要求更高版本时自动跟随云端版本号
 	HTTPClient        *http.Client                // 可选自定义 HTTP 客户端（供测试注入）
 	OnChange          func()                      // 状态发生变化时触发通知
@@ -294,7 +294,23 @@ func (c *CloudClient) migrateLegacyFilesLocked() bool {
 	}
 	c.local.OwnerID = dev.User.ID
 	c.normalizeLocalMapsLocked()
-	_ = c.store.SaveUploadAccount(buildUploadAccountRecord(c.device, c.local, c.statistics, true))
+	_ = c.store.SaveUploadAccount(buildUploadAccountRecord(c.device, c.local.ReviewCount, c.statistics, true))
+	for id, st := range c.local.Uploads {
+		if st.ID == "" {
+			st.ID = id
+		}
+		_ = c.store.UpsertUploadTask(taskStateToRow(dev.User.ID, st))
+	}
+	for id, rec := range c.local.Reviews {
+		_ = c.store.UpsertUploadReview(reviewSyncedRow(dev.User.ID, id, rec))
+	}
+	for idx, sub := range c.local.PendingReviews {
+		key := reviewKey(sub)
+		_ = c.store.UpsertUploadReview(reviewPendingRow(dev.User.ID, key, sub, int64(idx+1)))
+	}
+	for id, fail := range c.local.ReviewSyncFailures {
+		_ = c.store.UpsertUploadReview(reviewFailedRow(dev.User.ID, id, fail))
+	}
 	return true
 }
 
@@ -311,27 +327,67 @@ func (c *CloudClient) applyAccountRecordLocked(acct statsdb.UploadAccountRecord)
 		OwnerID:     acct.UserID,
 		ReviewCount: acct.ReviewCount,
 	}
-	if strings.TrimSpace(acct.UploadsStateJSON) != "" {
-		_ = json.Unmarshal([]byte(acct.UploadsStateJSON), &c.local.Uploads)
-	}
-	if strings.TrimSpace(acct.PendingReviewsJSON) != "" {
-		_ = json.Unmarshal([]byte(acct.PendingReviewsJSON), &c.local.PendingReviews)
-	}
-	if strings.TrimSpace(acct.ReviewsCacheJSON) != "" {
-		_ = json.Unmarshal([]byte(acct.ReviewsCacheJSON), &c.local.Reviews)
-	}
-	if strings.TrimSpace(acct.ReviewSyncFailuresJSON) != "" {
-		_ = json.Unmarshal([]byte(acct.ReviewSyncFailuresJSON), &c.local.ReviewSyncFailures)
-	}
 	if strings.TrimSpace(acct.StatisticsJSON) != "" {
 		var st CloudStatistics
 		if json.Unmarshal([]byte(acct.StatisticsJSON), &st) == nil {
 			c.statistics = &st
 		}
 	}
+	c.hydrateAccountRowsLocked(acct.UserID)
 }
 
-func buildUploadAccountRecord(dev *DeviceCredential, local CloudLocalState, stats *CloudStatistics, active bool) statsdb.UploadAccountRecord {
+// hydrateAccountRowsLocked 从行级表 upload_tasks / upload_reviews 恢复内存态 c.local（对应 exe 启动/登录加载 cloud-state.json）
+func (c *CloudClient) hydrateAccountRowsLocked(userID string) {
+	c.normalizeLocalMapsLocked()
+	if c.store == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	if taskRows, err := c.store.LoadUploadTasksByUser(userID); err == nil {
+		for _, r := range taskRows {
+			st := rowToTaskState(r)
+			c.local.Uploads[st.ID] = st
+		}
+	}
+	if revRows, err := c.store.LoadUploadReviewsByUser(userID); err == nil {
+		for _, r := range revRows {
+			switch r.SyncStatus {
+			case "synced":
+				var rec CloudReviewRecord
+				if strings.TrimSpace(r.ReviewJSON) != "" && json.Unmarshal([]byte(r.ReviewJSON), &rec) == nil {
+					c.local.Reviews[r.SourceID] = rec
+				} else {
+					c.local.Reviews[r.SourceID] = CloudReviewRecord{
+						ID:           r.ReviewID,
+						SourceID:     r.SourceID,
+						EpisodeID:    r.EpisodeID,
+						Status:       r.ReviewStatus,
+						UserID:       r.ReviewUserID,
+						Resumable:    r.Resumable,
+						UploadStatus: r.UploadStatus,
+					}
+				}
+			case "pending":
+				var sub ReviewSubmission
+				if strings.TrimSpace(r.SubmissionJSON) != "" && json.Unmarshal([]byte(r.SubmissionJSON), &sub) == nil {
+					c.local.PendingReviews = append(c.local.PendingReviews, sub)
+				}
+			case "failed":
+				var sub ReviewSubmission
+				if strings.TrimSpace(r.SubmissionJSON) != "" {
+					_ = json.Unmarshal([]byte(r.SubmissionJSON), &sub)
+				}
+				c.local.ReviewSyncFailures[r.SourceID] = PendingReviewFailure{
+					Record:   sub,
+					Code:     r.ErrorCode,
+					Error:    r.ErrorMessage,
+					FailedAt: r.FailedAt,
+				}
+			}
+		}
+	}
+}
+
+func buildUploadAccountRecord(dev *DeviceCredential, reviewCount int, stats *CloudStatistics, active bool) statsdb.UploadAccountRecord {
 	var userID, username, supplier, abbr, credEncoded string
 	if dev != nil {
 		userID = dev.User.ID
@@ -341,13 +397,7 @@ func buildUploadAccountRecord(dev *DeviceCredential, local CloudLocalState, stat
 		if plain, err := json.Marshal(dev); err == nil {
 			credEncoded = encodeLocalCredential(plain)
 		}
-	} else {
-		userID = local.OwnerID
 	}
-	uploadsB, _ := json.Marshal(local.Uploads)
-	pendingB, _ := json.Marshal(local.PendingReviews)
-	reviewsB, _ := json.Marshal(local.Reviews)
-	failuresB, _ := json.Marshal(local.ReviewSyncFailures)
 	var statsStr string
 	if stats != nil {
 		if sb, err := json.Marshal(stats); err == nil {
@@ -361,13 +411,204 @@ func buildUploadAccountRecord(dev *DeviceCredential, local CloudLocalState, stat
 		SupplierAbbr:            abbr,
 		IsActive:                active,
 		DeviceCredentialEncoded: credEncoded,
-		ReviewCount:             local.ReviewCount,
-		UploadsStateJSON:        string(uploadsB),
-		PendingReviewsJSON:      string(pendingB),
-		ReviewsCacheJSON:        string(reviewsB),
-		ReviewSyncFailuresJSON:  string(failuresB),
+		ReviewCount:             reviewCount,
 		StatisticsJSON:          statsStr,
 	}
+}
+
+func taskStateToRow(userID string, st UploadTaskState) statsdb.UploadTaskRow {
+	return statsdb.UploadTaskRow{
+		UserID:           userID,
+		SourceID:         st.ID,
+		EpisodeID:        st.UUID,
+		Status:           st.Status,
+		UploadID:         st.UploadID,
+		Prefix:           st.Prefix,
+		Progress:         st.Progress,
+		TransferredBytes: st.TransferredBytes,
+		TotalBytes:       st.TotalBytes,
+		SpeedBytesPerSec: st.SpeedBytesPerSecond,
+		CurrentFile:      st.CurrentFile,
+		PartSize:         st.PartSize,
+		PartCount:        st.PartCount,
+		PartParallel:     st.PartParallel,
+		ErrorMessage:     st.Error,
+		RecoveryNote:     st.RecoveryNote,
+		RetryAtUnixMs:    st.RetryAtUnixMs,
+		RetryCount:       st.RetryCount,
+		ManualRetryOnly:  st.ManualRetryOnly,
+		CompletedAt:      st.CompletedAt,
+		UpdatedAt:        st.UpdatedAt,
+	}
+}
+
+func rowToTaskState(r statsdb.UploadTaskRow) UploadTaskState {
+	return UploadTaskState{
+		ID:                  r.SourceID,
+		UUID:                r.EpisodeID,
+		Status:              r.Status,
+		UploadID:            r.UploadID,
+		Prefix:              r.Prefix,
+		Progress:            r.Progress,
+		TransferredBytes:    r.TransferredBytes,
+		TotalBytes:          r.TotalBytes,
+		SpeedBytesPerSecond: r.SpeedBytesPerSec,
+		CurrentFile:         r.CurrentFile,
+		PartSize:            r.PartSize,
+		PartCount:           r.PartCount,
+		PartParallel:        r.PartParallel,
+		Error:               r.ErrorMessage,
+		RecoveryNote:        r.RecoveryNote,
+		RetryAtUnixMs:       r.RetryAtUnixMs,
+		RetryCount:          r.RetryCount,
+		ManualRetryOnly:     r.ManualRetryOnly,
+		CompletedAt:         r.CompletedAt,
+		UpdatedAt:           r.UpdatedAt,
+	}
+}
+
+func reviewKey(sub ReviewSubmission) string {
+	if sub.SourceID != "" {
+		return sub.SourceID
+	}
+	return sub.EpisodeID
+}
+
+func reviewSyncedRow(userID, sourceID string, rec CloudReviewRecord) statsdb.UploadReviewRow {
+	b, _ := json.Marshal(rec)
+	epID := rec.EpisodeID
+	if epID == "" {
+		if idx := strings.LastIndex(sourceID, "/"); idx >= 0 {
+			epID = sourceID[idx+1:]
+		}
+	}
+	return statsdb.UploadReviewRow{
+		UserID:       userID,
+		SourceID:     sourceID,
+		EpisodeID:    epID,
+		SyncStatus:   "synced",
+		ReviewID:     rec.ID,
+		ReviewStatus: rec.Status,
+		ReviewUserID: rec.UserID,
+		Resumable:    rec.Resumable,
+		UploadStatus: rec.UploadStatus,
+		ReviewJSON:   string(b),
+	}
+}
+
+func reviewPendingRow(userID, sourceID string, sub ReviewSubmission, seq int64) statsdb.UploadReviewRow {
+	b, _ := json.Marshal(sub)
+	return statsdb.UploadReviewRow{
+		UserID:         userID,
+		SourceID:       sourceID,
+		EpisodeID:      sub.EpisodeID,
+		SyncStatus:     "pending",
+		ReviewStatus:   sub.Status,
+		SubmissionJSON: string(b),
+		Seq:            seq,
+	}
+}
+
+func reviewFailedRow(userID, sourceID string, fail PendingReviewFailure) statsdb.UploadReviewRow {
+	b, _ := json.Marshal(fail.Record)
+	return statsdb.UploadReviewRow{
+		UserID:         userID,
+		SourceID:       sourceID,
+		EpisodeID:      fail.Record.EpisodeID,
+		SyncStatus:     "failed",
+		ReviewStatus:   fail.Record.Status,
+		ErrorCode:      fail.Code,
+		ErrorMessage:   fail.Error,
+		FailedAt:       fail.FailedAt,
+		SubmissionJSON: string(b),
+	}
+}
+
+func (c *CloudClient) currentUserID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.device != nil && c.device.User.ID != "" {
+		return c.device.User.ID
+	}
+	return c.local.OwnerID
+}
+
+// persistAccountMeta 仅持久化 upload_accounts 账号级元数据（凭据、review_count、statistics）
+func (c *CloudClient) persistAccountMeta() error {
+	c.mu.Lock()
+	var devCopy *DeviceCredential
+	if c.device != nil {
+		d := *c.device
+		devCopy = &d
+	}
+	var statsCopy *CloudStatistics
+	if c.statistics != nil {
+		s := *c.statistics
+		statsCopy = &s
+	}
+	reviewCount := c.local.ReviewCount
+	ownerID := c.local.OwnerID
+	store := c.store
+	c.mu.Unlock()
+	if store != nil {
+		rec := buildUploadAccountRecord(devCopy, reviewCount, statsCopy, devCopy != nil)
+		if rec.UserID == "" {
+			rec.UserID = ownerID
+		}
+		if rec.UserID == "" {
+			return nil
+		}
+		return store.SaveUploadAccount(rec)
+	}
+	return c.persistLocalFileFallback()
+}
+
+// persistUploadTask 单行持久化单条上传任务状态至 upload_tasks（对应 exe cloud.cjs:uploadState）
+func (c *CloudClient) persistUploadTask(st UploadTaskState) error {
+	if c.store == nil {
+		return c.persistLocalFileFallback()
+	}
+	userID := c.currentUserID()
+	if userID == "" {
+		return nil
+	}
+	return c.store.UpsertUploadTask(taskStateToRow(userID, st))
+}
+
+// persistReviewSynced 单行持久化已确认的云端质检记录至 upload_reviews（对应 exe local.reviews[id]）
+func (c *CloudClient) persistReviewSynced(sourceID string, rec CloudReviewRecord) error {
+	if c.store == nil {
+		return c.persistLocalFileFallback()
+	}
+	userID := c.currentUserID()
+	if userID == "" {
+		return nil
+	}
+	return c.store.UpsertUploadReview(reviewSyncedRow(userID, sourceID, rec))
+}
+
+// persistReviewPending 单行持久化待同步质检记录至 upload_reviews（对应 exe local.pendingReviews）
+func (c *CloudClient) persistReviewPending(sourceID string, sub ReviewSubmission) error {
+	if c.store == nil {
+		return c.persistLocalFileFallback()
+	}
+	userID := c.currentUserID()
+	if userID == "" {
+		return nil
+	}
+	return c.store.UpsertUploadReview(reviewPendingRow(userID, sourceID, sub, time.Now().UnixNano()))
+}
+
+// persistReviewFailed 单行持久化同步失败质检记录至 upload_reviews（对应 exe local.reviewSyncFailures[id]）
+func (c *CloudClient) persistReviewFailed(sourceID string, fail PendingReviewFailure) error {
+	if c.store == nil {
+		return c.persistLocalFileFallback()
+	}
+	userID := c.currentUserID()
+	if userID == "" {
+		return nil
+	}
+	return c.store.UpsertUploadReview(reviewFailedRow(userID, sourceID, fail))
 }
 
 func (c *CloudClient) normalizeLocalMapsLocked() {
@@ -390,18 +631,9 @@ func (c *CloudClient) updateSyncWarningLocked() {
 	}
 }
 
-func (c *CloudClient) persistLocalSnapshot() error {
+// persistLocalFileFallback 无 SQLite Store 时（如纯单元测试）回退写 cloud-state.json
+func (c *CloudClient) persistLocalFileFallback() error {
 	c.mu.Lock()
-	var devCopy *DeviceCredential
-	if c.device != nil {
-		d := *c.device
-		devCopy = &d
-	}
-	var statsCopy *CloudStatistics
-	if c.statistics != nil {
-		s := *c.statistics
-		statsCopy = &s
-	}
 	copyState := CloudLocalState{
 		OwnerID:            c.local.OwnerID,
 		ReviewCount:        c.local.ReviewCount,
@@ -414,14 +646,9 @@ func (c *CloudClient) persistLocalSnapshot() error {
 	maps.Copy(copyState.Reviews, c.local.Reviews)
 	maps.Copy(copyState.ReviewSyncFailures, c.local.ReviewSyncFailures)
 	stateDir := c.stateDir
-	store := c.store
 	c.mu.Unlock()
-	if store != nil {
-		rec := buildUploadAccountRecord(devCopy, copyState, statsCopy, devCopy != nil)
-		if rec.UserID == "" {
-			return nil
-		}
-		return store.SaveUploadAccount(rec)
+	if stateDir == "" {
+		return nil
 	}
 	return AtomicWriteJSON(filepath.Join(stateDir, "cloud-state.json"), copyState)
 }
@@ -628,7 +855,7 @@ func (c *CloudClient) SaveReviewCache(sourceID string, rec CloudReviewRecord) {
 	c.local.PendingReviews = kept
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
-	_ = c.persistLocalSnapshot()
+	_ = c.persistReviewSynced(normID, rec)
 }
 
 // UploadStateSnapshots 返回所有本地记录的上传任务状态副本
@@ -650,7 +877,7 @@ func (c *CloudClient) GetUploadState(id string) (UploadTaskState, bool) {
 	return st, ok
 }
 
-// UpdateUploadState 更新并持久化单条上传状态
+// UpdateUploadState 更新单条上传状态（persist=false 对齐 exe uploadProgress 仅写内存；persist=true 对齐 exe uploadState 单行写 upload_tasks）
 func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskState), persist bool) UploadTaskState {
 	c.mu.Lock()
 	c.normalizeLocalMapsLocked()
@@ -661,7 +888,7 @@ func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskSt
 	c.local.Uploads[id] = st
 	c.mu.Unlock()
 	if persist {
-		_ = c.persistLocalSnapshot()
+		_ = c.persistUploadTask(st)
 	}
 	c.emitChange()
 	c.reportUploadProgressAsync(st)
@@ -704,7 +931,7 @@ func (c *CloudClient) RecordReview(ctx context.Context, record ReviewSubmission)
 	filtered = append(filtered, record)
 	c.local.PendingReviews = filtered
 	c.mu.Unlock()
-	_ = c.persistLocalSnapshot()
+	_ = c.persistReviewPending(key, record)
 	return c.FlushReviews(ctx)
 }
 
@@ -744,16 +971,17 @@ func (c *CloudClient) FlushReviews(ctx context.Context) error {
 			if errors.As(err, &apiErr) && (apiErr.Status == 400 || apiErr.Status == 409 || apiErr.Status == 422) {
 				c.mu.Lock()
 				if !c.locked {
-					c.local.ReviewSyncFailures[key] = PendingReviewFailure{
+					fail := PendingReviewFailure{
 						Record:   rec,
 						Code:     apiErr.Code,
 						Error:    apiErr.Message,
 						FailedAt: time.Now().UTC().Format(time.RFC3339Nano),
 					}
+					c.local.ReviewSyncFailures[key] = fail
 					c.removePendingReviewLocked(key)
 					c.updateSyncWarningLocked()
 					c.mu.Unlock()
-					_ = c.persistLocalSnapshot()
+					_ = c.persistReviewFailed(key, fail)
 					continue
 				}
 				c.mu.Unlock()
@@ -770,7 +998,10 @@ func (c *CloudClient) FlushReviews(ctx context.Context) error {
 		c.removePendingReviewLocked(key)
 		c.updateSyncWarningLocked()
 		c.mu.Unlock()
-		_ = c.persistLocalSnapshot()
+		_ = c.persistReviewSynced(key, resp.Review)
+		if resp.Statistics != nil {
+			_ = c.persistAccountMeta()
+		}
 	}
 }
 
@@ -1127,14 +1358,17 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 
 	dev := DeviceCredential{Token: resp.Token, User: *resp.User}
 	var restored CloudLocalState
+	var restoredStats *CloudStatistics
 	if c.store != nil {
 		if prevAcct, found, _ := c.store.LoadUploadAccountByID(resp.User.ID); found {
 			restored.OwnerID = prevAcct.UserID
 			restored.ReviewCount = prevAcct.ReviewCount
-			_ = json.Unmarshal([]byte(prevAcct.UploadsStateJSON), &restored.Uploads)
-			_ = json.Unmarshal([]byte(prevAcct.PendingReviewsJSON), &restored.PendingReviews)
-			_ = json.Unmarshal([]byte(prevAcct.ReviewsCacheJSON), &restored.Reviews)
-			_ = json.Unmarshal([]byte(prevAcct.ReviewSyncFailuresJSON), &restored.ReviewSyncFailures)
+			if strings.TrimSpace(prevAcct.StatisticsJSON) != "" {
+				var st CloudStatistics
+				if json.Unmarshal([]byte(prevAcct.StatisticsJSON), &st) == nil {
+					restoredStats = &st
+				}
+			}
 		}
 	} else {
 		plain, _ := json.Marshal(dev)
@@ -1157,14 +1391,20 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 	c.device = &dev
 	c.local = restored
 	c.local.OwnerID = resp.User.ID
-	c.normalizeLocalMapsLocked()
+	if c.store != nil {
+		c.hydrateAccountRowsLocked(resp.User.ID)
+	} else {
+		c.normalizeLocalMapsLocked()
+	}
 	c.updateSyncWarningLocked()
 	if resp.Statistics != nil {
 		c.statistics = resp.Statistics
+	} else if restoredStats != nil {
+		c.statistics = restoredStats
 	}
 	c.mu.Unlock()
 
-	_ = c.persistLocalSnapshot()
+	_ = c.persistAccountMeta()
 	return c.Refresh(ctx)
 }
 
@@ -1206,7 +1446,7 @@ func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
 
-	_ = c.persistLocalSnapshot()
+	_ = c.persistAccountMeta()
 	return c.Refresh(ctx)
 }
 
@@ -1252,7 +1492,7 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.mu.Unlock()
 
 	if c.store != nil {
-		_ = c.store.SaveUploadAccount(buildUploadAccountRecord(devCopy, acctCopy, statsCopy, false))
+		_ = c.store.SaveUploadAccount(buildUploadAccountRecord(devCopy, acctCopy.ReviewCount, statsCopy, false))
 		_ = c.store.DeactivateUploadAccount(userID)
 	} else {
 		_ = AtomicWriteJSON(filepath.Join(c.stateDir, fmt.Sprintf("account-%s.json", userID)), acctCopy)
@@ -1276,7 +1516,9 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.lockReason = "已退出登录，请输入账号和密码。"
 	c.mu.Unlock()
 
-	_ = c.persistLocalSnapshot()
+	if c.store == nil {
+		_ = c.persistLocalFileFallback()
+	}
 	c.emitChange()
 	return nil
 }
@@ -1330,7 +1572,10 @@ func (c *CloudClient) AcceptAutomatically(ctx context.Context, rec ReviewSubmiss
 	c.removePendingReviewLocked(rec.SourceID)
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
-	_ = c.persistLocalSnapshot()
+	_ = c.persistReviewSynced(rec.SourceID, resp.Review)
+	if resp.Statistics != nil {
+		_ = c.persistAccountMeta()
+	}
 	return resp.Review, nil
 }
 
