@@ -9,7 +9,8 @@
 - **交互控制策略（手动触发优先）**：用户登录并选择上传根目录（如 `E:\rosbagdata` 或 `E:\rosbagdata\data_original`）后，`OpenRoot` 仅完成两级结构扫描、`FIN.mcap` 校验与本地 `.qc_upload.json` 校验，并在后台执行只读对账（`SyncPackages` + `Reconcile(Enqueue=false)`），**绝不会自动加入队列开传**；需由用户点击「开始上传全部合格数据」或单行「上传」手动发起传输。
 - **凭据透明可见与按需申请**：已登录状态随时可打开「查看 OSS 配置」弹框，展示生效 Bucket、Region、Endpoint（公网/内网切换）、自适应分片与并发规则；支持在未开传前点击**按需获取 OSS 临时凭据**（内部执行轻量预校验并调用一次 `/api/uploads/authorize`，不开始传输任何文件），并在弹框内**明文展示并一键复制** `AccessKeyId`、`AccessKeySecret`、`SecurityToken` 及完整 `ossutil` 配置片段。
 - **版本号与热更新**：默认上报 `ClientVersion = "1.2.19"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
-- **多目录并发挂载与去重（对齐 1.2.18）**：支持通过 `POST /api/upload/roots/add` / `POST /api/upload/roots/remove` 同时挂载多个采集根目录并持久化至 SQLite `upload_directories` 表；自动拒绝 `fail_data` 及相互包含的重叠目录，按挂载顺序对跨盘相同的 `task/uuid` 去重（先挂载目录优先），单个离线盘异常不影响其他盘，候选上传队列在多盘之间轮询交错排布以均衡 I/O。
+- **多目录并发挂载与去重（对齐 1.2.18）**：支持通过 `POST /api/upload/roots/add` / `POST /api/upload/roots/remove` 同时挂载多个采集根目录并持久化至 SQLite `upload_directories` 表；自动拒绝 `fail_data` 及相互包含的重叠目录，按挂载顺序对跨盘相同的 `task/uuid` 去重（先挂载目录优先），单个离线盘异常不影响其他盘，候选上传队列在多盘之间轮询交错排布以均衡 I/O。同名多盘目录会自动附带盘符/上级目录区分展示名称。
+- **启动秒开异步恢复、分盘顺序扫描与安全退出**：启动时仅先登记挂载目录占位（不阻塞 HTTP 服务与浏览器启动），随后在后台按挂载磁盘分组（Windows 盘符/UNC 卷、Linux `Stat_t.Dev`）执行**同盘内单线程顺序扫描、不同物理盘独立并行**，单个目录扫完立即增量刷新快照与分盘进度；扫描进行中拦截 15s 后台清单同步避免误报空盘，空闲期按 `(userID, library.Version())` 与 `2 分钟` 兜底节流；安全退出时先调用 `uploadMgr.Cancel()` 断开 SSE 长连接与在途扫描，再在 5s 超时内关闭 HTTP 服务。
 - **已剔除的旧机制**：Go 引擎已彻底移除 `BandwidthController` / `AutoTune` / `TargetMbps` 动态带宽调优与手动分片并发配置，分片尺寸与并发路数全部按文件字节大小自适应计算；另外不包含 Foxglove 回放质检器、人工点检打标（`pass`/`fail`/`undo`/`reinspect`）与 Electron OTA 更新。
 
 ---
@@ -80,7 +81,7 @@
 ### 五层查重与一致性校验
 
 1. **本地 `.qc_upload.json` 四元组指纹查重**：同时要求 `status == "complete"`、`uploadId`/`prefix` 非空，且 `{finalFile, size, mtimeMs, recordSha256}` 与当前磁盘完全一致，否则自动失效。
-2. **清单签名去重（`inventorySig`）**：以 `sha256(ownerId + sha256(root) + packages)` 为签名，目录未变更时不重复上报 `/api/packages`。
+2. **清单签名去重（`inventorySigs`）**：按 `diskID` 独立缓存 `sha256(ownerId + sha256(root) + packages)` 签名，多盘交替同步时互不覆写，目录未变更时不重复上报 `/api/packages`；切换地址或账号时清空签名缓存并取消在途旧 `Refresh`。
 3. **云端 100 条批量对账（`/api/uploads/status`）**：命中云端 `uploads[]` 确认记录时直接本地补写 `.qc_upload.json` 并标记已完成（同步更新已有扫描库状态，不触发实际上传统计新增）。
 4. **跨账号防重复计工时校验**：本地存在 `qc_record.json` 但云端对账未赋予当前账号可恢复 `review` 时，严格比对 `qc_record.json` 内 `inspector.id`/`username`，禁止由非原质检账号代提 review。
 5. **授权期完整性校验与二次校验**：
@@ -107,7 +108,7 @@
   - **OSS 内网自动探测与回退（对齐 1.2.18）**：启用内网上传时，上传前通过单飞无签名 `HEAD` 请求（4s 超时、禁止重定向、校验 `2xx/403` 且存在 `X-Oss-Request-Id`）探测 `oss-cn-beijing-internal.aliyuncs.com` 可达性，成功结果缓存 `60s`；探测失败或传输期触发网络错误时，自动标记内网进入 `10m` 冷却期（并发失败优先于探测成功）并即时切换公网 `oss-cn-beijing.aliyuncs.com` 重试当前文件。
   - **STS 过期自愈**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件。
   - **断网等待恢复**：在 `NetWaitMinutes` 预算内（默认 `30` 分钟，`0` 表示不等待）按指数探测等待网络恢复后从断点继续，并向 SSE 广播等待秒数。
-  - **无进展看门狗与实时指标**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；10 秒级全局平滑测速器 `Meter` 通过 `GET /api/upload/events`（SSE）实时向前端推送汇总进度、分片参数摘要、速率与递增日志尾。
+  - **无进展看门狗与实时指标**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；单实例 `Meter`（30s 窗口、`SpeedWindow(5.0)` 实时速率、`SpeedWindow(30.0)` 平滑 ETA）通过 `GET /api/upload/events`（SSE）推送汇总进度、当前批次剩余字节（`remainingBytes`）、总剩余时间（`etaSeconds`）、预计完成时刻（`etaFinishUnixMs`）、分片参数摘要与递增日志尾，并在单文件主传/内网回退/STS 重传间复用同一 `UploadFileRequest`。
 
 ---
 

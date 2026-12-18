@@ -86,6 +86,10 @@
 
 ## 5. 持续改进记录
 
+- **2026-12-18**（`34dcda5`）：重构上传速率计量与传输请求复用（[bandwidth.go](internal/uploader/bandwidth.go)、[manager.go](internal/uploader/manager.go)）：移除冗余 `etaMeter`，统一由 30 秒窗口 `Meter.SpeedWindow(winSec)` 提供 5s 实时速率与 30s 平滑 ETA；单文件主传、内网回退公网与 STS 过期重传复用同一 `UploadFileRequest`，避免回调埋点遗漏。
+- **2026-12-18**（`0b273df`）：新增上传总剩余时间与预计完成时刻（[bandwidth.go](internal/uploader/bandwidth.go)、[types.go](internal/uploader/types.go)、[manager.go](internal/uploader/manager.go)、[web/js/upload.js](web/js/upload.js)）：支持 `Meter.Reset()`、高频采样合并与批次级 `remainingBytes` / `etaFinishUnixMs` 估算，在总进度条主标题与速率 KPI 副文本展示中文剩余时长与预计完成时间。
+- **2026-12-18**（`1310222`）：修复启动恢复阻塞、外接盘扫描竞态、安全退出卡死与云端刷新竞态（[library.go](internal/uploader/library.go)、[manager.go](internal/uploader/manager.go)、[cloud.go](internal/uploader/cloud.go)、[main.go](main.go)、[disk_key_windows.go](internal/uploader/disk_key_windows.go)、[disk_key_unix.go](internal/uploader/disk_key_unix.go)）：启动先登记占位后后台异步恢复；按挂载磁盘分组执行同盘单线程顺序扫描与增量刷新，多盘同名目录自动区分盘符；复用现有 `episodes` 表全局起止时间缓存（保持 15 张表不变）；`inventorySigs` 按 `diskID` 独立去重；`SetAPIURL`/`Login`/`Register`/`Logout` 取消旧 `Refresh`；安全退出先 `uploadMgr.Cancel()` 释放 SSE 与扫描再关闭 HTTP 服务；收敛 15s 后台对账节流。
+
 - **2026-12-17**：完成 SQLite Schema v3 行级重构（[internal/statsdb](internal/statsdb)、[internal/uploader/cloud.go](internal/uploader/cloud.go)）：业务表由 13 张升级为 15 张，将 `upload_accounts` 中整块覆写的 4 个大 JSON 列拆分为行级表 `upload_tasks`（对应 exe `cloud-state.json` `local.uploads[id]`，仅状态跃迁单行 `UPSERT`，高频进度纯内存）与 `upload_reviews`（按 `sync_status`=`pending|synced|failed` 与 `seq` FIFO 合并对应 exe 的 `pendingReviews`/`reviews`/`reviewSyncFailures`）；同步 `upload_settings.client_version` 默认值至 `1.2.19`，补充 `episodes`/`upload_records` 高频组合索引，并在 [docs/database.md](docs/database.md) 新增与 MCAP-Inspector（exe）持久化逻辑 1:1 对照表便于后续 AI 对比升级。
 
 - **2026-12-17**：遵循 [Chrome Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance) 优化前端整体布局、视觉层次与运行性能，并将该指南固化进 `AGENTS.md`：启用 `scrollbar-gutter: stable` 消除切页布局抖动，升级吸顶毛玻璃顶栏、胶囊分段页签、KPI 卡片容器查询自适应（`@container`）及 `<dialog>` 原生 `@starting-style` 进出场过渡；为数据表格行与卡片启用 `content-visibility: auto` 与 `contain: layout style`；重构「数据上传」列表渲染为复用表格骨架与保留滚动位置，并将折叠态实时日志改为按需展开渲染以显著降低高频 SSE 下的主线程开销。
