@@ -30,12 +30,20 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let renderPending = false;
   let supplierKeyCache = "";
   let ossSummaryKeyCache = "__init__";
+  let ossConfigDialogKeyCache = "__init__";
   let rootsListKeyCache = "__init__";
   let progressBoxEl = null;
   let pendingSnapshotRender = false;
   let rowCache = new Map();
   let renderedOrder = [];
   let scanningRoots = false;
+
+  function setText(node, val) {
+    const str = String(val);
+    if (node && node.textContent !== str) {
+      node.textContent = str;
+    }
+  }
 
   const logPanel = createUploadLogPanel({
     boxEl: el.uploadLogBox,
@@ -460,11 +468,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       if (!document.hidden) {
         if (liveState && pendingSnapshotRender) {
           pendingSnapshotRender = false;
-          renderCloudBar(liveState);
-          renderProgressAndKPIs(liveState);
-          if (el.uploadOssConfigDialog.open) {
-            renderOssConfigDialog(liveState);
-          }
           scheduleRender();
         }
         logPanel.flushIfVisible();
@@ -567,7 +570,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     const activeTotal = (snap.summary?.activeCount || 0) + (snap.summary?.queuedCount || 0);
     state.uploadActiveCount = snap.summary?.activeCount || 0;
-    el.uploadActiveBadge.textContent = String(activeTotal);
+    setText(el.uploadActiveBadge, activeTotal);
     el.uploadActiveBadge.hidden = activeTotal === 0;
 
     if (document.hidden) {
@@ -576,11 +579,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
 
     pendingSnapshotRender = false;
-    renderCloudBar(snap);
-    renderProgressAndKPIs(snap);
-    if (el.uploadOssConfigDialog.open) {
-      renderOssConfigDialog(snap);
-    }
     scheduleRender();
   }
 
@@ -718,6 +716,37 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function renderOssConfigDialog(snap) {
     const ossCfg = snap?.ossConfig;
     const c = snap?.cloud || {};
+    const cacheKey = ossCfg
+      ? [
+        ossCfg.loggedIn ? 1 : 0,
+        c.locked ? 1 : 0,
+        fetchingOssCred ? 1 : 0,
+        c.session?.username || "",
+        ossCfg.bucket || "",
+        ossCfg.region || "",
+        ossCfg.effectiveEndpoint || "",
+        ossCfg.useInternalEndpoint ? 1 : 0,
+        ossCfg.cloudApiUrl || "",
+        ossCfg.supplier || "",
+        ossCfg.supplierAbbr || "",
+        ossCfg.automaticAcceptance ? 1 : 0,
+        ossCfg.concurrency || 0,
+        ossCfg.multipartThresholdBytes || 0,
+        ossCfg.netWaitMinutes || 0,
+        ossCfg.lastAuthorizedAt || "",
+        ossCfg.lastEpisodeId || "",
+        ossCfg.lastUploadId || "",
+        ossCfg.lastPrefix || "",
+        ossCfg.lastAccessKeyId || "",
+        ossCfg.lastAccessKeySecret || "",
+        ossCfg.lastSecurityToken || ""
+      ].join("|")
+      : `none|${fetchingOssCred ? 1 : 0}`;
+    if (cacheKey === ossConfigDialogKeyCache) {
+      return;
+    }
+    ossConfigDialogKeyCache = cacheKey;
+
     el.uploadOssConfigBody.replaceChildren();
     if (!ossCfg || !ossCfg.loggedIn) {
       el.uploadOssFetchCredBtn.disabled = true;
@@ -1025,21 +1054,21 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 分片自动分配（4~64 MiB，1~12 路）`;
     }
 
-    el.upKpiPassDuration.textContent = formatSecHMS(sum.passDurationSeconds);
-    el.upKpiPassSub.textContent = `${sum.passCount || 0} 条合格`;
-    el.upKpiUploadedDuration.textContent = formatSecHMS(sum.uploadedDurationSeconds);
-    el.upKpiUploadedSub.textContent = `${sum.uploadedCount || 0} 条已完成`;
-    el.upKpiPendingDuration.textContent = formatSecHMS(sum.pendingUploadDuration);
-    el.upKpiPendingSub.textContent = `${Math.max(0, (sum.passCount || 0) - (sum.uploadedCount || 0))} 条待传`;
+    setText(el.upKpiPassDuration, formatSecHMS(sum.passDurationSeconds));
+    setText(el.upKpiPassSub, `${sum.passCount || 0} 条合格`);
+    setText(el.upKpiUploadedDuration, formatSecHMS(sum.uploadedDurationSeconds));
+    setText(el.upKpiUploadedSub, `${sum.uploadedCount || 0} 条已完成`);
+    setText(el.upKpiPendingDuration, formatSecHMS(sum.pendingUploadDuration));
+    setText(el.upKpiPendingSub, `${Math.max(0, (sum.passCount || 0) - (sum.uploadedCount || 0))} 条待传`);
 
     const mbPerSec = (sum.speedBytesPerSecond || 0) / (1024 * 1024);
-    el.upKpiSpeed.textContent = `${mbPerSec.toFixed(2)} MB/s`;
+    setText(el.upKpiSpeed, `${mbPerSec.toFixed(2)} MB/s`);
     const speedEta = formatETA(sum.etaSeconds);
-    el.upKpiSpeedSub.textContent = `${(sum.speedMbps || 0).toFixed(1)} Mbps · 剩余 ${speedEta}`;
+    setText(el.upKpiSpeedSub, `${(sum.speedMbps || 0).toFixed(1)} Mbps · 剩余 ${speedEta}`);
 
     const cloudSec = c.statistics?.totalPassDurationSeconds ?? c.session?.totalPassDurationSeconds ?? 0;
-    el.upKpiCloudDuration.textContent = formatSecHMS(cloudSec);
-    el.upKpiCloudSub.textContent = c.session ? `${c.session.username} 累计合格` : "登录后同步";
+    setText(el.upKpiCloudDuration, formatSecHMS(cloudSec));
+    setText(el.upKpiCloudSub, c.session ? `${c.session.username} 累计合格` : "登录后同步");
   }
 
   function scheduleRender() {
@@ -1047,6 +1076,17 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     renderPending = true;
     requestAnimationFrame(() => {
       renderPending = false;
+      if (!liveState || document.hidden) {
+        if (document.hidden && liveState) {
+          pendingSnapshotRender = true;
+        }
+        return;
+      }
+      renderCloudBar(liveState);
+      renderProgressAndKPIs(liveState);
+      if (el.uploadOssConfigDialog.open) {
+        renderOssConfigDialog(liveState);
+      }
       renderTable();
     });
   }
@@ -1060,15 +1100,47 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     return "todo";
   }
 
-  function computeRowSig(ep, task, canAct, rootTag) {
-    const taskSig = task
-      ? `${task.status}|${Math.round((task.progress || 0) * 1000)}|${Math.round((task.speedBytesPerSecond || 0) / 10240)}|${task.currentFile || ""}|${task.error || ""}|${task.recoveryNote || ""}`
+  function computeRowStructSig(ep, task, canAct, rootTag) {
+    const taskStruct = task
+      ? `${task.status}|${task.error || ""}|${task.recoveryNote || ""}`
       : "";
-    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskSig}`;
+    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
+  }
+
+  function computeRowLiveSig(task) {
+    if (!task || (task.status !== "uploading" && task.status !== "verifying")) {
+      return "";
+    }
+    return `${Math.round((task.progress || 0) * 1000)}|${Math.round((task.speedBytesPerSecond || 0) / 10240)}|${task.currentFile || ""}`;
+  }
+
+  function patchEpisodeRowLive(entry, task) {
+    if (!entry || !entry.metricEl || !entry.fillEl || !task) return;
+    const ratio = Math.max(0, Math.min(1, task.progress || 0));
+    const pct = (ratio * 100).toFixed(1);
+    const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
+    setText(entry.metricEl, `${pct}%${spd}`);
+    const scaleVal = `scaleX(${ratio.toFixed(4)})`;
+    if (entry.fillEl.style.transform !== scaleVal) {
+      entry.fillEl.style.transform = scaleVal;
+    }
+    if (entry.curFileEl) {
+      const curFile = task.currentFile || "";
+      entry.curFileEl.hidden = !curFile;
+      if (curFile) {
+        setText(entry.curFileEl, curFile);
+        if (entry.curFileEl.title !== curFile) {
+          entry.curFileEl.title = curFile;
+        }
+      }
+    }
   }
 
   function buildEpisodeRow(ep, task, canAct, rootTag) {
     const tr = document.createElement("tr");
+    let metricEl = null;
+    let fillEl = null;
+    let curFileEl = null;
 
     const cID = createTableCell(tr, "数据目录", "upload-col-id");
     const idLine = document.createElement("div");
@@ -1118,30 +1190,22 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       head.appendChild(badge);
 
       if (task.status === "uploading" || task.status === "verifying") {
-        const pctNum = Math.max(0, Math.min(100, (task.progress || 0) * 100));
-        const pct = pctNum.toFixed(1);
-        const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
-        const info = document.createElement("span");
-        info.className = "mono tabular upload-row-metric";
-        info.textContent = `${pct}%${spd}`;
-        head.appendChild(info);
+        metricEl = document.createElement("span");
+        metricEl.className = "mono tabular upload-row-metric";
+        head.appendChild(metricEl);
         stWrap.appendChild(head);
 
         const track = document.createElement("div");
         track.className = "upload-row-progress";
-        const fill = document.createElement("div");
-        fill.className = "upload-row-progress-fill";
-        fill.style.width = `${pct}%`;
-        track.appendChild(fill);
+        fillEl = document.createElement("div");
+        fillEl.className = "upload-row-progress-fill";
+        track.appendChild(fillEl);
         stWrap.appendChild(track);
 
-        if (task.currentFile) {
-          const cur = document.createElement("div");
-          cur.className = "upload-row-sub upload-ep-file mono";
-          cur.textContent = task.currentFile;
-          cur.title = task.currentFile;
-          stWrap.appendChild(cur);
-        }
+        curFileEl = document.createElement("div");
+        curFileEl.className = "upload-row-sub upload-ep-file mono";
+        stWrap.appendChild(curFileEl);
+        patchEpisodeRowLive({ metricEl, fillEl, curFileEl }, task);
       } else {
         stWrap.appendChild(head);
         if (task.error) {
@@ -1196,7 +1260,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     actGroup.appendChild(openBtn);
     cAct.appendChild(actGroup);
 
-    return tr;
+    return { tr, metricEl, fillEl, curFileEl };
   }
 
   function renderTable() {
@@ -1218,13 +1282,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       filtered.push({ ep, task, cls });
     }
 
-    el.upCountAll.textContent = String(counts.all);
-    el.upCountTodo.textContent = String(counts.todo);
-    el.upCountActive.textContent = String(counts.active);
-    el.upCountDone.textContent = String(counts.done);
-    el.upCountErr.textContent = String(counts.error);
-    el.upCountOther.textContent = String(counts.other);
-    el.uploadTableHeading.textContent = `数据列表（显示 ${filtered.length} / 共 ${episodes.length} 条）`;
+    setText(el.upCountAll, counts.all);
+    setText(el.upCountTodo, counts.todo);
+    setText(el.upCountActive, counts.active);
+    setText(el.upCountDone, counts.done);
+    setText(el.upCountErr, counts.error);
+    setText(el.upCountOther, counts.other);
+    setText(el.uploadTableHeading, `数据列表（显示 ${filtered.length} / 共 ${episodes.length} 条）`);
 
     if (episodes.length === 0) {
       rowCache.clear();
@@ -1308,16 +1372,23 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       for (let i = 0; i < filtered.length; i++) {
         const { ep, task } = filtered[i];
         const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
-        const sig = computeRowSig(ep, task, canAct, rootTag);
+        const structSig = computeRowStructSig(ep, task, canAct, rootTag);
+        const liveSig = computeRowLiveSig(task);
         const cached = rowCache.get(ep.id);
-        if (cached && cached.sig === sig) continue;
-        const newTr = buildEpisodeRow(ep, task, canAct, rootTag);
-        if (cached?.tr?.parentNode === tbody) {
-          cached.tr.replaceWith(newTr);
-        } else {
-          tbody.appendChild(newTr);
+        if (cached && cached.structSig === structSig) {
+          if (cached.liveSig !== liveSig) {
+            patchEpisodeRowLive(cached, task);
+            cached.liveSig = liveSig;
+          }
+          continue;
         }
-        rowCache.set(ep.id, { tr: newTr, sig });
+        const built = buildEpisodeRow(ep, task, canAct, rootTag);
+        if (cached?.tr?.parentNode === tbody) {
+          cached.tr.replaceWith(built.tr);
+        } else {
+          tbody.appendChild(built.tr);
+        }
+        rowCache.set(ep.id, { ...built, structSig, liveSig });
       }
     } else {
       const frag = document.createDocumentFragment();
@@ -1325,11 +1396,15 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       for (let i = 0; i < filtered.length; i++) {
         const { ep, task } = filtered[i];
         const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
-        const sig = computeRowSig(ep, task, canAct, rootTag);
+        const structSig = computeRowStructSig(ep, task, canAct, rootTag);
+        const liveSig = computeRowLiveSig(task);
         let cached = rowCache.get(ep.id);
-        if (!cached || cached.sig !== sig) {
-          cached = { tr: buildEpisodeRow(ep, task, canAct, rootTag), sig };
+        if (!cached || cached.structSig !== structSig) {
+          cached = { ...buildEpisodeRow(ep, task, canAct, rootTag), structSig, liveSig };
           rowCache.set(ep.id, cached);
+        } else if (cached.liveSig !== liveSig) {
+          patchEpisodeRowLive(cached, task);
+          cached.liveSig = liveSig;
         }
         frag.appendChild(cached.tr);
         nextOrder[i] = ep.id;
