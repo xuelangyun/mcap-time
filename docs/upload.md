@@ -1,6 +1,6 @@
 # 独立数据上传引擎与云端 / OSS 协议
 
-本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.19` 云端交互协议、多目录挂载调度、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js)）。
+本文档描述 `mcap-time` 独立「数据上传」模块的完整业务逻辑、MCAP Inspector `1.2.19` 云端交互协议、多目录挂载调度、本地防损恢复机制与纯 Go OSS 高效传输架构（后端对应 `internal/uploader/` 与 [upload_api.go](../internal/server/upload_api.go)，前端对应 [upload.js](../web/js/upload.js) 与独立日志模块 [upload-log.js](../web/js/upload-log.js)）。
 
 ---
 
@@ -101,14 +101,17 @@
   - 文件大小 `<= 16 MiB`：单次 `PutObject` 直传（Header 携带 `x-oss-meta-sha256` 校验元数据）。
   - 文件大小 `> 16 MiB`：`CalcAdaptivePartSize` 按 `fileSize / 1000` 起步、必要时放大至目标分片数 `<= 500` 且以 `1 MiB` 向上对齐，钳位在 `[4 MiB, 64 MiB]` 区间（兜底不超过 OSS `10000` 分片硬限制）。
   - `CalcAdaptiveParallel` 按总分片数阶梯分配单文件分片并发：`1 (<2片)` / `2 (<4片)` / `4 (<=20片)` / `8 (<=300片)` / `10 (<=500片)` / `12 (>500片)`，受限于全局包并发换算的文件槽上限 `fileConcurrencyForPackages(pkgConcurrency) = clamp(pkgConcurrency * 2, 4, 12)` 与 `DynamicLimiter` 动态信号量。
-- **完整校验秒跳与断点续传**：
-  - 上传前优先执行 `HeadObject`，仅当远端 `ContentLength == file.Size` **且** `Metadata["x-oss-meta-sha256"] == entry.SHA256`（或对无自定义头的 `.ucp` 等场景做校验）时才秒跳。
+- **按盘串行哈希、活跃优先预哈希与阶段耗时日志**：
+  - 同物理盘通过 `diskHashGates`（按盘标识分组）串行执行 SHA-256 计算，防止外接 SSD 并发随机读放大；后台顺序预哈希（`runPrehashLoop`）在活跃上传任务需要计算清单时通过 `activeHashWaiters` 主动让路，并复用已扫描目录列表与包体积口径（排除 `SYNC.mcap`）。
+  - 单条任务日志输出 `CreateManifest`、`AuthorizeUpload`、传输、确认及总计阶段耗时，便于定位瓶颈。
+- **首次跳过 HEAD、完整校验秒跳与断点续传**：
+  - 首次非续传上传（`!authResp.Resumed && !hasCheckpoint`）直接跳过 `HeadObject` 减少云端往返；续传或存在 `.ucp` 断点时先执行 `HeadObject`，仅当远端 `ContentLength == file.Size` **且** `Metadata["x-oss-meta-sha256"] == entry.SHA256` 时才秒跳。
   - 分片上传依托稳定键生成 `.ucp` 文件，中断后恢复可秒级续传已完成分片。
 - **三重容错、内网自动回退与实时看板**：
   - **OSS 内网自动探测与回退（对齐 1.2.18）**：启用内网上传时，上传前通过单飞无签名 `HEAD` 请求（4s 超时、禁止重定向、校验 `2xx/403` 且存在 `X-Oss-Request-Id`）探测 `oss-cn-beijing-internal.aliyuncs.com` 可达性，成功结果缓存 `60s`；探测失败或传输期触发网络错误时，自动标记内网进入 `10m` 冷却期（并发失败优先于探测成功）并即时切换公网 `oss-cn-beijing.aliyuncs.com` 重试当前文件。
   - **STS 过期自愈**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件。
   - **断网等待恢复**：在 `NetWaitMinutes` 预算内（默认 `30` 分钟，`0` 表示不等待）按指数探测等待网络恢复后从断点继续，并向 SSE 广播等待秒数。
-  - **无进展看门狗与实时指标**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；单实例 `Meter`（30s 窗口、`SpeedWindow(5.0)` 实时速率、`SpeedWindow(30.0)` 平滑 ETA）通过 `GET /api/upload/events`（SSE）推送汇总进度、当前批次剩余字节（`remainingBytes`）、总剩余时间（`etaSeconds`）、预计完成时刻（`etaFinishUnixMs`）、分片参数摘要与递增日志尾，并在单文件主传/内网回退/STS 重传间复用同一 `UploadFileRequest`。
+  - **无进展看门狗、实时指标与独立日志通道**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；单实例 `Meter`（30s 窗口、`SpeedWindow(5.0)` 实时速率、`SpeedWindow(30.0)` 平滑 ETA）在单文件主传/内网回退/STS 重传间复用同一 `UploadFileRequest`。`GET /api/upload/events`（SSE）将状态与日志彻底解耦：`event: state` 推送汇总进度、当前批次剩余字节（`remainingBytes`）、总剩余时间（`etaSeconds`）、预计完成时刻（`etaFinishUnixMs`）与分片参数摘要；独立 `logBuffer` 通过 `event: log` 增量推送日志。前端由 [upload-log.js](../web/js/upload-log.js) 独立管理 5 行可视日志区（`300` 行上限、`DocumentFragment` 增量 rAF 渲染、`contain: strict`），[upload.js](../web/js/upload.js) 按 `structSig`/`liveSig` 原位 patch 行内 `scaleX` 进度条并缓存 OSS 配置弹窗 DOM 以减少高频重排。
 
 ---
 
