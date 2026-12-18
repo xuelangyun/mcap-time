@@ -577,14 +577,22 @@ func (m *Manager) RefreshCloud(ctx context.Context) (LiveStateSnapshot, error) {
 	return m.State(), err
 }
 
+func formatElapsed(d time.Duration) string {
+	if d >= time.Second {
+		return d.Round(10 * time.Millisecond).String()
+	}
+	return d.Round(time.Millisecond).String()
+}
+
 // OpenRoot 以单目录模式打开并扫描上传根目录，仅只读核对云端状态，不自动开始上传
 func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	started := time.Now()
 	snap, err := m.library.Open(rootPath)
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
-	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，已就绪待手动上传）", snap.Root, len(snap.Episodes)))
+	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，耗时 %s，已就绪待手动上传）", snap.Root, len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
 		go func() {
@@ -597,15 +605,17 @@ func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnaps
 
 // AddRoot 追加挂载一个上传采集根目录（支持多目录并发上传与跨盘去重，仅核对云端状态不自动上传）
 func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	started := time.Now()
 	snap, added, err := m.library.AddRoot(rootPath)
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	elapsed := formatElapsed(time.Since(started))
 	if added {
-		m.appendLog(fmt.Sprintf("已添加上传目录：%s（当前共挂载 %d 个目录，汇总 %d 条数据）", rootPath, len(snap.Directories), len(snap.Episodes)))
+		m.appendLog(fmt.Sprintf("已添加上传目录：%s（当前共挂载 %d 个目录，汇总 %d 条数据，耗时 %s）", rootPath, len(snap.Directories), len(snap.Episodes), elapsed))
 	} else {
-		m.appendLog(fmt.Sprintf("目录已在列表中并完成刷新：%s（当前共 %d 条数据）", rootPath, len(snap.Episodes)))
+		m.appendLog(fmt.Sprintf("目录已在列表中并完成刷新：%s（当前共 %d 条数据，耗时 %s）", rootPath, len(snap.Episodes), elapsed))
 	}
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
@@ -643,11 +653,12 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 
 // RefreshLibrary 重新扫描所有已挂载的上传目录（仅核对云端状态，不自动上传）
 func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error) {
+	started := time.Now()
 	snap, err := m.library.Scan()
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
-	m.appendLog(fmt.Sprintf("已刷新 %d 个上传目录：共 %d 条数据", len(snap.Directories), len(snap.Episodes)))
+	m.appendLog(fmt.Sprintf("已刷新 %d 个上传目录：共 %d 条数据（耗时 %s）", len(snap.Directories), len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
 		go func() {
