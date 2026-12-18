@@ -2,7 +2,7 @@ import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
 
 const PUBLIC_ENDPOINT = "oss-cn-beijing.aliyuncs.com";
 const INTERNAL_ENDPOINT = "oss-cn-beijing-internal.aliyuncs.com";
-const MAX_LOG_LINES = 1500;
+const MAX_LOG_LINES = 500;
 
 const UPLOAD_STATUS_LABELS = {
   queued: "排队中",
@@ -30,6 +30,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let noticeTimer = null;
   let renderPending = false;
   let supplierKeyCache = "";
+  let ossSummaryKeyCache = "__init__";
+  let rootsListKeyCache = "__init__";
+  let progressBoxEl = null;
+  let pendingSnapshotRender = false;
+  let pendingLogRender = false;
+  let rowCache = new Map();
+  let renderedOrder = [];
   let fetchingOssCred = false;
 
   function setOssDialogStatus(msg, isError = false) {
@@ -438,6 +445,24 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     });
 
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && liveState) {
+        if (pendingSnapshotRender) {
+          pendingSnapshotRender = false;
+          renderCloudBar(liveState);
+          renderProgressAndKPIs(liveState);
+          if (el.uploadOssConfigDialog.open) {
+            renderOssConfigDialog(liveState);
+          }
+          scheduleRender();
+        }
+        if (pendingLogRender) {
+          pendingLogRender = false;
+          renderLogs();
+        }
+      }
+    });
+
     window.addEventListener("beforeunload", closeEvents);
   }
 
@@ -521,9 +546,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadActiveBadge.textContent = String(activeTotal);
     el.uploadActiveBadge.hidden = activeTotal === 0;
 
+    if (document.hidden) {
+      pendingSnapshotRender = true;
+      if (logsChanged) {
+        pendingLogRender = true;
+      }
+      return;
+    }
+
+    pendingSnapshotRender = false;
     renderCloudBar(snap);
     renderProgressAndKPIs(snap);
-    if (logsChanged) {
+    if (logsChanged || pendingLogRender) {
+      pendingLogRender = false;
       renderLogs();
     }
     if (el.uploadOssConfigDialog.open) {
@@ -619,6 +654,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   }
 
   function renderOssSummaryBar(ossCfg) {
+    const cacheKey = !ossCfg || !ossCfg.loggedIn
+      ? ""
+      : `${ossCfg.useInternalEndpoint ? 1 : 0}|${ossCfg.bucket || ""}|${ossCfg.region || ""}|${ossCfg.effectiveEndpoint || ""}|${ossCfg.supplierAbbr || ""}|${ossCfg.concurrency || 0}|${ossCfg.lastPrefix || ""}`;
+    if (cacheKey === ossSummaryKeyCache) return;
+    ossSummaryKeyCache = cacheKey;
+
     if (!ossCfg || !ossCfg.loggedIn) {
       el.uploadOssSummaryBar.hidden = true;
       el.uploadOssSummaryBar.replaceChildren();
@@ -786,6 +827,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function renderRootsList(lib) {
     const dirs = Array.isArray(lib?.directories) ? lib.directories : [];
     if (!el.uploadRootsList) return;
+    const cacheKey = dirs.map((d) => `${d.path}|${d.count || 0}|${d.duplicates || 0}|${d.error || ""}`).join("\n");
+    if (cacheKey === rootsListKeyCache) return;
+    rootsListKeyCache = cacheKey;
+
     if (dirs.length === 0) {
       el.uploadRootsList.hidden = true;
       el.uploadRootsList.replaceChildren();
@@ -855,7 +900,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
     el.uploadTotalProgress.value = sum.liveProgress || 0;
     el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
-    const progressBox = el.uploadTotalProgress.closest(".upload-progress-box");
+    if (!progressBoxEl) {
+      progressBoxEl = el.uploadTotalProgress.closest(".upload-progress-box");
+    }
+    const progressBox = progressBoxEl;
     const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
     const isActive = !snap.paused && ((sum.activeCount || 0) > 0 || (sum.queuedCount || 0) > 0);
     const isIdle = !snap.paused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
@@ -928,6 +976,145 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     return "todo";
   }
 
+  function computeRowSig(ep, task, canAct, rootTag) {
+    const taskSig = task
+      ? `${task.status}|${Math.round((task.progress || 0) * 1000)}|${Math.round((task.speedBytesPerSecond || 0) / 10240)}|${task.currentFile || ""}|${task.error || ""}|${task.recoveryNote || ""}`
+      : "";
+    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskSig}`;
+  }
+
+  function buildEpisodeRow(ep, task, canAct, rootTag) {
+    const tr = document.createElement("tr");
+
+    const cID = createTableCell(tr, "数据目录", "upload-col-id");
+    const idLine = document.createElement("div");
+    idLine.className = "upload-ep-id mono";
+    idLine.textContent = ep.id;
+    idLine.title = ep.id;
+    cID.appendChild(idLine);
+    if (ep.fileName || rootTag) {
+      const sub = document.createElement("div");
+      sub.className = "upload-row-sub upload-ep-file mono";
+      sub.textContent = `${rootTag}${ep.fileName || ""}`;
+      sub.title = ep.root ? `${ep.root} · ${ep.fileName || ""}` : (ep.fileName || "");
+      cID.appendChild(sub);
+    }
+
+    const cQC = createTableCell(tr, "质检", "upload-col-qc");
+    const qcBadge = document.createElement("span");
+    qcBadge.className = `badge ${ep.status === "pass" ? "badge-ok" : ep.status === "fail" ? "badge-err" : "badge-warn"}`;
+    qcBadge.textContent = QC_LABELS[ep.status] || ep.status;
+    cQC.appendChild(qcBadge);
+
+    const cDur = createTableCell(tr, "采集时长", "mono tabular upload-col-num");
+    cDur.textContent = formatSecHMS(ep.durationSeconds);
+
+    const cSize = createTableCell(tr, "大小", "mono tabular upload-col-num");
+    cSize.textContent = formatBytes(ep.size || 0);
+
+    const cStatus = createTableCell(tr, "上传状态", "upload-col-status");
+    if (ep.uploaded) {
+      const okBadge = document.createElement("span");
+      okBadge.className = "badge badge-ok";
+      okBadge.textContent = "已上传";
+      cStatus.appendChild(okBadge);
+    } else if (ep.error) {
+      const errSpan = document.createElement("span");
+      errSpan.className = "upload-row-err";
+      errSpan.textContent = ep.error;
+      cStatus.appendChild(errSpan);
+    } else if (task) {
+      const stWrap = document.createElement("div");
+      stWrap.className = "upload-row-status";
+      const head = document.createElement("div");
+      head.className = "upload-row-status-head";
+      const badge = document.createElement("span");
+      badge.className = `badge ${task.status === "error" ? "badge-err" : task.status === "completed" ? "badge-ok" : "badge-warn"}`;
+      badge.textContent = UPLOAD_STATUS_LABELS[task.status] || task.status;
+      head.appendChild(badge);
+
+      if (task.status === "uploading" || task.status === "verifying") {
+        const pctNum = Math.max(0, Math.min(100, (task.progress || 0) * 100));
+        const pct = pctNum.toFixed(1);
+        const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
+        const info = document.createElement("span");
+        info.className = "mono tabular upload-row-metric";
+        info.textContent = `${pct}%${spd}`;
+        head.appendChild(info);
+        stWrap.appendChild(head);
+
+        const track = document.createElement("div");
+        track.className = "upload-row-progress";
+        const fill = document.createElement("div");
+        fill.className = "upload-row-progress-fill";
+        fill.style.width = `${pct}%`;
+        track.appendChild(fill);
+        stWrap.appendChild(track);
+
+        if (task.currentFile) {
+          const cur = document.createElement("div");
+          cur.className = "upload-row-sub upload-ep-file mono";
+          cur.textContent = task.currentFile;
+          cur.title = task.currentFile;
+          stWrap.appendChild(cur);
+        }
+      } else {
+        stWrap.appendChild(head);
+        if (task.error) {
+          const msg = document.createElement("div");
+          msg.className = "upload-row-err";
+          msg.textContent = task.error;
+          stWrap.appendChild(msg);
+        } else if (task.recoveryNote) {
+          const note = document.createElement("div");
+          note.className = "upload-row-sub";
+          note.textContent = task.recoveryNote;
+          stWrap.appendChild(note);
+        }
+      }
+      cStatus.appendChild(stWrap);
+    } else {
+      const span = document.createElement("span");
+      span.className = "upload-row-sub";
+      span.textContent = ep.status === "pass" ? "待上传" : "-";
+      cStatus.appendChild(span);
+    }
+
+    const cAct = createTableCell(tr, "操作", "actions-cell upload-col-actions");
+    const actGroup = document.createElement("div");
+    actGroup.className = "upload-actions-group";
+    if (!ep.uploaded && !ep.error && ep.status === "pass") {
+      if (task && ["queued", "preparing", "uploading"].includes(task.status)) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "action-btn action-btn-danger";
+        cancelBtn.dataset.upAction = "cancel";
+        cancelBtn.dataset.upId = ep.id;
+        cancelBtn.textContent = "撤销";
+        actGroup.appendChild(cancelBtn);
+      } else {
+        const actBtn = document.createElement("button");
+        actBtn.type = "button";
+        actBtn.className = "action-btn action-btn-primary";
+        actBtn.disabled = !canAct;
+        actBtn.dataset.upAction = task?.status === "error" || task?.status === "paused" ? "retry" : "enqueue";
+        actBtn.dataset.upId = ep.id;
+        actBtn.textContent = task?.status === "error" || task?.status === "paused" ? "重试" : "上传";
+        actGroup.appendChild(actBtn);
+      }
+    }
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "action-btn";
+    openBtn.dataset.upAction = "open";
+    openBtn.dataset.upPath = ep.directory;
+    openBtn.textContent = "打开目录";
+    actGroup.appendChild(openBtn);
+    cAct.appendChild(actGroup);
+
+    return tr;
+  }
+
   function renderTable() {
     if (!liveState) return;
     const episodes = liveState.library?.episodes || [];
@@ -956,6 +1143,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadTableHeading.textContent = `数据列表（显示 ${filtered.length} / 共 ${episodes.length} 条）`;
 
     if (episodes.length === 0) {
+      rowCache.clear();
+      renderedOrder = [];
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const p = document.createElement("p");
@@ -970,6 +1159,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     let wrap = el.uploadTableContainer.querySelector(".upload-table-wrapper");
     let tbody = wrap?.querySelector("tbody");
     if (!wrap || !tbody) {
+      renderedOrder = [];
       wrap = document.createElement("div");
       wrap.className = "table-wrapper upload-table-wrapper";
       wrap.tabIndex = 0;
@@ -1014,145 +1204,64 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadTableContainer.replaceChildren(wrap);
     }
 
-    const frag = document.createDocumentFragment();
     const canAct = Boolean(liveState.cloud?.loggedIn && !liveState.cloud?.locked);
-
     const multiRoots = (liveState.library?.directories?.length || 0) > 1;
-    const rootNameMap = new Map((liveState.library?.directories || []).map((d) => [d.path, d.name || d.path]));
-    for (const { ep, task } of filtered) {
-      const tr = document.createElement("tr");
+    const rootNameMap = multiRoots
+      ? new Map((liveState.library?.directories || []).map((d) => [d.path, d.name || d.path]))
+      : null;
 
-      const cID = createTableCell(tr, "数据目录", "upload-col-id");
-      const idLine = document.createElement("div");
-      idLine.className = "upload-ep-id mono";
-      idLine.textContent = ep.id;
-      idLine.title = ep.id;
-      cID.appendChild(idLine);
-      if (ep.fileName || (multiRoots && ep.root)) {
-        const sub = document.createElement("div");
-        sub.className = "upload-row-sub upload-ep-file mono";
-        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
-        sub.textContent = `${rootTag}${ep.fileName || ""}`;
-        sub.title = ep.root ? `${ep.root} · ${ep.fileName || ""}` : (ep.fileName || "");
-        cID.appendChild(sub);
-      }
-
-      const cQC = createTableCell(tr, "质检", "upload-col-qc");
-      const qcBadge = document.createElement("span");
-      qcBadge.className = `badge ${ep.status === "pass" ? "badge-ok" : ep.status === "fail" ? "badge-err" : "badge-warn"}`;
-      qcBadge.textContent = QC_LABELS[ep.status] || ep.status;
-      cQC.appendChild(qcBadge);
-
-      const cDur = createTableCell(tr, "采集时长", "mono tabular upload-col-num");
-      cDur.textContent = formatSecHMS(ep.durationSeconds);
-
-      const cSize = createTableCell(tr, "大小", "mono tabular upload-col-num");
-      cSize.textContent = formatBytes(ep.size || 0);
-
-      const cStatus = createTableCell(tr, "上传状态", "upload-col-status");
-      if (ep.uploaded) {
-        const okBadge = document.createElement("span");
-        okBadge.className = "badge badge-ok";
-        okBadge.textContent = "已上传";
-        cStatus.appendChild(okBadge);
-      } else if (ep.error) {
-        const errSpan = document.createElement("span");
-        errSpan.className = "upload-row-err";
-        errSpan.textContent = ep.error;
-        cStatus.appendChild(errSpan);
-      } else if (task) {
-        const stWrap = document.createElement("div");
-        stWrap.className = "upload-row-status";
-        const head = document.createElement("div");
-        head.className = "upload-row-status-head";
-        const badge = document.createElement("span");
-        badge.className = `badge ${task.status === "error" ? "badge-err" : task.status === "completed" ? "badge-ok" : "badge-warn"}`;
-        badge.textContent = UPLOAD_STATUS_LABELS[task.status] || task.status;
-        head.appendChild(badge);
-
-        if (task.status === "uploading" || task.status === "verifying") {
-          const pctNum = Math.max(0, Math.min(100, (task.progress || 0) * 100));
-          const pct = pctNum.toFixed(1);
-          const spd = task.speedBytesPerSecond > 0 ? ` · ${(task.speedBytesPerSecond / (1024 * 1024)).toFixed(2)} MB/s` : "";
-          const info = document.createElement("span");
-          info.className = "mono tabular upload-row-metric";
-          info.textContent = `${pct}%${spd}`;
-          head.appendChild(info);
-          stWrap.appendChild(head);
-
-          const track = document.createElement("div");
-          track.className = "upload-row-progress";
-          const fill = document.createElement("div");
-          fill.className = "upload-row-progress-fill";
-          fill.style.width = `${pct}%`;
-          track.appendChild(fill);
-          stWrap.appendChild(track);
-
-          if (task.currentFile) {
-            const cur = document.createElement("div");
-            cur.className = "upload-row-sub upload-ep-file mono";
-            cur.textContent = task.currentFile;
-            cur.title = task.currentFile;
-            stWrap.appendChild(cur);
-          }
-        } else {
-          stWrap.appendChild(head);
-          if (task.error) {
-            const msg = document.createElement("div");
-            msg.className = "upload-row-err";
-            msg.textContent = task.error;
-            stWrap.appendChild(msg);
-          } else if (task.recoveryNote) {
-            const note = document.createElement("div");
-            note.className = "upload-row-sub";
-            note.textContent = task.recoveryNote;
-            stWrap.appendChild(note);
-          }
-        }
-        cStatus.appendChild(stWrap);
-      } else {
-        const span = document.createElement("span");
-        span.className = "upload-row-sub";
-        span.textContent = ep.status === "pass" ? "待上传" : "-";
-        cStatus.appendChild(span);
-      }
-
-      const cAct = createTableCell(tr, "操作", "actions-cell upload-col-actions");
-      const actGroup = document.createElement("div");
-      actGroup.className = "upload-actions-group";
-      if (!ep.uploaded && !ep.error && ep.status === "pass") {
-        if (task && ["queued", "preparing", "uploading"].includes(task.status)) {
-          const cancelBtn = document.createElement("button");
-          cancelBtn.type = "button";
-          cancelBtn.className = "action-btn action-btn-danger";
-          cancelBtn.dataset.upAction = "cancel";
-          cancelBtn.dataset.upId = ep.id;
-          cancelBtn.textContent = "撤销";
-          actGroup.appendChild(cancelBtn);
-        } else {
-          const actBtn = document.createElement("button");
-          actBtn.type = "button";
-          actBtn.className = "action-btn action-btn-primary";
-          actBtn.disabled = !canAct;
-          actBtn.dataset.upAction = task?.status === "error" || task?.status === "paused" ? "retry" : "enqueue";
-          actBtn.dataset.upId = ep.id;
-          actBtn.textContent = task?.status === "error" || task?.status === "paused" ? "重试" : "上传";
-          actGroup.appendChild(actBtn);
+    let sameOrder = renderedOrder.length === filtered.length;
+    if (sameOrder) {
+      for (let i = 0; i < filtered.length; i++) {
+        if (renderedOrder[i] !== filtered[i].ep.id) {
+          sameOrder = false;
+          break;
         }
       }
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "action-btn";
-      openBtn.dataset.upAction = "open";
-      openBtn.dataset.upPath = ep.directory;
-      openBtn.textContent = "打开目录";
-      actGroup.appendChild(openBtn);
-      cAct.appendChild(actGroup);
-
-      frag.appendChild(tr);
     }
 
-    tbody.replaceChildren(frag);
+    if (sameOrder) {
+      for (let i = 0; i < filtered.length; i++) {
+        const { ep, task } = filtered[i];
+        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
+        const sig = computeRowSig(ep, task, canAct, rootTag);
+        const cached = rowCache.get(ep.id);
+        if (cached && cached.sig === sig) continue;
+        const newTr = buildEpisodeRow(ep, task, canAct, rootTag);
+        if (cached?.tr?.parentNode === tbody) {
+          cached.tr.replaceWith(newTr);
+        } else {
+          tbody.appendChild(newTr);
+        }
+        rowCache.set(ep.id, { tr: newTr, sig });
+      }
+    } else {
+      const frag = document.createDocumentFragment();
+      const nextOrder = new Array(filtered.length);
+      for (let i = 0; i < filtered.length; i++) {
+        const { ep, task } = filtered[i];
+        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
+        const sig = computeRowSig(ep, task, canAct, rootTag);
+        let cached = rowCache.get(ep.id);
+        if (!cached || cached.sig !== sig) {
+          cached = { tr: buildEpisodeRow(ep, task, canAct, rootTag), sig };
+          rowCache.set(ep.id, cached);
+        }
+        frag.appendChild(cached.tr);
+        nextOrder[i] = ep.id;
+      }
+      tbody.replaceChildren(frag);
+      renderedOrder = nextOrder;
+    }
+
+    if (rowCache.size > episodes.length) {
+      const validIds = new Set(episodes.map((ep) => ep.id));
+      for (const id of rowCache.keys()) {
+        if (!validIds.has(id)) {
+          rowCache.delete(id);
+        }
+      }
+    }
   }
 
   return {
