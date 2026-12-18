@@ -91,4 +91,23 @@ func TestMeterWindowSmoothingAndReset(t *testing.T) {
 	if m.Total() != 0 || m.Speed() != 0 {
 		t.Fatalf("Reset 后累计与速率应归零: total=%d speed=%.0f", m.Total(), m.Speed())
 	}
+
+	// 单 Meter 多窗口：短窗（5s）与长窗（30s）共享采样历史，互不破坏
+	m.mu.Lock()
+	m.total = 30 * 1024 * 1024
+	m.q = []meterPoint{
+		{t: now - 25.0, total: 0},
+		{t: now - 10.0, total: 25 * 1024 * 1024},
+		{t: now - 4.0, total: 26 * 1024 * 1024},
+		{t: now - 1.0, total: 30 * 1024 * 1024},
+	}
+	m.mu.Unlock()
+	spd30 := m.SpeedWindow(30.0)
+	spd5 := m.SpeedWindow(5.0)
+	if spd30 < 1.0*1024*1024 || spd30 > 1.4*1024*1024 {
+		t.Fatalf("30s 窗口速率异常: got=%.0f", spd30)
+	}
+	if spd5 < 800*1024 || spd5 > 1.2*1024*1024 {
+		t.Fatalf("5s 窗口速率异常: got=%.0f", spd5)
+	}
 }

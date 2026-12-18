@@ -1202,13 +1202,13 @@ func TestManagerSummaryTotalETAAndBatchProgress(t *testing.T) {
 
 	// 注入 30s 平滑速率：5 MiB/s（10 MiB / 2s）
 	now := nowFloatSec()
-	mgr.etaMeter.mu.Lock()
-	mgr.etaMeter.total = 10 * 1024 * 1024
-	mgr.etaMeter.q = []meterPoint{
+	mgr.meter.mu.Lock()
+	mgr.meter.total = 10 * 1024 * 1024
+	mgr.meter.q = []meterPoint{
 		{t: now - 2.0, total: 0},
 		{t: now, total: 10 * 1024 * 1024},
 	}
-	mgr.etaMeter.mu.Unlock()
+	mgr.meter.mu.Unlock()
 
 	st := mgr.State()
 	// 体积系数 = 15/10 = 1.5 -> ep2 估算 15 MiB；当前批次在途总额 = 15 + 15 = 30 MiB，已传 = 5 MiB，剩余 = 25 MiB（不含未入队的 ep3 100 MiB）

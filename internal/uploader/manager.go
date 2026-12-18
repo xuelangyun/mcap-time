@@ -74,7 +74,6 @@ type Manager struct {
 	library     *UploadLibrary
 	hashCache   *HashCache
 	meter       *Meter
-	etaMeter    *Meter
 	fileLimiter *DynamicLimiter
 	sse         *SSEHub
 
@@ -171,8 +170,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		settings:  settings,
 		library:   NewUploadLibraryWithStore(opts.Store),
 		hashCache: NewHashCache(2048),
-		meter:     NewMeter(),
-		etaMeter:  NewMeterWithWindow(30.0),
+		meter:     NewMeterWithWindow(30.0),
 		queue:     make(map[string]EpisodeRow),
 		active:    make(map[string]*activeTaskHandle),
 		cancelled: make(map[string]bool),
@@ -643,7 +641,6 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
 	m.meter.Reset()
-	m.etaMeter.Reset()
 	clearLastOSSAuthWithStore(m.store, m.stateDir, currentUserID)
 	if err := m.cloud.Logout(ctx); err != nil {
 		return LiveStateSnapshot{}, err
@@ -925,7 +922,6 @@ func (m *Manager) PauseAll() LiveStateSnapshot {
 	m.mu.Unlock()
 	m.stopActiveTasks()
 	m.meter.Reset()
-	m.etaMeter.Reset()
 	m.appendLog("已暂停全部上传任务（已保留续传断点）")
 	m.sse.Notify()
 	return m.State()
@@ -1090,7 +1086,6 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 	m.mu.Unlock()
 	if startingFreshBatch {
 		m.meter.Reset()
-		m.etaMeter.Reset()
 	}
 
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
@@ -2036,7 +2031,6 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 			if traffic && delta > 0 {
 				pkgMeter.Add(delta)
 				m.meter.Add(delta)
-				m.etaMeter.Add(delta)
 			}
 			if shouldEmit {
 				prog := 0.0
@@ -2150,7 +2144,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 				return
 			}
 
-			uerr := ossCli.UploadFile(ctx, UploadFileRequest{
+			uploadReq := UploadFileRequest{
 				LocalPath:     validatedPath,
 				Key:           objectKey,
 				Size:          item.Size,
@@ -2171,35 +2165,15 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 						m.meter.Add(delta)
 					}
 				},
-			})
+			}
+			uerr := ossCli.UploadFile(ctx, uploadReq)
 
 			// 若走内网端点发生网络/超时错误，立即进入冷却并自动回退公网端点重试当前文件（对齐 1.2.18）
 			if uerr != nil && endpointHost == InternalOSSEndpoint && m.opts.OverrideOSSEndpoint == "" && LooksNetwork(uerr) {
 				m.deferInternalEndpoint()
 				m.appendLog(fmt.Sprintf("⚠ [%s] OSS 内网端点不可用，已自动切换公网端点重试：%s", row.ID, item.Path))
 				if pubCli, cerr := m.newOSSClientForAuth(authResp, m.Settings(), row.ID, PublicOSSEndpoint); cerr == nil {
-					uerr = pubCli.UploadFile(ctx, UploadFileRequest{
-						LocalPath:     validatedPath,
-						Key:           objectKey,
-						Size:          item.Size,
-						SHA256:        item.SHA256,
-						CheckpointDir: ckptDir,
-						ParallelLimit: MaxPartParallel,
-						OnPlan: func(plan UploadPartPlan) {
-							m.mu.Lock()
-							handle.plan = plan
-							m.mu.Unlock()
-						},
-						OnProgress: func(delta int64) {
-							updatePkgProgress(delta, false, item.Path, &handle.plan, false)
-						},
-						OnTraffic: func(delta int64) {
-							if delta > 0 {
-								pkgMeter.Add(delta)
-								m.meter.Add(delta)
-							}
-						},
-					})
+					uerr = pubCli.UploadFile(ctx, uploadReq)
 				}
 			}
 
@@ -2208,28 +2182,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 				if refreshedRes, rerr := m.authorizeEpisodeUpload(ctx, row, metaBundle, diskManifest, checkActive); rerr == nil && !refreshedRes.completed && refreshedRes.authResp.Credentials != nil {
 					retryHost := m.resolveUploadEndpoint(ctx, m.Settings().UseInternalEndpoint)
 					if newCli, cerr := m.newOSSClientForAuth(refreshedRes.authResp, m.Settings(), row.ID, retryHost); cerr == nil {
-						uerr = newCli.UploadFile(ctx, UploadFileRequest{
-							LocalPath:     validatedPath,
-							Key:           objectKey,
-							Size:          item.Size,
-							SHA256:        item.SHA256,
-							CheckpointDir: ckptDir,
-							ParallelLimit: MaxPartParallel,
-							OnPlan: func(plan UploadPartPlan) {
-								m.mu.Lock()
-								handle.plan = plan
-								m.mu.Unlock()
-							},
-							OnProgress: func(delta int64) {
-								updatePkgProgress(delta, false, item.Path, &handle.plan, false)
-							},
-							OnTraffic: func(delta int64) {
-								if delta > 0 {
-									pkgMeter.Add(delta)
-									m.meter.Add(delta)
-								}
-							},
-						})
+						uerr = newCli.UploadFile(ctx, uploadReq)
 					}
 				}
 			}
@@ -3200,12 +3153,12 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 		sum.LiveProgress = 1
 	}
 
-	spd := m.meter.Speed()
+	spd := m.meter.SpeedWindow(5.0)
 	sum.SpeedBytesPerSecond = spd
 	sum.SpeedMbps = spd * 8 / 1e6
 	if hasBatch && !paused && netNotice == "" && remainingBytes > 0 {
 		// 优先使用 30 秒平滑窗估算总剩余时间，吸收包间哈希与授权空隙；刚起步时回退 5 秒瞬时速率
-		etaSpd := m.etaMeter.Speed()
+		etaSpd := m.meter.SpeedWindow(30.0)
 		if etaSpd <= 0 {
 			etaSpd = spd
 		}

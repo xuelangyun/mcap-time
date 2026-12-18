@@ -162,10 +162,21 @@ func (m *Meter) Total() int64 {
 	return m.total
 }
 
-// Speed 返回最近窗口内的平均吞吐（B/s）
+// Speed 返回计量器默认窗口内的平均吞吐（B/s）
 func (m *Meter) Speed() float64 {
 	if m == nil {
 		return 0
+	}
+	return m.SpeedWindow(m.win)
+}
+
+// SpeedWindow 返回最近 winSec 秒窗口内的平均吞吐（B/s），不破坏更长窗口的采样历史
+func (m *Meter) SpeedWindow(winSec float64) float64 {
+	if m == nil {
+		return 0
+	}
+	if winSec <= 0 {
+		winSec = m.win
 	}
 	now := nowFloatSec()
 	m.mu.Lock()
@@ -173,19 +184,27 @@ func (m *Meter) Speed() float64 {
 	if len(m.q) == 0 {
 		return 0
 	}
-	// 超过整个窗口没有任何字节推进视为停滞，速率归零
+	// 超过计量器最大窗口没有任何字节推进视为停滞，速率归零
 	if now-m.q[len(m.q)-1].t > m.win {
 		m.q = m.q[len(m.q)-1:]
 		return 0
 	}
+	// 仅裁剪超出计量器最大窗口的旧点，保留短窗口查询所需的历史采样
 	for len(m.q) > 1 && now-m.q[0].t > m.win {
 		m.q = m.q[1:]
 	}
-	if len(m.q) < 2 || now-m.q[0].t < 0.3 {
+	startIdx := 0
+	for startIdx < len(m.q)-1 && now-m.q[startIdx].t > winSec {
+		startIdx++
+	}
+	if len(m.q)-startIdx < 2 {
 		return 0
 	}
-	dt := now - m.q[0].t
-	diff := m.q[len(m.q)-1].total - m.q[0].total
+	dt := now - m.q[startIdx].t
+	if dt < 0.3 {
+		return 0
+	}
+	diff := m.q[len(m.q)-1].total - m.q[startIdx].total
 	if diff <= 0 || dt <= 0 {
 		return 0
 	}
