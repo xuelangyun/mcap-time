@@ -163,7 +163,7 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 						hasTiming = true
 					}
 				case 8: // ChunkIndex
-					if recLen < 32 {
+					if recLen < 36 {
 						return RecordingTiming{}, fmt.Errorf("MCAP ChunkIndex 记录损坏")
 					}
 					if err := addBounds(binary.LittleEndian.Uint64(body[0:8]), binary.LittleEndian.Uint64(body[8:16])); err != nil {
@@ -192,7 +192,7 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 						hasTiming = true
 					}
 				case 8:
-					if recLen < 32 {
+					if recLen < 36 {
 						return false, fmt.Errorf("MCAP ChunkIndex 记录损坏")
 					}
 					body, err := readAt(payloadOff, 16)
