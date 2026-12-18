@@ -10,7 +10,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
+
+// ScanProgressFunc 接收目录扫描实时进度回调（phase: "discovering" | "reading"）
+type ScanProgressFunc func(phase string, scanned, total int, currentTask string)
 
 type timingCacheEntry struct {
 	identity string
@@ -141,6 +145,11 @@ func formatRootAccessError(err error) string {
 
 // Open 以单目录模式替换当前已挂载的根目录并立即全量扫描
 func (l *UploadLibrary) Open(rawRoot string) (LibrarySnapshot, error) {
+	return l.OpenWithProgress(rawRoot, nil)
+}
+
+// OpenWithProgress 以单目录模式打开根目录并回调扫描进度
+func (l *UploadLibrary) OpenWithProgress(rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, error) {
 	realRoot, err := resolveUploadRootPath(rawRoot)
 	if err != nil {
 		return LibrarySnapshot{}, err
@@ -150,7 +159,7 @@ func (l *UploadLibrary) Open(rawRoot string) (LibrarySnapshot, error) {
 		failRoot: filepath.Join(filepath.Dir(realRoot), "fail_data"),
 		episodes: make(map[string]EpisodeRow),
 	}
-	l.scanRootState(state)
+	l.scanRootState(state, onProgress)
 
 	l.mu.Lock()
 	l.roots = []*uploadRootState{state}
@@ -161,6 +170,11 @@ func (l *UploadLibrary) Open(rawRoot string) (LibrarySnapshot, error) {
 
 // AddRoot 追加挂载一个新的采集根目录（拒绝 fail_data 及与已有目录重叠的路径）；返回快照与是否为新增目录
 func (l *UploadLibrary) AddRoot(rawRoot string) (LibrarySnapshot, bool, error) {
+	return l.AddRootWithProgress(rawRoot, nil)
+}
+
+// AddRootWithProgress 追加挂载采集根目录并回调扫描进度
+func (l *UploadLibrary) AddRootWithProgress(rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, bool, error) {
 	realRoot, err := resolveUploadRootPath(rawRoot)
 	if err != nil {
 		return LibrarySnapshot{}, false, err
@@ -182,7 +196,7 @@ func (l *UploadLibrary) AddRoot(rawRoot string) (LibrarySnapshot, bool, error) {
 	l.mu.Unlock()
 
 	if existing != nil {
-		l.scanRootState(existing)
+		l.scanRootState(existing, onProgress)
 		l.mu.Lock()
 		l.rebuildLocked()
 		l.mu.Unlock()
@@ -194,7 +208,7 @@ func (l *UploadLibrary) AddRoot(rawRoot string) (LibrarySnapshot, bool, error) {
 		failRoot: filepath.Join(filepath.Dir(realRoot), "fail_data"),
 		episodes: make(map[string]EpisodeRow),
 	}
-	l.scanRootState(state)
+	l.scanRootState(state, onProgress)
 
 	l.mu.Lock()
 	// 并发双检防重叠
@@ -254,7 +268,7 @@ func (l *UploadLibrary) RestoreRoots(rawRoots []string) LibrarySnapshot {
 			failRoot: filepath.Join(filepath.Dir(clean), "fail_data"),
 			episodes: make(map[string]EpisodeRow),
 		}
-		l.scanRootState(st)
+		l.scanRootState(st, nil)
 		states = append(states, st)
 	}
 
@@ -321,6 +335,11 @@ func (l *UploadLibrary) cachedTiming(filePath string, info os.FileInfo) (Recordi
 
 // Scan 重新扫描所有已挂载的上传根目录与各自同级 fail_data，提取质检状态、上传回执与采集时长
 func (l *UploadLibrary) Scan() (LibrarySnapshot, error) {
+	return l.ScanWithProgress(nil)
+}
+
+// ScanWithProgress 重新扫描所有已挂载上传根目录并回调扫描进度
+func (l *UploadLibrary) ScanWithProgress(onProgress ScanProgressFunc) (LibrarySnapshot, error) {
 	l.mu.Lock()
 	roots := append([]*uploadRootState(nil), l.roots...)
 	l.mu.Unlock()
@@ -329,7 +348,7 @@ func (l *UploadLibrary) Scan() (LibrarySnapshot, error) {
 	}
 
 	for _, r := range roots {
-		l.scanRootState(r)
+		l.scanRootState(r, onProgress)
 	}
 
 	l.mu.Lock()
@@ -338,8 +357,17 @@ func (l *UploadLibrary) Scan() (LibrarySnapshot, error) {
 	return l.Snapshot(), nil
 }
 
+type scanEpisodeWork struct {
+	relID    string
+	taskName string
+	uuid     string
+	dir      string
+	files    []string
+	isFail   bool
+}
+
 // scanRootState 扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）
-func (l *UploadLibrary) scanRootState(state *uploadRootState) {
+func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanProgressFunc) {
 	root := state.path
 	failRoot := state.failRoot
 
@@ -380,7 +408,10 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState) {
 
 	episodes := make(map[string]EpisodeRow)
 	var warnings []string
+	var work []scanEpisodeWork
+	seenWork := make(map[string]bool)
 
+	// 阶段 1：枚举任务目录与 FIN.mcap，先得出总条数
 	for _, taskEntry := range taskEntries {
 		taskName := taskEntry.Name()
 		if isIgnoredUploadDir(taskName) {
@@ -415,60 +446,27 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState) {
 			grouped[key] = append(grouped[key], fPath)
 		}
 
-		for relID, files := range grouped {
+		groupKeys := make([]string, 0, len(grouped))
+		for relID := range grouped {
+			groupKeys = append(groupKeys, relID)
+		}
+		sort.Strings(groupKeys)
+		for _, relID := range groupKeys {
+			files := grouped[relID]
 			sort.Strings(files)
-			file := files[0]
-			fInfo, serr := os.Stat(file)
-			if serr != nil {
-				continue
-			}
 			dir := filepath.Join(root, filepath.FromSlash(relID))
-			status := "pending"
-			var stateErr string
-			uploaded := false
-
-			if st, rerr := ReadEpisodeStatus(dir, "pending"); rerr != nil {
-				stateErr = fmt.Sprintf("质检标记读取失败：%v", rerr)
-			} else {
-				status = st
-				if status == "pass" {
-					if rec, recErr := ReadUploadReceipt(dir, file); recErr == nil && rec != nil {
-						uploaded = true
-					}
-				}
-			}
-			if len(files) != 1 {
-				stateErr = fmt.Sprintf("此 UUID 目录内有 %d 个 FIN.mcap，请先整理为唯一文件。", len(files))
-			}
-
-			timing, tErr := l.cachedTiming(file, fInfo)
-			var durSec float64
-			var startUnix, endUnix string
-			if tErr == nil {
-				durSec = timing.DurationSeconds
-				startUnix = timing.StartTimeUnix
-				endUnix = timing.EndTimeUnix
-			}
-			relFile, _ := filepath.Rel(root, file)
-			episodes[relID] = EpisodeRow{
-				ID:                relID,
-				Root:              root,
-				Task:              taskName,
-				UUID:              filepath.Base(dir),
-				RelativeDirectory: relID,
-				Directory:         dir,
-				FileName:          filepath.Base(file),
-				RelativeFile:      filepath.ToSlash(relFile),
-				File:              file,
-				Size:              fInfo.Size(),
-				MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
-				Status:            status,
-				Uploaded:          uploaded,
-				DurationSeconds:   durSec,
-				StartTimeUnix:     startUnix,
-				EndTimeUnix:       endUnix,
-				Error:             stateErr,
-			}
+			seenWork[relID] = true
+			work = append(work, scanEpisodeWork{
+				relID:    relID,
+				taskName: taskName,
+				uuid:     filepath.Base(dir),
+				dir:      dir,
+				files:    files,
+				isFail:   false,
+			})
+		}
+		if onProgress != nil {
+			onProgress("discovering", 0, len(work), taskName)
 		}
 	}
 
@@ -497,7 +495,7 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState) {
 						continue
 					}
 					relID := ftName + "/" + epName
-					if _, dup := episodes[relID]; dup {
+					if seenWork[relID] {
 						warnings = append(warnings, fmt.Sprintf("原目录与 fail_data 同时存在 %s，请核对，归档未合并。", relID))
 						continue
 					}
@@ -506,11 +504,92 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState) {
 						continue
 					}
 					sort.Strings(files)
-					file := files[0]
+					seenWork[relID] = true
+					work = append(work, scanEpisodeWork{
+						relID:    relID,
+						taskName: ftName,
+						uuid:     epName,
+						dir:      epDir,
+						files:    files,
+						isFail:   true,
+					})
+				}
+				if onProgress != nil {
+					onProgress("discovering", 0, len(work), ftName)
+				}
+			}
+		}
+	}
+
+	// 阶段 2：有限并发（最多 4 路）读取质检标记、回执与 MCAP 时长，同时汇报进度
+	totalWork := len(work)
+	if onProgress != nil {
+		onProgress("reading", 0, totalWork, "")
+	}
+
+	results := make([]EpisodeRow, totalWork)
+	valid := make([]bool, totalWork)
+	if totalWork > 0 {
+		workers := runtime.NumCPU()
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > 4 {
+			workers = 4
+		}
+		if workers > totalWork {
+			workers = totalWork
+		}
+
+		var nextIdx atomic.Int64
+		var doneCount atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= totalWork {
+						return
+					}
+					item := work[idx]
+					file := item.files[0]
 					fInfo, serr := os.Stat(file)
 					if serr != nil {
+						done := int(doneCount.Add(1))
+						if onProgress != nil {
+							onProgress("reading", done, totalWork, item.taskName)
+						}
 						continue
 					}
+
+					var status, stateErr, relFile string
+					var uploaded bool
+					if item.isFail {
+						status = "fail"
+						if len(item.files) != 1 {
+							stateErr = "归档目录有多个 FIN.mcap。"
+						}
+						relFile, _ = filepath.Rel(failRoot, file)
+					} else {
+						status = "pending"
+						if st, rerr := ReadEpisodeStatus(item.dir, "pending"); rerr != nil {
+							stateErr = fmt.Sprintf("质检标记读取失败：%v", rerr)
+						} else {
+							status = st
+							if status == "pass" {
+								if rec, recErr := ReadUploadReceipt(item.dir, file); recErr == nil && rec != nil {
+									uploaded = true
+								}
+							}
+						}
+						if len(item.files) != 1 {
+							stateErr = fmt.Sprintf("此 UUID 目录内有 %d 个 FIN.mcap，请先整理为唯一文件。", len(item.files))
+						}
+						relFile, _ = filepath.Rel(root, file)
+					}
+
 					timing, tErr := l.cachedTiming(file, fInfo)
 					var durSec float64
 					var startUnix, endUnix string
@@ -519,32 +598,39 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState) {
 						startUnix = timing.StartTimeUnix
 						endUnix = timing.EndTimeUnix
 					}
-					var rowErr string
-					if len(files) != 1 {
-						rowErr = "归档目录有多个 FIN.mcap。"
-					}
-					relFile, _ := filepath.Rel(failRoot, file)
-					episodes[relID] = EpisodeRow{
-						ID:                relID,
+					results[idx] = EpisodeRow{
+						ID:                item.relID,
 						Root:              root,
-						Task:              ftName,
-						UUID:              epName,
-						RelativeDirectory: relID,
-						Directory:         epDir,
+						Task:              item.taskName,
+						UUID:              item.uuid,
+						RelativeDirectory: item.relID,
+						Directory:         item.dir,
 						FileName:          filepath.Base(file),
 						RelativeFile:      filepath.ToSlash(relFile),
 						File:              file,
 						Size:              fInfo.Size(),
 						MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
-						Status:            "fail",
-						Uploaded:          false,
+						Status:            status,
+						Uploaded:          uploaded,
 						DurationSeconds:   durSec,
 						StartTimeUnix:     startUnix,
 						EndTimeUnix:       endUnix,
-						Error:             rowErr,
+						Error:             stateErr,
+					}
+					valid[idx] = true
+					done := int(doneCount.Add(1))
+					if onProgress != nil {
+						onProgress("reading", done, totalWork, item.taskName)
 					}
 				}
-			}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for i, ok := range valid {
+		if ok {
+			episodes[results[i].ID] = results[i]
 		}
 	}
 

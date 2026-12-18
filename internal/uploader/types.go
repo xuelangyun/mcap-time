@@ -314,19 +314,31 @@ type ReconcileOptions struct {
 	IncludeUploaded bool // 是否同时复核本地已标“已上传”（存在 .qc_upload.json）的条目
 }
 
+// UploadScanProgress 描述上传目录扫描与元数据读取的实时进度
+type UploadScanProgress struct {
+	Active       bool   `json:"active"`
+	Action       string `json:"action"`                // "add" / "open" / "refresh"
+	Root         string `json:"root,omitempty"`        // 当前正在扫描的根目录
+	Phase        string `json:"phase"`                 // "discovering" / "reading"
+	ScannedCount int    `json:"scannedCount"`          // 已读取完成条数
+	TotalCount   int    `json:"totalCount"`            // 已发现总条数
+	CurrentTask  string `json:"currentTask,omitempty"` // 当前处理的任务目录名
+}
+
 // LiveStateSnapshot 描述推送给前端的完整实时状态快照
 type LiveStateSnapshot struct {
-	Cloud     CloudStateSnapshot `json:"cloud"`               // 云端账号与租约状态
-	Settings  UploadSettings     `json:"settings"`            // 上传设置
-	OSSConfig OSSConfigSnapshot  `json:"ossConfig"`           // OSS 上传配置与授权摘要
-	Library   LibrarySnapshot    `json:"library"`             // 目录扫描状态
-	Summary   UploadSummaryStats `json:"summary"`             // KPI 与总进度汇总
-	Tasks     []UploadTaskState  `json:"tasks"`               // 上传队列与状态明细
-	Paused    bool               `json:"paused"`              // 是否手动全局暂停
-	Reconcile *ReconcileResult   `json:"reconcile,omitempty"` // 最近一次对账结果
-	LogSeq    uint64             `json:"logSeq"`              // 日志单调递增序号
-	Logs      []string           `json:"logs,omitempty"`      // 日志内容（按需增量）
-	LogsReset bool               `json:"logsReset,omitempty"` // 是否需要重置客户端日志缓冲区
+	Cloud        CloudStateSnapshot  `json:"cloud"`                  // 云端账号与租约状态
+	Settings     UploadSettings      `json:"settings"`               // 上传设置
+	OSSConfig    OSSConfigSnapshot   `json:"ossConfig"`              // OSS 上传配置与授权摘要
+	Library      LibrarySnapshot     `json:"library"`                // 目录扫描状态
+	Summary      UploadSummaryStats  `json:"summary"`                // KPI 与总进度汇总
+	Tasks        []UploadTaskState   `json:"tasks"`                  // 上传队列与状态明细
+	Paused       bool                `json:"paused"`                 // 是否手动全局暂停
+	ScanProgress *UploadScanProgress `json:"scanProgress,omitempty"` // 目录扫描实时进度
+	Reconcile    *ReconcileResult    `json:"reconcile,omitempty"`    // 最近一次对账结果
+	LogSeq       uint64              `json:"logSeq"`                 // 日志单调递增序号
+	Logs         []string            `json:"logs,omitempty"`         // 日志内容（按需增量）
+	LogsReset    bool                `json:"logsReset,omitempty"`    // 是否需要重置客户端日志缓冲区
 }
 
 // ReconcileError 描述对账或入队阶段的单条错误

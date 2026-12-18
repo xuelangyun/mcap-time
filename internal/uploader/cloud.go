@@ -128,6 +128,7 @@ type CloudClient struct {
 	signedOut         bool
 	loggingOut        bool
 	refreshing        bool
+	bootstrapping     bool
 	flushing          bool
 	inventorySyncing  bool
 	inventorySig      string
@@ -1269,14 +1270,15 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 		c.emitChange()
 		return nil
 	}
-	needBootstrap := c.bootstrappedAt.IsZero() || time.Since(c.bootstrappedAt) > 60*time.Second
+	initialBootstrap := c.bootstrappedAt.IsZero()
+	periodicBootstrap := !initialBootstrap && time.Since(c.bootstrappedAt) > 60*time.Second
 	c.mu.Unlock()
 
 	if onFollow != nil {
 		onFollow(followedOld, followedNew)
 	}
 
-	if needBootstrap {
+	if initialBootstrap {
 		if err := c.bootstrap(ctx, epoch); err != nil {
 			c.mu.Lock()
 			if epoch == c.sessionEpoch {
@@ -1295,6 +1297,22 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	c.emitChange()
+
+	if periodicBootstrap {
+		go func() {
+			if err := c.bootstrap(ctx, epoch); err != nil {
+				c.mu.Lock()
+				if epoch == c.sessionEpoch {
+					c.connectionWarning = err.Error()
+				}
+				c.mu.Unlock()
+				c.emitChange()
+				return
+			}
+			c.emitChange()
+		}()
+	}
+
 	go func() {
 		_ = c.FlushReviews(ctx)
 	}()
@@ -1310,6 +1328,19 @@ type bootstrapResponse struct {
 }
 
 func (c *CloudClient) bootstrap(ctx context.Context, epoch uint64) error {
+	c.mu.Lock()
+	if c.bootstrapping {
+		c.mu.Unlock()
+		return nil
+	}
+	c.bootstrapping = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.bootstrapping = false
+		c.mu.Unlock()
+	}()
+
 	var data bootstrapResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/api/bootstrap", nil, true, &data); err != nil {
 		return err

@@ -37,6 +37,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let pendingLogRender = false;
   let rowCache = new Map();
   let renderedOrder = [];
+  let scanningRoots = false;
   let fetchingOssCred = false;
 
   function setOssDialogStatus(msg, isError = false) {
@@ -194,7 +195,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     el.uploadRefreshLibBtn.addEventListener("click", async () => {
       showError("");
+      scanningRoots = true;
       el.uploadRefreshLibBtn.disabled = true;
+      el.uploadRefreshLibBtn.textContent = "扫描中...";
+      el.uploadChooseRootBtn.disabled = true;
       try {
         const snap = await apiJSON("/api/upload/refresh", "POST", {});
         applySnapshot(snap);
@@ -202,7 +206,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       } catch (err) {
         showError(err.message || "刷新目录失败");
       } finally {
-        el.uploadRefreshLibBtn.disabled = false;
+        scanningRoots = false;
+        el.uploadRefreshLibBtn.textContent = "刷新目录";
+        el.uploadChooseRootBtn.disabled = false;
+        if (liveState) renderProgressAndKPIs(liveState);
       }
     });
 
@@ -483,6 +490,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
   async function openRoot(dirPath) {
     showError("");
+    scanningRoots = true;
+    el.uploadChooseRootBtn.disabled = true;
+    el.uploadChooseRootBtn.textContent = "扫描中...";
+    el.uploadRefreshLibBtn.disabled = true;
     try {
       const snap = await apiJSON("/api/upload/roots/add", "POST", { path: dirPath });
       applySnapshot(snap);
@@ -490,6 +501,11 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       showNotice(`已添加上传目录：${dirPath}（当前共 ${count} 个目录，未自动上传，请点击“开始上传全部合格数据”或单行“上传”）`);
     } catch (err) {
       showError(err.message || "添加上传目录失败");
+    } finally {
+      scanningRoots = false;
+      el.uploadChooseRootBtn.disabled = false;
+      el.uploadChooseRootBtn.textContent = "添加上传目录";
+      if (liveState) renderProgressAndKPIs(liveState);
     }
   }
 
@@ -891,43 +907,76 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadRootNote.textContent = lib.root || "尚未选择目录";
       el.uploadRootNote.title = lib.root || "";
     }
-    el.uploadRefreshLibBtn.disabled = !hasRoots;
-    el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked;
-    el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked;
+    const scanProg = snap.scanProgress;
+    const isScanning = Boolean(scanProg?.active);
+    el.uploadChooseRootBtn.disabled = scanningRoots || isScanning;
+    el.uploadRefreshLibBtn.disabled = !hasRoots || scanningRoots || isScanning;
+    el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
+    el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
     el.uploadPauseResumeBtn.disabled = !hasRoots && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
     el.uploadPauseResumeBtn.textContent = snap.paused ? "继续上传" : "暂停上传";
 
-    const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
-    el.uploadTotalProgress.value = sum.liveProgress || 0;
-    el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
     if (!progressBoxEl) {
       progressBoxEl = el.uploadTotalProgress.closest(".upload-progress-box");
     }
     const progressBox = progressBoxEl;
-    const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
-    const isActive = !snap.paused && ((sum.activeCount || 0) > 0 || (sum.queuedCount || 0) > 0);
-    const isIdle = !snap.paused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
-    if (progressBox) {
-      progressBox.classList.toggle("is-paused", Boolean(snap.paused));
-      progressBox.classList.toggle("is-active", isActive);
-      progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
-      progressBox.classList.toggle("is-idle", isIdle);
-    }
-    if (snap.paused) {
-      el.uploadProgressLabel.textContent = "上传已全局暂停";
-    } else if ((sum.activeCount || 0) > 0) {
-      el.uploadProgressLabel.textContent = sum.partSummary ? `正在并发上传（${sum.partSummary}）` : "正在并发上传";
-    } else if ((sum.queuedCount || 0) > 0) {
-      el.uploadProgressLabel.textContent = "队列等待调度";
-    } else if (isAllDone) {
-      el.uploadProgressLabel.textContent = "当前目录合格数据已全部上传";
+    const hasActiveTransfer = (sum.activeCount || 0) > 0 || (sum.queuedCount || 0) > 0;
+    if (isScanning && !hasActiveTransfer) {
+      const total = scanProg.totalCount || 0;
+      const scanned = scanProg.scannedCount || 0;
+      if (progressBox) {
+        progressBox.classList.toggle("is-paused", false);
+        progressBox.classList.toggle("is-active", true);
+        progressBox.classList.toggle("is-done", false);
+        progressBox.classList.toggle("is-idle", false);
+      }
+      if (scanProg.phase === "reading" && total > 0) {
+        const ratio = Math.max(0, Math.min(1, scanned / total));
+        el.uploadTotalProgress.value = ratio;
+        el.uploadProgressLabel.textContent = "正在读取目录与时长";
+        el.uploadProgressStats.textContent = `${(ratio * 100).toFixed(1)}% · ${scanned} / ${total} 条`;
+        el.uploadQueueDetail.textContent = scanProg.currentTask
+          ? `当前任务：${scanProg.currentTask}`
+          : (scanProg.root || "正在解析 MCAP 时长与质检状态");
+        el.uploadTuneDetail.textContent = "4 路并发读取质检标记、回执与时长";
+      } else {
+        el.uploadTotalProgress.removeAttribute("value");
+        el.uploadProgressLabel.textContent = "正在扫描目录结构…";
+        el.uploadProgressStats.textContent = total > 0 ? `已发现 ${total} 条` : "正在遍历目录";
+        el.uploadQueueDetail.textContent = scanProg.currentTask
+          ? `当前任务：${scanProg.currentTask}`
+          : (scanProg.root || "正在查找 FIN.mcap");
+        el.uploadTuneDetail.textContent = "枚举任务目录中";
+      }
     } else {
-      el.uploadProgressLabel.textContent = "等待任务";
-    }
+      const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
+      el.uploadTotalProgress.value = sum.liveProgress || 0;
+      el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
+      const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
+      const isActive = !snap.paused && hasActiveTransfer;
+      const isIdle = !snap.paused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
+      if (progressBox) {
+        progressBox.classList.toggle("is-paused", Boolean(snap.paused));
+        progressBox.classList.toggle("is-active", isActive);
+        progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
+        progressBox.classList.toggle("is-idle", isIdle);
+      }
+      if (snap.paused) {
+        el.uploadProgressLabel.textContent = "上传已全局暂停";
+      } else if ((sum.activeCount || 0) > 0) {
+        el.uploadProgressLabel.textContent = sum.partSummary ? `正在并发上传（${sum.partSummary}）` : "正在并发上传";
+      } else if ((sum.queuedCount || 0) > 0) {
+        el.uploadProgressLabel.textContent = "队列等待调度";
+      } else if (isAllDone) {
+        el.uploadProgressLabel.textContent = "当前目录合格数据已全部上传";
+      } else {
+        el.uploadProgressLabel.textContent = "等待任务";
+      }
 
-    el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
-    const slotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
-    el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 分片自动分配（4~64 MiB，1~12 路）`;
+      el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
+      const slotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
+      el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 分片自动分配（4~64 MiB，1~12 路）`;
+    }
 
     el.upKpiPassDuration.textContent = formatSecHMS(sum.passDurationSeconds);
     el.upKpiPassSub.textContent = `${sum.passCount || 0} 条合格`;
