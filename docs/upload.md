@@ -8,7 +8,7 @@
 
 - **交互控制策略（手动触发优先）**：用户登录并选择上传根目录（如 `E:\rosbagdata` 或 `E:\rosbagdata\data_original`）后，`OpenRoot` 仅完成两级结构扫描、`FIN.mcap` 校验与本地 `.qc_upload.json` 校验，并在后台执行只读对账（`SyncPackages` + `Reconcile(Enqueue=false)`），**绝不会自动加入队列开传**；需由用户点击「开始上传全部合格数据」或单行「上传」手动发起传输。
 - **凭据透明可见与按需申请**：已登录状态随时可打开「查看 OSS 配置」弹框，展示生效 Bucket、Region、Endpoint（公网/内网切换）、自适应分片与并发规则；支持在未开传前点击**按需获取 OSS 临时凭据**（内部执行轻量预校验并调用一次 `/api/uploads/authorize`，不开始传输任何文件），并在弹框内**明文展示并一键复制** `AccessKeyId`、`AccessKeySecret`、`SecurityToken` 及完整 `ossutil` 配置片段。
-- **版本号与热更新**：默认上报 `ClientVersion = "1.2.18"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
+- **版本号与热更新**：默认上报 `ClientVersion = "1.2.19"`，并在设置弹框提供可配置的 `clientVersion` 输入框（保存至 SQLite `upload_settings` 表并实时调用 `m.cloud.SetAppVersion` 生效）。
 - **多目录并发挂载与去重（对齐 1.2.18）**：支持通过 `POST /api/upload/roots/add` / `POST /api/upload/roots/remove` 同时挂载多个采集根目录并持久化至 SQLite `upload_directories` 表；自动拒绝 `fail_data` 及相互包含的重叠目录，按挂载顺序对跨盘相同的 `task/uuid` 去重（先挂载目录优先），单个离线盘异常不影响其他盘，候选上传队列在多盘之间轮询交错排布以均衡 I/O。
 - **已剔除的旧机制**：Go 引擎已彻底移除 `BandwidthController` / `AutoTune` / `TargetMbps` 动态带宽调优与手动分片并发配置，分片尺寸与并发路数全部按文件字节大小自适应计算；另外不包含 Foxglove 回放质检器、人工点检打标（`pass`/`fail`/`undo`/`reinspect`）与 Electron OTA 更新。
 
@@ -41,7 +41,7 @@
    - 校验 `FIN.mcap` 满足 `0 < durationSeconds <= 604800`，并在落盘前复核 `size` 与 `mtime` 确认文件写入已完全静止。
 5. **先云端入账再落盘 & 单条隔离**：
    - 校验全部通过后，记录防损两阶段日志并调用 `POST /api/reviews`（`method = "automatic"`），**云端确认入账成功后再落盘写入新版 `meta.json`、`qc_record.json` 及 0 字节 `.qc_pass`**，防止本地已合格但云端无 review 的不一致。
-   - **失败隔离**：上述任一必填校验失败或云端拒绝时，不写本地质检文件（保持 `pending`）、不加入上传队列，仅将该条任务标记为 `error`（30s 后允许重试），**不影响同批其他正常数据的验收与上传**。
+   - **失败隔离与分级重试**：上述任一确定性校验失败（任务号不匹配、缺场景编号/采集员、目录 UUID 不一致、跨账号质检、`FIN.mcap` 时长无效等）时，不写本地质检文件（保持 `pending`）、不加入上传队列，将该条标记为 `error` 且 `manualRetryOnly = true`（**不自动定时重试**，需人工修正后点击「重试」或改名重扫），**不影响同批其他正常数据的验收与上传**；仅网络波动、文件仍在写入等临时故障走指数退避自动重试（`30s → 60s → 120s → 240s → 5min`）。
 
 ### 2.3 SQLite 全面持久化（仅留存 `checkpoints/` 在磁盘）
 
@@ -146,7 +146,7 @@ sequenceDiagram
         Mgr->>Mgr: "校验任务目录名唯一匹配云端 tasks（PRT- 写错不回退 meta.json）"
         Mgr->>Mgr: "校验目录 UUID 一致 & environment-id（仅本地非空）/operator-id 非空 & FIN.mcap 有效静止"
         alt "任一必填校验失败"
-            Mgr-->>UI: "单条标为 error（30s 重试）并跳过入队，不写本地标记、不影响其他条目"
+            Mgr-->>UI: "单条标为 error（不自动重试，需修正后手动重试），不写本地标记、不影响其他条目"
         else "校验通过"
             Mgr->>Cloud: "POST /api/reviews (method=automatic, 携带完整 meta 含 environment-id)"
             Cloud-->>Mgr: "200 入账成功（若云端拒绝则标为 error 阻断）"

@@ -9,7 +9,7 @@ const (
 	// DefaultCloudAPIURL 默认云端服务地址
 	DefaultCloudAPIURL = "http://8.141.26.175"
 	// ClientVersion 上报给云端的默认兼容客户端版本号
-	ClientVersion = "1.2.18"
+	ClientVersion = "1.2.19"
 
 	// PublicOSSEndpoint 阿里云北京 OSS 公网端点
 	PublicOSSEndpoint = "oss-cn-beijing.aliyuncs.com"
@@ -40,7 +40,7 @@ const (
 // UploadSettings 描述上传模块的持久化设置
 type UploadSettings struct {
 	APIURL              string  `json:"apiUrl"`                  // 云端接口根地址
-	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.18）
+	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.19）
 	AutoFollowVersion   bool    `json:"autoFollowVersion"`       // 是否自动跟随云端策略版本号（小版本更新免手动改）
 	UseInternalEndpoint bool    `json:"useInternalEndpoint"`     // 是否使用 OSS 内网端点
 	Concurrency         int     `json:"concurrency"`             // 同时上传的数据包数（1..6）
@@ -231,6 +231,8 @@ type UploadTaskState struct {
 	Error               string  `json:"error,omitempty"`               // 最近错误信息
 	RecoveryNote        string  `json:"recoveryNote,omitempty"`        // 云端恢复提示
 	RetryAtUnixMs       int64   `json:"retryAtUnixMs,omitempty"`       // 下次自动重试时间戳（毫秒）
+	RetryCount          int     `json:"retryCount,omitempty"`          // 连续自动重试次数（用于 30s→5min 指数退避）
+	ManualRetryOnly     bool    `json:"manualRetryOnly,omitempty"`     // 是否为需人工修正的确定性错误（禁止自动定时重试）
 	CompletedAt         string  `json:"completedAt,omitempty"`         // 完成时间
 	UpdatedAt           string  `json:"updatedAt,omitempty"`           // 最近状态更新时间
 }

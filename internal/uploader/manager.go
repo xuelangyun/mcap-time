@@ -696,6 +696,8 @@ func (m *Manager) CancelID(id string) LiveStateSnapshot {
 		st.Status = "cancelled"
 		st.Error = ""
 		st.RetryAtUnixMs = 0
+		st.RetryCount = 0
+		st.ManualRetryOnly = false
 		st.SpeedBytesPerSecond = 0
 	}, true)
 	m.appendLog(fmt.Sprintf("已撤销上传：%s", normID))
@@ -834,6 +836,8 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 		st.Status = "queued"
 		st.Error = ""
 		st.RetryAtUnixMs = 0
+		st.RetryCount = 0
+		st.ManualRetryOnly = false
 	}, true)
 	return true, nil
 }
@@ -900,6 +904,10 @@ func (m *Manager) wake() {
 			continue
 		}
 		st, _ := m.cloud.GetUploadState(id)
+		if st.ManualRetryOnly {
+			delete(m.queue, id)
+			continue
+		}
 		if st.RetryAtUnixMs > nowMs {
 			continue
 		}
@@ -1019,10 +1027,16 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 			if cand.Error != "" {
 				result.Errors = append(result.Errors, ReconcileError{ID: cand.Row.ID, Error: cand.Error})
 				if opts.Enqueue {
+					prevState, hasPrev := m.cloud.GetUploadState(cand.Row.ID)
+					if m.isReserved(cand.Row.ID) || (!opts.Retry && hasPrev && (prevState.ManualRetryOnly || prevState.RetryAtUnixMs > time.Now().UnixMilli())) {
+						continue
+					}
 					m.cloud.UpdateUploadState(cand.Row.ID, func(st *UploadTaskState) {
 						st.Status = "error"
 						st.Error = cand.Error
-						st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
+						st.RetryAtUnixMs = 0
+						st.RetryCount = 0
+						st.ManualRetryOnly = true
 					}, true)
 				}
 				continue
@@ -1101,7 +1115,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 			}
 
 			prevState, hasPrev := m.cloud.GetUploadState(row.ID)
-			if !opts.Retry && hasPrev && prevState.RetryAtUnixMs > time.Now().UnixMilli() {
+			if !opts.Retry && hasPrev && (prevState.ManualRetryOnly || prevState.RetryAtUnixMs > time.Now().UnixMilli()) {
 				continue
 			}
 
@@ -1109,6 +1123,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 				m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 					st.Status = "preparing"
 					st.Error = ""
+					st.ManualRetryOnly = false
 				}, true)
 				if hasRev && rev.UploadStatus != "" {
 					metaBundle, recErr := m.recoverCloudRecord(ctx, row)
@@ -1123,11 +1138,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 				} else {
 					if accErr := m.acceptAutomatically(ctx, row, sess.User); accErr != nil {
 						result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: accErr.Error()})
-						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-							st.Status = "error"
-							st.Error = accErr.Error()
-							st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
-						}, true)
+						m.recordTaskErrorState(row.ID, accErr)
 						continue
 					}
 				}
@@ -1155,11 +1166,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 					recovered, recErr := m.recoverCloudRecord(ctx, row)
 					if recErr != nil {
 						result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: recErr.Error()})
-						m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-							st.Status = "error"
-							st.Error = recErr.Error()
-							st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
-						}, true)
+						m.recordTaskErrorState(row.ID, recErr)
 						continue
 					}
 					if recovered.Inspection == nil || recovered.Inspection.Status != "pass" {
@@ -1167,6 +1174,8 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 							st.Status = "cancelled"
 							st.Error = ""
 							st.RetryAtUnixMs = 0
+							st.RetryCount = 0
+							st.ManualRetryOnly = false
 						}, true)
 						continue
 					}
@@ -1184,11 +1193,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 					}
 					errMsg := fmt.Sprintf("此条尚未上传，请使用原质检账号 %s 恢复上传；不会将旧质检时长计入当前账号。", name)
 					result.Errors = append(result.Errors, ReconcileError{ID: row.ID, Error: errMsg})
-					m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-						st.Status = "error"
-						st.Error = errMsg
-						st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
-					}, true)
+					m.recordTaskErrorState(row.ID, newManualFixError("%s", errMsg))
 					continue
 				}
 
@@ -1265,12 +1270,75 @@ func buildReviewSubmission(row EpisodeRow, metaBundle EpisodeMetadataBundle, sta
 	}
 }
 
+const (
+	firstRetryDelay = 30 * time.Second
+	maxRetryDelay   = 5 * time.Minute
+	maxRetryCount   = 5
+)
+
+// manualFixError 标识需人工修正本地目录或元数据的确定性错误，禁止自动定时重试
+type manualFixError struct {
+	err error
+}
+
+func (e *manualFixError) Error() string {
+	return e.err.Error()
+}
+
+func (e *manualFixError) Unwrap() error {
+	return e.err
+}
+
+func newManualFixError(format string, args ...any) error {
+	return &manualFixError{err: fmt.Errorf(format, args...)}
+}
+
+func isManualFixError(err error) bool {
+	var target *manualFixError
+	return errors.As(err, &target)
+}
+
+// nextRetrySchedule 计算指数退避重试时间（30s -> 60s -> 120s -> 240s -> 300s，对齐 1.2.19）
+func nextRetrySchedule(prevRetryCount int, now time.Time) (int, int64, time.Duration) {
+	retryCount := prevRetryCount + 1
+	if retryCount < 1 {
+		retryCount = 1
+	}
+	if retryCount > maxRetryCount {
+		retryCount = maxRetryCount
+	}
+	delay := min(firstRetryDelay<<(retryCount-1), maxRetryDelay)
+	return retryCount, now.Add(delay).UnixMilli(), delay
+}
+
+func (m *Manager) recordTaskErrorState(id string, err error) (manualOnly bool, delay time.Duration) {
+	manualOnly = isManualFixError(err)
+	now := time.Now()
+	m.cloud.UpdateUploadState(id, func(st *UploadTaskState) {
+		st.Status = "error"
+		st.Error = err.Error()
+		st.SpeedBytesPerSecond = 0
+		if manualOnly {
+			st.RetryAtUnixMs = 0
+			st.RetryCount = 0
+			st.ManualRetryOnly = true
+			return
+		}
+		retryCount, retryAtMs, d := nextRetrySchedule(st.RetryCount, now)
+		delay = d
+		st.RetryCount = retryCount
+		st.RetryAtUnixMs = retryAtMs
+		st.ManualRetryOnly = false
+	}, true)
+	return manualOnly, delay
+}
+
 func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user CloudUser) error {
 	if user.SupplierAbbr == "" {
-		return fmt.Errorf("供应商未配置 OSS 目录")
+		return newManualFixError("供应商未配置 OSS 目录")
 	}
 	if st, err := ReadEpisodeStatus(row.Directory, "pending"); err == nil && st == "fail" {
-		return fmt.Errorf("历史不合格数据已保留")
+		return newManualFixError("历史不合格数据已保留")
 	}
 	recRoot := m.legacyRecoveryRoot()
 	existing, _ := LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
@@ -1293,10 +1361,10 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 		}
 	}
 	if matchedTask == nil {
-		return fmt.Errorf("任务目录无法唯一匹配本供应商的云端任务")
+		return newManualFixError("任务目录无法唯一匹配本供应商的云端任务")
 	}
 	if existing.EpisodeID != "" && existing.EpisodeID != row.UUID {
-		return fmt.Errorf("目录 UUID 与原 meta.json 不一致，请核对数据目录")
+		return newManualFixError("目录 UUID 与原 meta.json 不一致，请核对数据目录")
 	}
 	envID := existing.EnvID
 	if envID == "" {
@@ -1310,7 +1378,7 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 		opID = inferred.OperatorID
 	}
 	if envID == "" || opID == "" {
-		return fmt.Errorf("缺少场景编号或采集员，请在 meta.json 或任务目录名中补齐")
+		return newManualFixError("缺少场景编号或采集员，请在 meta.json 或任务目录名中补齐")
 	}
 
 	beforeStat, err := os.Stat(row.File)
@@ -1322,7 +1390,7 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 		return err
 	}
 	if timing.DurationSeconds <= 0 || timing.DurationSeconds > 604800 {
-		return fmt.Errorf("FIN.mcap 采集时间无效")
+		return newManualFixError("FIN.mcap 采集时间无效")
 	}
 
 	_, err = SaveAutoAcceptMetadata(SaveAutoAcceptMetadataRequest{
@@ -1475,16 +1543,15 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 		}
 
 		if nextStatus == "error" {
-			m.mu.Lock()
-			m.queue[row.ID] = row
-			m.mu.Unlock()
-			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-				st.Status = "error"
-				st.Error = err.Error()
-				st.SpeedBytesPerSecond = 0
-				st.RetryAtUnixMs = time.Now().Add(30 * time.Second).UnixMilli()
-			}, true)
-			m.appendLog(fmt.Sprintf("✘ %s 失败（30 秒后自动重试）：%v", row.ID, err))
+			manualOnly, delay := m.recordTaskErrorState(row.ID, err)
+			if manualOnly {
+				m.appendLog(fmt.Sprintf("✘ %s 失败（需修正后手动重试）：%v", row.ID, err))
+			} else {
+				m.mu.Lock()
+				m.queue[row.ID] = row
+				m.mu.Unlock()
+				m.appendLog(fmt.Sprintf("✘ %s 失败（%d 秒后自动重试）：%v", row.ID, int(delay.Seconds()), err))
+			}
 		} else if nextStatus == "paused" {
 			m.mu.Lock()
 			m.queue[row.ID] = row
@@ -1492,12 +1559,17 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 				st.Status = "paused"
 				st.Error = err.Error()
+				st.RetryAtUnixMs = 0
+				st.ManualRetryOnly = false
 				st.SpeedBytesPerSecond = 0
 			}, true)
 		} else {
 			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 				st.Status = "cancelled"
 				st.Error = ""
+				st.RetryAtUnixMs = 0
+				st.RetryCount = 0
+				st.ManualRetryOnly = false
 				st.SpeedBytesPerSecond = 0
 			}, true)
 		}
@@ -1512,10 +1584,10 @@ func allowedCloudOSSEndpoint(ep string) bool {
 
 func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, handle *activeTaskHandle, checkActive func() error) error {
 	if err := ValidateEpisodeForUpload(row); err != nil {
-		return err
+		return newManualFixError("%v", err)
 	}
 	if row.Status != "pass" {
-		return fmt.Errorf("只有已标为 pass 的合格数据可以上传")
+		return newManualFixError("只有已标为 pass 的合格数据可以上传")
 	}
 
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
@@ -1553,10 +1625,10 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		}
 	}
 	if finCount != 1 {
-		return fmt.Errorf("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合")
+		return newManualFixError("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合")
 	}
 	if !hasMeta || !hasQC {
-		return fmt.Errorf("数据目录缺少 meta.json 或 qc_record.json")
+		return newManualFixError("数据目录缺少 meta.json 或 qc_record.json")
 	}
 
 	startedAt := time.Now()
@@ -2540,6 +2612,9 @@ func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, complet
 		st.CompletedAt = completedAt
 		st.CurrentFile = ""
 		st.Error = ""
+		st.RetryAtUnixMs = 0
+		st.RetryCount = 0
+		st.ManualRetryOnly = false
 		st.SpeedBytesPerSecond = 0
 	}, true)
 	if receipt != nil && m.opts.OnUploaded != nil {

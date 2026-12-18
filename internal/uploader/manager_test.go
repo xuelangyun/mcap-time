@@ -3,6 +3,7 @@ package uploader
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -662,5 +663,63 @@ func TestCloudAutoFollowVersion(t *testing.T) {
 	}
 	if !cc.Snapshot().Locked {
 		t.Fatalf("policy.Locked 为 true 时应继续锁定")
+	}
+}
+
+func TestNextRetryScheduleBackoff(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	wantDelays := []time.Duration{
+		30 * time.Second,
+		60 * time.Second,
+		120 * time.Second,
+		240 * time.Second,
+		5 * time.Minute,
+		5 * time.Minute,
+	}
+	wantCounts := []int{1, 2, 3, 4, 5, 5}
+	prevCount := 0
+	for i, wantDelay := range wantDelays {
+		count, retryAtMs, delay := nextRetrySchedule(prevCount, now)
+		if count != wantCounts[i] || delay != wantDelay || retryAtMs != now.Add(wantDelay).UnixMilli() {
+			t.Fatalf("第 %d 次退避异常: got count=%d delay=%v retryAt=%d, want count=%d delay=%v",
+				i+1, count, delay, retryAtMs, wantCounts[i], wantDelay)
+		}
+		prevCount = count
+	}
+}
+
+func TestRecordTaskErrorStateClassification(t *testing.T) {
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:   t.TempDir(),
+		APIURL:     "http://127.0.0.1:1",
+		AppVersion: ClientVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{cloud: cc}
+
+	// 1. 需人工修正的确定性错误：禁止自动重试
+	manualOnly, delay := mgr.recordTaskErrorState("PRT-999/ep1", newManualFixError("任务目录无法唯一匹配本供应商的云端任务"))
+	if !manualOnly || delay != 0 {
+		t.Fatalf("确定性错误应标记 manualOnly=true, delay=0，实际: manualOnly=%v delay=%v", manualOnly, delay)
+	}
+	st, ok := cc.GetUploadState("PRT-999/ep1")
+	if !ok || st.Status != "error" || !st.ManualRetryOnly || st.RetryAtUnixMs != 0 || st.RetryCount != 0 {
+		t.Fatalf("确定性错误状态异常: %+v", st)
+	}
+
+	// 2. 临时故障：走指数退避自动重试
+	manualOnly, delay1 := mgr.recordTaskErrorState("PRT-001/ep2", errors.New("network timeout"))
+	if manualOnly || delay1 != 30*time.Second {
+		t.Fatalf("首次临时错误应 30s 后重试，实际: manualOnly=%v delay=%v", manualOnly, delay1)
+	}
+	manualOnly, delay2 := mgr.recordTaskErrorState("PRT-001/ep2", errors.New("network timeout"))
+	if manualOnly || delay2 != 60*time.Second {
+		t.Fatalf("第二次临时错误应 60s 后重试，实际: manualOnly=%v delay=%v", manualOnly, delay2)
+	}
+	st2, ok := cc.GetUploadState("PRT-001/ep2")
+	if !ok || st2.Status != "error" || st2.ManualRetryOnly || st2.RetryCount != 2 || st2.RetryAtUnixMs <= 0 {
+		t.Fatalf("临时错误状态异常: %+v", st2)
 	}
 }
