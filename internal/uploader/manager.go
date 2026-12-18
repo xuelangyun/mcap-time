@@ -743,17 +743,9 @@ func (m *Manager) EnqueueIDs(ids []string) (ReconcileResult, error) {
 			res.Checked++
 			if len(stResp.Uploads) > 0 {
 				conf := stResp.Uploads[0]
-				receipt, cerr := m.library.ConfirmUploaded(row.ID, UploadConfirmation{
-					UploadID:    conf.UploadID,
-					Prefix:      conf.Prefix,
-					CompletedAt: conf.CompletedAt,
-				})
-				if cerr != nil {
+				if _, cerr := m.completeLocalReceipt(row, conf.UploadID, conf.Prefix, conf.CompletedAt); cerr != nil {
 					res.Errors = append(res.Errors, ReconcileError{ID: row.ID, Error: cerr.Error()})
 					continue
-				}
-				if receipt != nil && m.opts.OnUploaded != nil {
-					m.opts.OnUploaded(row.UUID, *receipt)
 				}
 				res.Confirmed++
 				continue
@@ -1082,18 +1074,9 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 				if automatic {
 					_ = m.library.MarkAccepted(cand.Row.ID)
 				}
-				receipt, err := m.library.ConfirmUploaded(cand.Row.ID, UploadConfirmation{
-					UploadID:    conf.UploadID,
-					Prefix:      conf.Prefix,
-					CompletedAt: conf.CompletedAt,
-					Persisted:   false,
-				})
-				if err != nil {
+				if _, err := m.completeLocalReceipt(cand.Row, conf.UploadID, conf.Prefix, conf.CompletedAt); err != nil {
 					result.Errors = append(result.Errors, ReconcileError{ID: cand.Row.ID, Error: err.Error()})
 					continue
-				}
-				if receipt != nil && m.opts.OnUploaded != nil {
-					m.opts.OnUploaded(cand.Row.UUID, *receipt)
 				}
 				result.Confirmed++
 				continue
@@ -2607,8 +2590,20 @@ func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, complet
 		return nil, err
 	}
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+		if st.UUID == "" {
+			st.UUID = row.UUID
+		}
+		if uploadID != "" {
+			st.UploadID = uploadID
+		}
+		if prefix != "" {
+			st.Prefix = prefix
+		}
 		st.Status = "completed"
 		st.Progress = 1
+		if st.TotalBytes > 0 && st.TransferredBytes < st.TotalBytes {
+			st.TransferredBytes = st.TotalBytes
+		}
 		st.CompletedAt = completedAt
 		st.CurrentFile = ""
 		st.Error = ""
