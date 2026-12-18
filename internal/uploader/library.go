@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"mcap-time/internal/statsdb"
 )
@@ -97,14 +98,24 @@ func entryModeType(entry os.DirEntry, fullPath string) (os.FileMode, bool) {
 }
 
 type episodeScanAssets struct {
-	finals    []string
-	finInfos  map[string]os.FileInfo
-	totalSize int64
+	finals           []string
+	finInfos         map[string]os.FileInfo
+	totalSize        int64
+	hasPassMarker    bool
+	passMarkerInfo   os.FileInfo
+	hasFailMarker    bool
+	failMarkerInfo   os.FileInfo
+	hasUploadReceipt bool
+	hasQCRecord      bool
 }
 
-// enumerateEpisodeAssetsCtx 递归遍历目录（不限制嵌套深度），在单次遍历中收集 *FIN.mcap（含 FileInfo）
-// 以及全部待上传普通文件（按 isIgnoredUploadEntry 与 isExcludedUploadMcap 过滤，排除 SYNC.mcap 等非 FIN.mcap）的总字节数。
+// enumerateEpisodeAssetsCtx 递归遍历目录（不限制嵌套深度），在单次遍历中收集 *FIN.mcap（含 FileInfo）、
+// 根目录质检标记/回执存在性，以及全部待上传普通文件（按 isIgnoredUploadEntry 与 isExcludedUploadMcap 过滤，排除 SYNC.mcap 等非 FIN.mcap）的总字节数。
 func enumerateEpisodeAssetsCtx(ctx context.Context, directory string, out *episodeScanAssets) error {
+	return enumerateEpisodeAssetsDepthCtx(ctx, directory, 0, out)
+}
+
+func enumerateEpisodeAssetsDepthCtx(ctx context.Context, directory string, depth int, out *episodeScanAssets) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -117,6 +128,24 @@ func enumerateEpisodeAssetsCtx(ctx context.Context, directory string, out *episo
 			return ctx.Err()
 		}
 		name := entry.Name()
+		if depth == 0 {
+			switch name {
+			case passMarkerFile:
+				out.hasPassMarker = true
+				if info, ierr := entry.Info(); ierr == nil {
+					out.passMarkerInfo = info
+				}
+			case failMarkerFile:
+				out.hasFailMarker = true
+				if info, ierr := entry.Info(); ierr == nil {
+					out.failMarkerInfo = info
+				}
+			case uploadReceiptFile:
+				out.hasUploadReceipt = true
+			case qcRecordFile:
+				out.hasQCRecord = true
+			}
+		}
 		if isIgnoredUploadDir(name) {
 			continue
 		}
@@ -129,7 +158,7 @@ func enumerateEpisodeAssetsCtx(ctx context.Context, directory string, out *episo
 			if isIgnoredUploadEntry(name) {
 				continue
 			}
-			if err := enumerateEpisodeAssetsCtx(ctx, full, out); err != nil {
+			if err := enumerateEpisodeAssetsDepthCtx(ctx, full, depth+1, out); err != nil {
 				return err
 			}
 			continue
@@ -582,6 +611,8 @@ type rootScanTrack struct {
 	lastTask string
 }
 
+const scanProgressEmitInterval = 120 * time.Millisecond
+
 type scanProgressAggregator struct {
 	mu             sync.Mutex
 	onProgress     ScanProgressFunc
@@ -593,6 +624,7 @@ type scanProgressAggregator struct {
 	diskActiveRoot map[string]string
 	roots          map[string]*rootScanTrack
 	lastTask       string
+	lastEmit       time.Time
 }
 
 func newScanProgressAggregator(roots []*uploadRootState, onProgress ScanProgressFunc) *scanProgressAggregator {
@@ -633,6 +665,7 @@ func (a *scanProgressAggregator) emitInitial() {
 		return
 	}
 	a.mu.Lock()
+	a.lastEmit = time.Now()
 	snap := a.snapshotLocked()
 	a.mu.Unlock()
 	a.onProgress(snap)
@@ -644,7 +677,9 @@ func (a *scanProgressAggregator) updateRoot(rootPath, phase string, scanned, tot
 	}
 	a.mu.Lock()
 	tr, ok := a.roots[rootPath]
+	phaseChanged := false
 	if ok {
+		phaseChanged = tr.phase != phase
 		tr.phase = phase
 		if scanned >= tr.scanned {
 			tr.scanned = scanned
@@ -658,6 +693,13 @@ func (a *scanProgressAggregator) updateRoot(rootPath, phase string, scanned, tot
 		}
 		a.diskActiveRoot[tr.diskKey] = rootPath
 	}
+	now := time.Now()
+	forceEmit := phaseChanged || scanned <= 1 || (total > 0 && scanned >= total) || now.Sub(a.lastEmit) >= scanProgressEmitInterval
+	if !forceEmit {
+		a.mu.Unlock()
+		return
+	}
+	a.lastEmit = now
 	snap := a.snapshotLocked()
 	a.mu.Unlock()
 	a.onProgress(snap)
@@ -685,6 +727,7 @@ func (a *scanProgressAggregator) finishRoot(rootPath string, scanned, total int,
 		}
 		a.completedRoots++
 	}
+	a.lastEmit = time.Now()
 	snap := a.snapshotLocked()
 	a.mu.Unlock()
 	a.onProgress(snap)
@@ -764,14 +807,54 @@ func (a *scanProgressAggregator) snapshotLocked() UploadScanProgress {
 }
 
 type scanEpisodeWork struct {
-	relID     string
-	taskName  string
-	uuid      string
-	dir       string
-	files     []string
-	finInfo   os.FileInfo
-	totalSize int64
-	isFail    bool
+	relID            string
+	taskName         string
+	uuid             string
+	dir              string
+	files            []string
+	finInfo          os.FileInfo
+	totalSize        int64
+	isFail           bool
+	hasPassMarker    bool
+	passMarkerInfo   os.FileInfo
+	hasFailMarker    bool
+	failMarkerInfo   os.FileInfo
+	hasUploadReceipt bool
+	hasQCRecord      bool
+}
+
+func validateMarkerFromScan(dir, name string, info os.FileInfo) (bool, error) {
+	if info == nil {
+		return markerExistsEmpty(dir, name)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s 不是普通文件，不能覆盖", name)
+	}
+	if info.Size() != 0 {
+		return false, fmt.Errorf("质检标记 %s 必须为空文件，请检查数据目录", name)
+	}
+	return true, nil
+}
+
+func readEpisodeStatusFromScan(item scanEpisodeWork) (string, error) {
+	if item.hasFailMarker {
+		if ok, err := validateMarkerFromScan(item.dir, failMarkerFile, item.failMarkerInfo); err != nil {
+			return "", err
+		} else if ok {
+			return "fail", nil
+		}
+	}
+	if item.hasPassMarker {
+		if ok, err := validateMarkerFromScan(item.dir, passMarkerFile, item.passMarkerInfo); err != nil {
+			return "", err
+		} else if ok {
+			return "pass", nil
+		}
+	}
+	if !item.hasQCRecord {
+		return "pending", nil
+	}
+	return ReadEpisodeStatus(item.dir, "pending")
 }
 
 // scanRootState 单协程顺序扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）；返回是否完整扫完（未取消）
@@ -881,14 +964,20 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			relID := taskName + "/" + epName
 			seenWork[relID] = true
 			work = append(work, scanEpisodeWork{
-				relID:     relID,
-				taskName:  taskName,
-				uuid:      epName,
-				dir:       epFull,
-				files:     assets.finals,
-				finInfo:   assets.finInfos[assets.finals[0]],
-				totalSize: assets.totalSize,
-				isFail:    false,
+				relID:            relID,
+				taskName:         taskName,
+				uuid:             epName,
+				dir:              epFull,
+				files:            assets.finals,
+				finInfo:          assets.finInfos[assets.finals[0]],
+				totalSize:        assets.totalSize,
+				isFail:           false,
+				hasPassMarker:    assets.hasPassMarker,
+				passMarkerInfo:   assets.passMarkerInfo,
+				hasFailMarker:    assets.hasFailMarker,
+				failMarkerInfo:   assets.failMarkerInfo,
+				hasUploadReceipt: assets.hasUploadReceipt,
+				hasQCRecord:      assets.hasQCRecord,
 			})
 		}
 		if agg != nil {
@@ -998,11 +1087,11 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			relFile, _ = filepath.Rel(failRoot, file)
 		} else {
 			status = "pending"
-			if st, rerr := ReadEpisodeStatus(item.dir, "pending"); rerr != nil {
+			if st, rerr := readEpisodeStatusFromScan(item); rerr != nil {
 				stateErr = fmt.Sprintf("质检标记读取失败：%v", rerr)
 			} else {
 				status = st
-				if status == "pass" {
+				if status == "pass" && item.hasUploadReceipt {
 					if rec, recErr := readUploadReceiptWithInfo(item.dir, file, fInfo); recErr == nil && rec != nil {
 						uploaded = true
 					}

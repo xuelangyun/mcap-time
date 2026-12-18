@@ -154,7 +154,7 @@ func sharedUploadTransport() *http.Transport {
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 			ResponseHeaderTimeout: 180 * time.Second,
-			WriteBufferSize:       64 * 1024,
+			WriteBufferSize:       128 * 1024,
 			ReadBufferSize:        32 * 1024,
 			DisableCompression:    true,
 		}
@@ -493,16 +493,14 @@ func clearOSSUploadCheckpoints(localPath, ckptDir string) {
 	}
 	srcHash := md5.Sum([]byte(absPath))
 	prefix := hex.EncodeToString(srcHash[:]) + "-"
-	for _, dir := range []string{ckptDir, filepath.Dir(ckptDir)} {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if !entry.IsDir() && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
-				_ = os.Remove(filepath.Join(dir, name))
-			}
+	entries, err := os.ReadDir(ckptDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
+			_ = os.Remove(filepath.Join(ckptDir, name))
 		}
 	}
 }
@@ -523,61 +521,59 @@ func (c *OSSTransferClient) checkpointResumeBytes(ctx context.Context, localPath
 	prefix := hex.EncodeToString(srcHash[:]) + "-"
 	objectName := "oss://" + c.opts.Bucket + "/" + key
 
-	for _, dir := range []string{ckptDir, filepath.Dir(ckptDir)} {
-		entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(ckptDir)
+	if err != nil {
+		return 0
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(ckptDir, name))
 		if err != nil {
 			continue
 		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(dir, name))
-			if err != nil {
-				continue
-			}
-			var cp ossUploadCheckpoint
-			if json.Unmarshal(data, &cp) != nil {
-				continue
-			}
-			if cp.Magic != oss.CheckpointMagic ||
-				cp.Data.FilePath != localPath ||
-				cp.Data.FileMeta.Size != info.Size() ||
-				cp.Data.FileMeta.LastModified != info.ModTime().String() ||
-				cp.Data.ObjectInfo.Name != objectName ||
-				cp.Data.PartSize != partSize ||
-				cp.Data.UploadInfo.UploadId == "" {
-				continue
-			}
-			encoded, err := json.Marshal(cp.Data)
-			if err != nil {
-				continue
-			}
-			sum := md5.Sum(encoded)
-			if cp.MD5 != hex.EncodeToString(sum[:]) {
-				continue
-			}
-			paginator := oss.NewListPartsPaginator(c.client, &oss.ListPartsRequest{
-				Bucket:   new(c.opts.Bucket),
-				Key:      new(key),
-				UploadId: new(cp.Data.UploadInfo.UploadId),
-			})
-			checkPart := int32(1)
-		outer:
-			for paginator.HasNext() {
-				page, err := paginator.NextPage(ctx)
-				if err != nil {
-					return 0
-				}
-				var consecutive bool
-				checkPart, consecutive = consecutiveOSSPartOffset(checkPart, page.Parts, partSize)
-				if !consecutive {
-					break outer
-				}
-			}
-			return int64(checkPart-1) * partSize
+		var cp ossUploadCheckpoint
+		if json.Unmarshal(data, &cp) != nil {
+			continue
 		}
+		if cp.Magic != oss.CheckpointMagic ||
+			cp.Data.FilePath != localPath ||
+			cp.Data.FileMeta.Size != info.Size() ||
+			cp.Data.FileMeta.LastModified != info.ModTime().String() ||
+			cp.Data.ObjectInfo.Name != objectName ||
+			cp.Data.PartSize != partSize ||
+			cp.Data.UploadInfo.UploadId == "" {
+			continue
+		}
+		encoded, err := json.Marshal(cp.Data)
+		if err != nil {
+			continue
+		}
+		sum := md5.Sum(encoded)
+		if cp.MD5 != hex.EncodeToString(sum[:]) {
+			continue
+		}
+		paginator := oss.NewListPartsPaginator(c.client, &oss.ListPartsRequest{
+			Bucket:   new(c.opts.Bucket),
+			Key:      new(key),
+			UploadId: new(cp.Data.UploadInfo.UploadId),
+		})
+		checkPart := int32(1)
+	outer:
+		for paginator.HasNext() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return 0
+			}
+			var consecutive bool
+			checkPart, consecutive = consecutiveOSSPartOffset(checkPart, page.Parts, partSize)
+			if !consecutive {
+				break outer
+			}
+		}
+		return int64(checkPart-1) * partSize
 	}
 	return 0
 }

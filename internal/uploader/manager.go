@@ -98,6 +98,7 @@ type Manager struct {
 	logSeq               uint64
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
+	prehashRunning       atomic.Bool
 	bgSyncRunning        atomic.Bool
 	bgSyncMu             sync.Mutex
 	lastBgSyncKey        string
@@ -1212,7 +1213,137 @@ func (m *Manager) wake() {
 			m.processEpisode(tctx, ep, h)
 		}(row, taskCtx, handle)
 	}
+	shouldPrehash := len(m.queue) > 0
 	m.mu.Unlock()
+	if shouldPrehash {
+		m.triggerPrehash()
+	}
+}
+
+func (m *Manager) triggerPrehash() {
+	if !m.prehashRunning.CompareAndSwap(false, true) {
+		return
+	}
+	m.bgWG.Go(func() {
+		defer m.prehashRunning.Store(false)
+		m.runPrehashLoop()
+	})
+}
+
+// runPrehashLoop 在后台单线程顺序预计算队列中下一批待传条目的文件 SHA-256 写入 hashCache，
+// 让任务切换时 CreateManifest 直接命中缓存，同时避免并发读盘争抢外接 SSD。
+func (m *Manager) runPrehashLoop() {
+	warmed := make(map[string]struct{}, 16)
+	for {
+		if m.ctx.Err() != nil {
+			return
+		}
+		settings := m.Settings()
+		maxAhead := max(settings.Concurrency, 2)
+		if len(warmed) >= maxAhead {
+			return
+		}
+
+		m.mu.Lock()
+		if m.paused || len(m.queue) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		nowMs := time.Now().UnixMilli()
+		ids := make([]string, 0, len(m.queue))
+		for id := range m.queue {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+
+		var target *EpisodeRow
+		for _, id := range ids {
+			if _, done := warmed[id]; done {
+				continue
+			}
+			if _, isActive := m.active[id]; isActive {
+				continue
+			}
+			st, _ := m.cloud.GetUploadState(id)
+			if st.ManualRetryOnly || st.RetryAtUnixMs > nowMs || st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
+				continue
+			}
+			ep := m.queue[id]
+			target = &ep
+			break
+		}
+		m.mu.Unlock()
+
+		if target == nil {
+			return
+		}
+		warmed[target.ID] = struct{}{}
+		if !m.warmEpisodeHashCache(m.ctx, target.Directory) {
+			return
+		}
+	}
+}
+
+func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) bool {
+	var walk func(dirPath string) bool
+	walk = func(dirPath string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		m.mu.Lock()
+		paused := m.paused
+		m.mu.Unlock()
+		if paused {
+			return false
+		}
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			return true
+		}
+		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return false
+			}
+			m.mu.Lock()
+			paused := m.paused
+			m.mu.Unlock()
+			if paused {
+				return false
+			}
+			name := entry.Name()
+			if name == failMarkerFile || isIgnoredUploadEntry(name) {
+				continue
+			}
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
+			}
+			fullPath := filepath.Join(dirPath, name)
+			if typ == 0 {
+				info, lerr := os.Lstat(fullPath)
+				if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				typ = info.Mode()
+			}
+			if typ.IsDir() {
+				if !walk(fullPath) {
+					return false
+				}
+				continue
+			}
+			if !typ.IsRegular() || isExcludedUploadMcap(name) {
+				continue
+			}
+			if _, err := ComputeFileSHA256(ctx, fullPath, m.hashCache); err != nil {
+				if ctx.Err() != nil {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return walk(directory)
 }
 
 // leaseLoop 独立维持云端 3 秒心跳续租，避免被后台对账/目录同步阻塞导致 25 秒租约超时锁定
@@ -1920,6 +2051,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		return newManualFixError("只有已标为 pass 的合格数据可以上传")
 	}
 
+	prevState, _ := m.cloud.GetUploadState(row.ID)
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 		st.UUID = row.UUID
 		st.Status = "preparing"
@@ -2138,10 +2270,12 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 			}
 
 			objectKey := cleanPrefix + "/" + item.Path
-			// 续传/重试时先检查 OSS 远端对象是否已存在且大小、x-oss-meta-sha256 一致，命中直接跳过
-			if matched, headErr := ossCli.CheckRemoteFileMatches(ctx, objectKey, item.Size, item.SHA256); headErr == nil && matched {
-				updatePkgProgress(item.Size, false, item.Path, nil, true)
-				return
+			// 仅在续传或重试场景下发 HeadObject 校验远端是否已存在一致对象；全新上传直接省掉每文件 1 次 RTT
+			if authResp.Resumed || prevState.RetryCount > 0 || prevState.UploadID != "" {
+				if matched, headErr := ossCli.CheckRemoteFileMatches(ctx, objectKey, item.Size, item.SHA256); headErr == nil && matched {
+					updatePkgProgress(item.Size, false, item.Path, nil, true)
+					return
+				}
 			}
 
 			uploadReq := UploadFileRequest{

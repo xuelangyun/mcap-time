@@ -30,7 +30,15 @@ const (
 	hashBufferBytes   = 4 * 1024 * 1024
 )
 
-var fileWriteQueues sync.Map // 按规范文件路径串行化写操作，避免并发覆盖冲突
+var (
+	fileWriteQueues sync.Map // 按规范文件路径串行化写操作，避免并发覆盖冲突
+	hashBufPool     = sync.Pool{
+		New: func() any {
+			buf := make([]byte, hashBufferBytes)
+			return &buf
+		},
+	}
+)
 
 func isTransientFileError(err error) bool {
 	if err == nil {
@@ -386,7 +394,9 @@ func ComputeFileSHA256(ctx context.Context, filePath string, cache *HashCache) (
 	defer f.Close()
 
 	h := sha256.New()
-	buf := make([]byte, hashBufferBytes)
+	bufPtr := hashBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer hashBufPool.Put(bufPtr)
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -476,6 +486,9 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 				return fmt.Errorf("数据目录包含不合格标记，禁止上传")
 			}
 			if isIgnoredUploadEntry(name) {
+				continue
+			}
+			if typ := entry.Type(); typ != 0 && typ&os.ModeSymlink == 0 && !typ.IsDir() && isExcludedUploadMcap(name) {
 				continue
 			}
 			childRel := name

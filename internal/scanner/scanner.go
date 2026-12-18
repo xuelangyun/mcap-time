@@ -251,13 +251,33 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScann
 	wg.Wait()
 }
 
-// dirListing 缓存单次目录探测收集到的子目录与 MCAP 文件列表，避免后续扫描阶段重复遍历
+// dirListing 缓存单次目录探测收集到的子目录、MCAP 文件列表与质检元数据存在性，避免后续扫描阶段重复遍历或盲查 Stat
 type dirListing struct {
 	finFiles  []string
 	otherMcap []string
 	fileCount int
 	subDirs   []string
 	finInfo   os.FileInfo
+	qcFiles   qcmeta.DirFilePresence
+}
+
+func recordQCFilePresence(p *qcmeta.DirFilePresence, name string) {
+	switch name {
+	case qcmeta.PassMarkerFile:
+		p.HasPassMarker = true
+	case qcmeta.FailMarkerFile:
+		p.HasFailMarker = true
+	case qcmeta.MetaBeforeQCFile:
+		p.HasMetaBeforeQC = true
+	case qcmeta.MetadataYAMLFile:
+		p.HasMetadataYAML = true
+	case qcmeta.QCRecordFile:
+		p.HasQCRecord = true
+	case qcmeta.MetaJSONFile:
+		p.HasMetaJSON = true
+	case qcmeta.UploadReceiptFile:
+		p.HasUploadReceipt = true
+	}
 }
 
 // buildScanPlan 自动识别目录层级并构建按名称升序排列的顺序扫描计划
@@ -402,6 +422,7 @@ func inspectDir(dirPath string) (*dirListing, error) {
 			return
 		}
 		res.fileCount++
+		recordQCFilePresence(&res.qcFiles, name)
 		if IsFinMcap(name) {
 			res.finFiles = append(res.finFiles, name)
 			if len(res.finFiles) == 1 {
@@ -455,12 +476,16 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 	var otherMcap []string
 	var fileCount int
 	var finInfo os.FileInfo
+	var qcFiles qcmeta.DirFilePresence
+	var qcFilesPtr *qcmeta.DirFilePresence
 
 	if pre != nil {
 		finFiles = pre.finFiles
 		otherMcap = pre.otherMcap
 		fileCount = pre.fileCount
 		finInfo = pre.finInfo
+		qcFiles = pre.qcFiles
+		qcFilesPtr = &qcFiles
 	} else {
 		finFiles = make([]string, 0, 2)
 		otherMcap = make([]string, 0, 2)
@@ -470,6 +495,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 			}
 			fileCount++
 			name := entry.Name()
+			recordQCFilePresence(&qcFiles, name)
 			if IsFinMcap(name) {
 				finFiles = append(finFiles, name)
 				if len(finFiles) == 1 {
@@ -489,8 +515,9 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 				Path:         dirPath,
 				Status:       StatusInvalidMcap,
 				ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
-			}, sourceBucket)
+			}, sourceBucket, nil)
 		}
+		qcFilesPtr = &qcFiles
 		sort.Strings(finFiles)
 		sort.Strings(otherMcap)
 	}
@@ -507,7 +534,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 			Path:         dirPath,
 			Status:       StatusMissingFin,
 			ErrorMessage: msg,
-		}, sourceBucket)
+		}, sourceBucket, qcFilesPtr)
 	}
 
 	if len(finFiles) == 1 {
@@ -555,7 +582,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 					FinFiles:     finFiles,
 					FileSize:     finSize,
 					FinMtimeNS:   finMtimeNS,
-				}, sourceBucket)
+				}, sourceBucket, qcFilesPtr)
 			}
 		}
 
@@ -573,7 +600,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 				GlobalDurationNS: parsed.GlobalDurationNS,
 				TotalMessages:    parsed.TotalMessages,
 				CacheHit:         cacheHit,
-			}, sourceBucket)
+			}, sourceBucket, qcFilesPtr)
 		}
 		return enrichItemResult(ItemResult{
 			Name:             dirName,
@@ -588,15 +615,15 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 			TotalMessages:    parsed.TotalMessages,
 			VideoTopics:      parsed.VideoTopics,
 			CacheHit:         cacheHit,
-		}, sourceBucket)
+		}, sourceBucket, qcFilesPtr)
 	}
 
 	// 多个 FIN.mcap：顺序解析并按 topic 累加时长和帧数，同时标注 multi_fin 告警
-	return enrichItemResult(scanMultipleFinFiles(parser, dirName, dirPath, finFiles), sourceBucket)
+	return enrichItemResult(scanMultipleFinFiles(parser, dirName, dirPath, finFiles), sourceBucket, qcFilesPtr)
 }
 
 // enrichItemResult 补充单条数据的质检标记、元数据、主视频 Topic 时长与操作时间
-func enrichItemResult(item ItemResult, sourceBucket string) ItemResult {
+func enrichItemResult(item ItemResult, sourceBucket string, qcFiles *qcmeta.DirFilePresence) ItemResult {
 	bucket := strings.TrimSpace(sourceBucket)
 	if bucket == "" {
 		bucket = inferBucketFromPath(item.Path)
@@ -633,7 +660,7 @@ func enrichItemResult(item ItemResult, sourceBucket string) ItemResult {
 		}
 	}
 
-	qcInfo := qcmeta.InspectEpisodeDir(item.Path, isInFailDir)
+	qcInfo := qcmeta.InspectEpisodeDirWithPresence(item.Path, isInFailDir, qcFiles)
 	if item.TaskCode == "" && qcInfo.TaskID != "" {
 		item.TaskCode = qcInfo.TaskID
 	}

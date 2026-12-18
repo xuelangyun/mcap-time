@@ -178,8 +178,25 @@ type rawUploadReceipt struct {
 	} `json:"identity"`
 }
 
+// DirFilePresence 记录单次 ReadDir 中已观测到的质检/元数据文件存在性，避免后续对不存在的文件盲查 Stat/Open
+type DirFilePresence struct {
+	HasPassMarker    bool
+	HasFailMarker    bool
+	HasMetaBeforeQC  bool
+	HasMetadataYAML  bool
+	HasQCRecord      bool
+	HasMetaJSON      bool
+	HasUploadReceipt bool
+}
+
 // InspectEpisodeDir 读取单条数据目录内的质检标记、质检记录、元数据与上传回执
 func InspectEpisodeDir(dirPath string, isInFailDir bool) EpisodeQCInfo {
+	return InspectEpisodeDirWithPresence(dirPath, isInFailDir, nil)
+}
+
+// InspectEpisodeDirWithPresence 读取单条数据目录内的质检标记、质检记录、元数据与上传回执；
+// 当 present 非空时，跳过目录枚举阶段已确认不存在的文件，避免多余 Stat/Open 系统调用。
+func InspectEpisodeDirWithPresence(dirPath string, isInFailDir bool, present *DirFilePresence) EpisodeQCInfo {
 	info := EpisodeQCInfo{
 		QCStatus:       QCStatusPending,
 		QCStatusSource: "default_pending",
@@ -188,125 +205,140 @@ func InspectEpisodeDir(dirPath string, isInFailDir bool) EpisodeQCInfo {
 	var warnings []string
 	var parseErrs []string
 
-	passExists, passWarn := inspectMarkerFile(filepath.Join(dirPath, PassMarkerFile))
-	info.HasPassMarker = passExists
-	if passWarn != "" {
-		warnings = append(warnings, passWarn)
+	if present == nil || present.HasPassMarker {
+		passExists, passWarn := inspectMarkerFile(filepath.Join(dirPath, PassMarkerFile))
+		info.HasPassMarker = passExists
+		if passWarn != "" {
+			warnings = append(warnings, passWarn)
+		}
 	}
 
-	failExists, failWarn := inspectMarkerFile(filepath.Join(dirPath, FailMarkerFile))
-	info.HasFailMarker = failExists
-	if failWarn != "" {
-		warnings = append(warnings, failWarn)
+	if present == nil || present.HasFailMarker {
+		failExists, failWarn := inspectMarkerFile(filepath.Join(dirPath, FailMarkerFile))
+		info.HasFailMarker = failExists
+		if failWarn != "" {
+			warnings = append(warnings, failWarn)
+		}
 	}
 
-	info.HasMetaBeforeQC = fileExists(filepath.Join(dirPath, MetaBeforeQCFile))
-	info.HasMetadataYAML = fileExists(filepath.Join(dirPath, MetadataYAMLFile))
+	if present != nil {
+		info.HasMetaBeforeQC = present.HasMetaBeforeQC
+		info.HasMetadataYAML = present.HasMetadataYAML
+	} else {
+		info.HasMetaBeforeQC = fileExists(filepath.Join(dirPath, MetaBeforeQCFile))
+		info.HasMetadataYAML = fileExists(filepath.Join(dirPath, MetadataYAMLFile))
+	}
 
 	var recordStatus string
-	if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, QCRecordFile)); err != nil {
-		parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", QCRecordFile, err))
-	} else if exists {
-		info.HasQCRecord = true
-		info.QCRecordRaw = strings.TrimSpace(string(rawBytes))
-		var rec rawQCRecord
-		if err := json.Unmarshal(rawBytes, &rec); err != nil {
-			parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", QCRecordFile, err))
-		} else {
-			recordStatus = strings.ToLower(strings.TrimSpace(rec.Status))
-			info.InspectionStartedAt = strings.TrimSpace(rec.InspectionStartedAt)
-			info.InspectionUpdatedAt = strings.TrimSpace(rec.InspectionUpdatedAt)
-			info.InspectionEndedAt = strings.TrimSpace(rec.InspectionEndedAt)
-			info.QCStartTimeUnix = rawScalarString(rec.StartTimeUnix)
-			info.QCEndTimeUnix = rawScalarString(rec.EndTimeUnix)
-			info.QCStartTimeNS = rawScalarString(rec.StartTimeNS)
-			info.QCEndTimeNS = rawScalarString(rec.EndTimeNS)
-			info.QCDurationSeconds = rec.CollectionDurationSeconds
-			info.QCTimingSource = strings.TrimSpace(rec.TimingSource)
-			info.QCIncompleteFieldsJSON = compactRawJSON(rec.IncompleteFields)
-			info.QCSelectedItemsJSON = compactRawJSON(rec.SelectedItems)
-			info.TaskID = strings.TrimSpace(rec.TaskID)
-			info.SourceRecordingID = strings.TrimSpace(rec.SourceRecordingID)
-			if rec.Inspector != nil {
-				info.InspectorID = strings.TrimSpace(rec.Inspector.ID)
-				info.InspectorUsername = strings.TrimSpace(rec.Inspector.Username)
-				info.InspectorSupplier = strings.TrimSpace(rec.Inspector.Supplier)
-			}
-			if rec.Collector != nil {
-				info.CollectorID = strings.TrimSpace(rec.Collector.ID)
-				info.CollectorUsername = strings.TrimSpace(rec.Collector.Username)
-				info.CollectorSupplier = strings.TrimSpace(rec.Collector.Supplier)
-			}
-		}
-	}
-
-	if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, MetaJSONFile)); err != nil {
-		parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", MetaJSONFile, err))
-	} else if exists {
-		info.HasMetaJSON = true
-		info.MetaJSONRaw = strings.TrimSpace(string(rawBytes))
-		var meta rawMetaJSON
-		if err := json.Unmarshal(rawBytes, &meta); err != nil {
-			parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", MetaJSONFile, err))
-		} else {
-			info.DeviceSN = strings.TrimSpace(meta.DeviceSN)
-			info.RobotID = strings.TrimSpace(meta.RobotID)
-			info.RobotModel = strings.TrimSpace(meta.RobotModel)
-			info.DeviceKitID = strings.TrimSpace(meta.DeviceKitID)
-			info.SoftwareBaseline = strings.TrimSpace(meta.SoftwareBaseline)
-			info.SOPVersion = strings.TrimSpace(meta.SOPVersion)
-			info.TaskListVersion = strings.TrimSpace(meta.TaskListVersion)
-			info.City = strings.TrimSpace(meta.City)
-			info.StateProvince = strings.TrimSpace(meta.StateProvince)
-			info.Country = strings.TrimSpace(meta.Country)
-			if tid := strings.TrimSpace(meta.TaskID); tid != "" {
-				info.TaskID = tid
-			}
-			info.TaskName = strings.TrimSpace(meta.TaskName)
-			info.TaskInstruction = strings.TrimSpace(meta.TaskInstruction)
-			info.TaskVariation = strings.TrimSpace(meta.TaskVariation)
-			info.EnvironmentID = strings.TrimSpace(meta.EnvironmentID)
-			info.SceneName = strings.TrimSpace(meta.SceneName)
-			info.MetaOperatorID = strings.TrimSpace(meta.OperatorID)
-			if srid := strings.TrimSpace(meta.SourceRecordingID); srid != "" {
-				info.SourceRecordingID = srid
-			}
-			info.CollectionItemsJSON = compactRawJSON(meta.CollectionItems)
-			info.VersionsJSON = compactRawJSON(meta.Versions)
-			if meta.Collector != nil {
-				if info.CollectorID == "" {
-					info.CollectorID = strings.TrimSpace(meta.Collector.ID)
+	if present == nil || present.HasQCRecord {
+		if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, QCRecordFile)); err != nil {
+			parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", QCRecordFile, err))
+		} else if exists {
+			info.HasQCRecord = true
+			info.QCRecordRaw = strings.TrimSpace(string(rawBytes))
+			var rec rawQCRecord
+			if err := json.Unmarshal(rawBytes, &rec); err != nil {
+				parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", QCRecordFile, err))
+			} else {
+				recordStatus = strings.ToLower(strings.TrimSpace(rec.Status))
+				info.InspectionStartedAt = strings.TrimSpace(rec.InspectionStartedAt)
+				info.InspectionUpdatedAt = strings.TrimSpace(rec.InspectionUpdatedAt)
+				info.InspectionEndedAt = strings.TrimSpace(rec.InspectionEndedAt)
+				info.QCStartTimeUnix = rawScalarString(rec.StartTimeUnix)
+				info.QCEndTimeUnix = rawScalarString(rec.EndTimeUnix)
+				info.QCStartTimeNS = rawScalarString(rec.StartTimeNS)
+				info.QCEndTimeNS = rawScalarString(rec.EndTimeNS)
+				info.QCDurationSeconds = rec.CollectionDurationSeconds
+				info.QCTimingSource = strings.TrimSpace(rec.TimingSource)
+				info.QCIncompleteFieldsJSON = compactRawJSON(rec.IncompleteFields)
+				info.QCSelectedItemsJSON = compactRawJSON(rec.SelectedItems)
+				info.TaskID = strings.TrimSpace(rec.TaskID)
+				info.SourceRecordingID = strings.TrimSpace(rec.SourceRecordingID)
+				if rec.Inspector != nil {
+					info.InspectorID = strings.TrimSpace(rec.Inspector.ID)
+					info.InspectorUsername = strings.TrimSpace(rec.Inspector.Username)
+					info.InspectorSupplier = strings.TrimSpace(rec.Inspector.Supplier)
 				}
-				if info.CollectorUsername == "" {
-					info.CollectorUsername = strings.TrimSpace(meta.Collector.Username)
-				}
-				if info.CollectorSupplier == "" {
-					info.CollectorSupplier = strings.TrimSpace(meta.Collector.Supplier)
+				if rec.Collector != nil {
+					info.CollectorID = strings.TrimSpace(rec.Collector.ID)
+					info.CollectorUsername = strings.TrimSpace(rec.Collector.Username)
+					info.CollectorSupplier = strings.TrimSpace(rec.Collector.Supplier)
 				}
 			}
 		}
 	}
 
-	if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, UploadReceiptFile)); err != nil {
-		parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", UploadReceiptFile, err))
-	} else if exists {
-		info.HasUploadReceipt = true
-		info.UploadReceiptRaw = strings.TrimSpace(string(rawBytes))
-		var receipt rawUploadReceipt
-		if err := json.Unmarshal(rawBytes, &receipt); err != nil {
-			parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", UploadReceiptFile, err))
-		} else {
-			info.UploadStatus = strings.TrimSpace(receipt.Status)
-			info.UploadID = strings.TrimSpace(receipt.UploadID)
-			info.UploadPrefix = strings.TrimSpace(receipt.Prefix)
-			info.UploadCompletedAt = strings.TrimSpace(receipt.CompletedAt)
-			if receipt.Identity != nil {
-				info.UploadFinalFile = strings.TrimSpace(receipt.Identity.FinalFile)
-				info.UploadFinalSize = receipt.Identity.Size
-				info.UploadRecordSHA256 = strings.TrimSpace(receipt.Identity.RecordSHA256)
+	if present == nil || present.HasMetaJSON {
+		if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, MetaJSONFile)); err != nil {
+			parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", MetaJSONFile, err))
+		} else if exists {
+			info.HasMetaJSON = true
+			info.MetaJSONRaw = strings.TrimSpace(string(rawBytes))
+			var meta rawMetaJSON
+			if err := json.Unmarshal(rawBytes, &meta); err != nil {
+				parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", MetaJSONFile, err))
+			} else {
+				info.DeviceSN = strings.TrimSpace(meta.DeviceSN)
+				info.RobotID = strings.TrimSpace(meta.RobotID)
+				info.RobotModel = strings.TrimSpace(meta.RobotModel)
+				info.DeviceKitID = strings.TrimSpace(meta.DeviceKitID)
+				info.SoftwareBaseline = strings.TrimSpace(meta.SoftwareBaseline)
+				info.SOPVersion = strings.TrimSpace(meta.SOPVersion)
+				info.TaskListVersion = strings.TrimSpace(meta.TaskListVersion)
+				info.City = strings.TrimSpace(meta.City)
+				info.StateProvince = strings.TrimSpace(meta.StateProvince)
+				info.Country = strings.TrimSpace(meta.Country)
+				if tid := strings.TrimSpace(meta.TaskID); tid != "" {
+					info.TaskID = tid
+				}
+				info.TaskName = strings.TrimSpace(meta.TaskName)
+				info.TaskInstruction = strings.TrimSpace(meta.TaskInstruction)
+				info.TaskVariation = strings.TrimSpace(meta.TaskVariation)
+				info.EnvironmentID = strings.TrimSpace(meta.EnvironmentID)
+				info.SceneName = strings.TrimSpace(meta.SceneName)
+				info.MetaOperatorID = strings.TrimSpace(meta.OperatorID)
+				if srid := strings.TrimSpace(meta.SourceRecordingID); srid != "" {
+					info.SourceRecordingID = srid
+				}
+				info.CollectionItemsJSON = compactRawJSON(meta.CollectionItems)
+				info.VersionsJSON = compactRawJSON(meta.Versions)
+				if meta.Collector != nil {
+					if info.CollectorID == "" {
+						info.CollectorID = strings.TrimSpace(meta.Collector.ID)
+					}
+					if info.CollectorUsername == "" {
+						info.CollectorUsername = strings.TrimSpace(meta.Collector.Username)
+					}
+					if info.CollectorSupplier == "" {
+						info.CollectorSupplier = strings.TrimSpace(meta.Collector.Supplier)
+					}
+				}
 			}
-			if info.UploadStatus == "complete" && info.UploadID != "" && info.UploadPrefix != "" {
-				info.Uploaded = true
+		}
+	}
+
+	if present == nil || present.HasUploadReceipt {
+		if rawBytes, exists, err := readOptionalFile(filepath.Join(dirPath, UploadReceiptFile)); err != nil {
+			parseErrs = append(parseErrs, fmt.Sprintf("读取 %s 失败: %v", UploadReceiptFile, err))
+		} else if exists {
+			info.HasUploadReceipt = true
+			info.UploadReceiptRaw = strings.TrimSpace(string(rawBytes))
+			var receipt rawUploadReceipt
+			if err := json.Unmarshal(rawBytes, &receipt); err != nil {
+				parseErrs = append(parseErrs, fmt.Sprintf("解析 %s 失败: %v", UploadReceiptFile, err))
+			} else {
+				info.UploadStatus = strings.TrimSpace(receipt.Status)
+				info.UploadID = strings.TrimSpace(receipt.UploadID)
+				info.UploadPrefix = strings.TrimSpace(receipt.Prefix)
+				info.UploadCompletedAt = strings.TrimSpace(receipt.CompletedAt)
+				if receipt.Identity != nil {
+					info.UploadFinalFile = strings.TrimSpace(receipt.Identity.FinalFile)
+					info.UploadFinalSize = receipt.Identity.Size
+					info.UploadRecordSHA256 = strings.TrimSpace(receipt.Identity.RecordSHA256)
+				}
+				if info.UploadStatus == "complete" && info.UploadID != "" && info.UploadPrefix != "" {
+					info.Uploaded = true
+				}
 			}
 		}
 	}
