@@ -1,6 +1,7 @@
 package uploader
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,11 +11,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
+
+	"mcap-time/internal/statsdb"
 )
 
-// ScanProgressFunc 接收目录扫描实时进度回调（phase: "discovering" | "reading"）
-type ScanProgressFunc func(phase string, scanned, total int, currentTask string)
+const timingCacheMaxEntries = 16384
+
+// ScanProgressFunc 接收目录扫描实时进度回调（含按挂载磁盘拆分的进度与总汇总）
+type ScanProgressFunc func(progress UploadScanProgress)
 
 type timingCacheEntry struct {
 	identity string
@@ -25,6 +29,9 @@ type timingCacheEntry struct {
 type uploadRootState struct {
 	path       string
 	failRoot   string
+	diskKey    string
+	diskLabel  string
+	scanning   bool
 	errMsg     string
 	episodes   map[string]EpisodeRow
 	orderedIDs []string
@@ -34,20 +41,35 @@ type uploadRootState struct {
 // UploadLibrary 管理多个上传采集根目录的扫描、防重叠校验、跨盘去重、路径安全定位与本地回执状态更新
 type UploadLibrary struct {
 	mu          sync.Mutex
+	store       *statsdb.Store
 	roots       []*uploadRootState
 	episodes    map[string]EpisodeRow
 	orderedIDs  []string
 	warnings    []string
 	directories []UploadDirectorySummary
 	timingCache map[string]timingCacheEntry
+	version     uint64
 }
 
-// NewUploadLibrary 创建上传目录库管理器
+// NewUploadLibrary 创建上传目录库管理器（仅内存缓存）
 func NewUploadLibrary() *UploadLibrary {
+	return NewUploadLibraryWithStore(nil)
+}
+
+// NewUploadLibraryWithStore 创建接入 SQLite 持久化时长缓存的上传目录库管理器
+func NewUploadLibraryWithStore(store *statsdb.Store) *UploadLibrary {
 	return &UploadLibrary{
+		store:       store,
 		episodes:    make(map[string]EpisodeRow),
 		timingCache: make(map[string]timingCacheEntry),
 	}
+}
+
+// Version 返回目录库内容变更版本号（每次目录增删、扫描完成或状态变更均单调递增）
+func (l *UploadLibrary) Version() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.version
 }
 
 func pathCompareKey(p string) string {
@@ -62,12 +84,18 @@ func isIgnoredUploadDir(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.EqualFold(name, "yujian")
 }
 
-func enumerateFinals(directory string, out []string) ([]string, error) {
+func enumerateFinalsCtx(ctx context.Context, directory string, out []string) ([]string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return out, ctx.Err()
+	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return out, err
 	}
 	for _, entry := range entries {
+		if ctx != nil && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		name := entry.Name()
 		if isIgnoredUploadDir(name) {
 			continue
@@ -78,7 +106,7 @@ func enumerateFinals(directory string, out []string) ([]string, error) {
 			continue
 		}
 		if info.IsDir() {
-			out, err = enumerateFinals(full, out)
+			out, err = enumerateFinalsCtx(ctx, full, out)
 			if err != nil {
 				return out, err
 			}
@@ -150,16 +178,30 @@ func (l *UploadLibrary) Open(rawRoot string) (LibrarySnapshot, error) {
 
 // OpenWithProgress 以单目录模式打开根目录并回调扫描进度
 func (l *UploadLibrary) OpenWithProgress(rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, error) {
+	return l.OpenWithContext(context.Background(), rawRoot, onProgress)
+}
+
+// OpenWithContext 以单目录模式打开根目录并支持上下文取消与分盘进度回调
+func (l *UploadLibrary) OpenWithContext(ctx context.Context, rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, error) {
 	realRoot, err := resolveUploadRootPath(rawRoot)
 	if err != nil {
 		return LibrarySnapshot{}, err
 	}
+	diskKey, diskLabel := resolveDiskIdentity(realRoot)
 	state := &uploadRootState{
-		path:     realRoot,
-		failRoot: filepath.Join(filepath.Dir(realRoot), "fail_data"),
-		episodes: make(map[string]EpisodeRow),
+		path:      realRoot,
+		failRoot:  filepath.Join(filepath.Dir(realRoot), "fail_data"),
+		diskKey:   diskKey,
+		diskLabel: diskLabel,
+		scanning:  true,
+		episodes:  make(map[string]EpisodeRow),
 	}
-	l.scanRootState(state, onProgress)
+	agg := newScanProgressAggregator([]*uploadRootState{state}, onProgress)
+	if !l.scanRootState(ctx, state, agg, false) {
+		if ctx != nil && ctx.Err() != nil {
+			return LibrarySnapshot{}, ctx.Err()
+		}
+	}
 
 	l.mu.Lock()
 	l.roots = []*uploadRootState{state}
@@ -175,17 +217,26 @@ func (l *UploadLibrary) AddRoot(rawRoot string) (LibrarySnapshot, bool, error) {
 
 // AddRootWithProgress 追加挂载采集根目录并回调扫描进度
 func (l *UploadLibrary) AddRootWithProgress(rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, bool, error) {
+	return l.AddRootWithContext(context.Background(), rawRoot, onProgress)
+}
+
+// AddRootWithContext 追加挂载采集根目录并支持上下文取消与分盘进度回调
+func (l *UploadLibrary) AddRootWithContext(ctx context.Context, rawRoot string, onProgress ScanProgressFunc) (LibrarySnapshot, bool, error) {
 	realRoot, err := resolveUploadRootPath(rawRoot)
 	if err != nil {
 		return LibrarySnapshot{}, false, err
 	}
 	key := pathCompareKey(realRoot)
+	diskKey, diskLabel := resolveDiskIdentity(realRoot)
 
 	l.mu.Lock()
 	var existing *uploadRootState
 	for _, r := range l.roots {
 		if pathCompareKey(r.path) == key {
 			existing = r
+			existing.diskKey = diskKey
+			existing.diskLabel = diskLabel
+			existing.scanning = true
 			break
 		}
 		if isOverlappingDir(r.path, realRoot) {
@@ -196,7 +247,16 @@ func (l *UploadLibrary) AddRootWithProgress(rawRoot string, onProgress ScanProgr
 	l.mu.Unlock()
 
 	if existing != nil {
-		l.scanRootState(existing, onProgress)
+		agg := newScanProgressAggregator([]*uploadRootState{existing}, onProgress)
+		if !l.scanRootState(ctx, existing, agg, false) {
+			l.mu.Lock()
+			existing.scanning = false
+			l.rebuildLocked()
+			l.mu.Unlock()
+			if ctx != nil && ctx.Err() != nil {
+				return LibrarySnapshot{}, false, ctx.Err()
+			}
+		}
 		l.mu.Lock()
 		l.rebuildLocked()
 		l.mu.Unlock()
@@ -204,11 +264,19 @@ func (l *UploadLibrary) AddRootWithProgress(rawRoot string, onProgress ScanProgr
 	}
 
 	state := &uploadRootState{
-		path:     realRoot,
-		failRoot: filepath.Join(filepath.Dir(realRoot), "fail_data"),
-		episodes: make(map[string]EpisodeRow),
+		path:      realRoot,
+		failRoot:  filepath.Join(filepath.Dir(realRoot), "fail_data"),
+		diskKey:   diskKey,
+		diskLabel: diskLabel,
+		scanning:  true,
+		episodes:  make(map[string]EpisodeRow),
 	}
-	l.scanRootState(state, onProgress)
+	agg := newScanProgressAggregator([]*uploadRootState{state}, onProgress)
+	if !l.scanRootState(ctx, state, agg, false) {
+		if ctx != nil && ctx.Err() != nil {
+			return LibrarySnapshot{}, false, ctx.Err()
+		}
+	}
 
 	l.mu.Lock()
 	// 并发双检防重叠
@@ -249,8 +317,8 @@ func (l *UploadLibrary) RemoveRoot(rawRoot string) (LibrarySnapshot, bool) {
 	return l.Snapshot(), removed
 }
 
-// RestoreRoots 启动时恢复持久化的多目录列表（单个硬盘未连接时保留占位并标错，不影响其他目录）
-func (l *UploadLibrary) RestoreRoots(rawRoots []string) LibrarySnapshot {
+// RegisterRootPlaceholders 仅登记持久化目录占位（不做磁盘扫描，跳过重叠路径），用于启动秒开后由后台异步分盘扫描
+func (l *UploadLibrary) RegisterRootPlaceholders(rawRoots []string) LibrarySnapshot {
 	var states []*uploadRootState
 	seen := make(map[string]bool, len(rawRoots))
 	for _, raw := range rawRoots {
@@ -262,14 +330,26 @@ func (l *UploadLibrary) RestoreRoots(rawRoots []string) LibrarySnapshot {
 		if seen[key] {
 			continue
 		}
-		seen[key] = true
-		st := &uploadRootState{
-			path:     clean,
-			failRoot: filepath.Join(filepath.Dir(clean), "fail_data"),
-			episodes: make(map[string]EpisodeRow),
+		overlaps := false
+		for _, prev := range states {
+			if isOverlappingDir(prev.path, clean) {
+				overlaps = true
+				break
+			}
 		}
-		l.scanRootState(st, nil)
-		states = append(states, st)
+		if overlaps {
+			continue
+		}
+		seen[key] = true
+		diskKey, diskLabel := resolveDiskIdentity(clean)
+		states = append(states, &uploadRootState{
+			path:      clean,
+			failRoot:  filepath.Join(filepath.Dir(clean), "fail_data"),
+			diskKey:   diskKey,
+			diskLabel: diskLabel,
+			scanning:  true,
+			episodes:  make(map[string]EpisodeRow),
+		})
 	}
 
 	l.mu.Lock()
@@ -277,6 +357,16 @@ func (l *UploadLibrary) RestoreRoots(rawRoots []string) LibrarySnapshot {
 	l.rebuildLocked()
 	l.mu.Unlock()
 	return l.Snapshot()
+}
+
+// RestoreRoots 启动时恢复持久化的多目录列表（单个硬盘未连接时保留占位并标错，不影响其他目录）
+func (l *UploadLibrary) RestoreRoots(rawRoots []string) LibrarySnapshot {
+	l.RegisterRootPlaceholders(rawRoots)
+	snap, err := l.ScanWithContext(context.Background(), nil)
+	if err != nil {
+		return l.Snapshot()
+	}
+	return snap
 }
 
 // Roots 返回当前按挂载顺序排列的采集根目录路径列表
@@ -315,7 +405,7 @@ func (l *UploadLibrary) Snapshot() LibrarySnapshot {
 	}
 }
 
-func (l *UploadLibrary) cachedTiming(filePath string, info os.FileInfo) (RecordingTiming, error) {
+func (l *UploadLibrary) cachedTiming(episodeUUID, filePath string, info os.FileInfo) (RecordingTiming, error) {
 	id := fileIdentityString(info)
 	l.mu.Lock()
 	cached, ok := l.timingCache[filePath]
@@ -323,14 +413,48 @@ func (l *UploadLibrary) cachedTiming(filePath string, info os.FileInfo) (Recordi
 	if ok && cached.identity == id {
 		return cached.timing, cached.err
 	}
-	timing, err := ReadRecordingTiming(filePath)
-	l.mu.Lock()
-	if len(l.timingCache) > 2048 {
-		l.timingCache = make(map[string]timingCacheEntry)
+
+	if l.store != nil && episodeUUID != "" {
+		if dbEntry, found := l.store.LoadUploadTimingCache(statsdb.UploadTimingLookupRequest{
+			EpisodeID:   episodeUUID,
+			FileName:    filepath.Base(filePath),
+			FileSize:    info.Size(),
+			FileMtimeNS: info.ModTime().UnixNano(),
+		}); found {
+			timing := RecordingTiming{
+				StartTimeNs:     dbEntry.StartTimeNs,
+				EndTimeNs:       dbEntry.EndTimeNs,
+				StartTimeUnix:   dbEntry.StartTimeUnix,
+				EndTimeUnix:     dbEntry.EndTimeUnix,
+				DurationSeconds: dbEntry.DurationSeconds,
+				Source:          dbEntry.TimingSource,
+			}
+			l.putTimingCache(filePath, timingCacheEntry{identity: id, timing: timing})
+			return timing, nil
+		}
 	}
-	l.timingCache[filePath] = timingCacheEntry{identity: id, timing: timing, err: err}
-	l.mu.Unlock()
+
+	timing, err := ReadRecordingTiming(filePath)
+	l.putTimingCache(filePath, timingCacheEntry{identity: id, timing: timing, err: err})
 	return timing, err
+}
+
+func (l *UploadLibrary) putTimingCache(filePath string, entry timingCacheEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.timingCache) >= timingCacheMaxEntries {
+		// 仅淘汰约一半旧键，避免多盘大目录超过阈值时整表清空导致反复重读
+		targetRemove := len(l.timingCache) / 2
+		removed := 0
+		for k := range l.timingCache {
+			delete(l.timingCache, k)
+			removed++
+			if removed >= targetRemove {
+				break
+			}
+		}
+	}
+	l.timingCache[filePath] = entry
 }
 
 // Scan 重新扫描所有已挂载的上传根目录与各自同级 fail_data，提取质检状态、上传回执与采集时长
@@ -340,21 +464,260 @@ func (l *UploadLibrary) Scan() (LibrarySnapshot, error) {
 
 // ScanWithProgress 重新扫描所有已挂载上传根目录并回调扫描进度
 func (l *UploadLibrary) ScanWithProgress(onProgress ScanProgressFunc) (LibrarySnapshot, error) {
+	return l.ScanWithContext(context.Background(), onProgress)
+}
+
+// ScanWithContext 按挂载磁盘分组扫描所有已挂载根目录：同一块物理磁盘内严格单线程顺序扫描，不同磁盘独立并行互不阻塞，单个目录扫完立即刷新快照
+func (l *UploadLibrary) ScanWithContext(ctx context.Context, onProgress ScanProgressFunc) (LibrarySnapshot, error) {
 	l.mu.Lock()
 	roots := append([]*uploadRootState(nil), l.roots...)
-	l.mu.Unlock()
 	if len(roots) == 0 {
+		l.mu.Unlock()
 		return LibrarySnapshot{}, fmt.Errorf("请先选择数据根目录")
 	}
-
 	for _, r := range roots {
-		l.scanRootState(r, onProgress)
+		r.diskKey, r.diskLabel = resolveDiskIdentity(r.path)
+		r.scanning = true
+	}
+	l.rebuildLocked()
+	l.mu.Unlock()
+
+	// 按物理磁盘/盘符分组：同盘内多个目录严格串行顺序扫描，不同盘各自运行单条顺序扫描协程
+	diskOrder := make([]string, 0, len(roots))
+	diskGroups := make(map[string][]*uploadRootState, len(roots))
+	for _, r := range roots {
+		dk := r.diskKey
+		if dk == "" {
+			dk = "local"
+		}
+		if _, exists := diskGroups[dk]; !exists {
+			diskOrder = append(diskOrder, dk)
+		}
+		diskGroups[dk] = append(diskGroups[dk], r)
+	}
+
+	agg := newScanProgressAggregator(roots, onProgress)
+	agg.emitInitial()
+
+	var wg sync.WaitGroup
+	for _, dk := range diskOrder {
+		group := diskGroups[dk]
+		wg.Go(func() {
+			for _, st := range group {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				l.scanRootState(ctx, st, agg, true)
+			}
+		})
+	}
+	wg.Wait()
+
+	if ctx != nil && ctx.Err() != nil {
+		l.mu.Lock()
+		for _, r := range roots {
+			r.scanning = false
+		}
+		l.rebuildLocked()
+		l.mu.Unlock()
+		return l.Snapshot(), ctx.Err()
 	}
 
 	l.mu.Lock()
 	l.rebuildLocked()
 	l.mu.Unlock()
 	return l.Snapshot(), nil
+}
+
+type rootScanTrack struct {
+	diskKey  string
+	scanned  int
+	total    int
+	phase    string
+	done     bool
+	errMsg   string
+	lastTask string
+}
+
+type scanProgressAggregator struct {
+	mu             sync.Mutex
+	onProgress     ScanProgressFunc
+	totalRoots     int
+	completedRoots int
+	diskOrder      []string
+	diskLabels     map[string]string
+	diskRoots      map[string][]string
+	diskActiveRoot map[string]string
+	roots          map[string]*rootScanTrack
+	lastTask       string
+}
+
+func newScanProgressAggregator(roots []*uploadRootState, onProgress ScanProgressFunc) *scanProgressAggregator {
+	agg := &scanProgressAggregator{
+		onProgress:     onProgress,
+		totalRoots:     len(roots),
+		diskOrder:      make([]string, 0, len(roots)),
+		diskLabels:     make(map[string]string, len(roots)),
+		diskRoots:      make(map[string][]string, len(roots)),
+		diskActiveRoot: make(map[string]string, len(roots)),
+		roots:          make(map[string]*rootScanTrack, len(roots)),
+	}
+	for _, r := range roots {
+		dk := r.diskKey
+		if dk == "" {
+			dk = "local"
+		}
+		dl := r.diskLabel
+		if dl == "" {
+			dl = dk
+		}
+		if _, exists := agg.diskRoots[dk]; !exists {
+			agg.diskOrder = append(agg.diskOrder, dk)
+			agg.diskLabels[dk] = dl
+			agg.diskActiveRoot[dk] = r.path
+		}
+		agg.diskRoots[dk] = append(agg.diskRoots[dk], r.path)
+		agg.roots[r.path] = &rootScanTrack{
+			diskKey: dk,
+			phase:   "discovering",
+		}
+	}
+	return agg
+}
+
+func (a *scanProgressAggregator) emitInitial() {
+	if a == nil || a.onProgress == nil {
+		return
+	}
+	a.mu.Lock()
+	snap := a.snapshotLocked()
+	a.mu.Unlock()
+	a.onProgress(snap)
+}
+
+func (a *scanProgressAggregator) updateRoot(rootPath, phase string, scanned, total int, currentTask string) {
+	if a == nil || a.onProgress == nil {
+		return
+	}
+	a.mu.Lock()
+	tr, ok := a.roots[rootPath]
+	if ok {
+		tr.phase = phase
+		if scanned >= tr.scanned {
+			tr.scanned = scanned
+		}
+		if total >= tr.total {
+			tr.total = total
+		}
+		if currentTask != "" {
+			tr.lastTask = currentTask
+			a.lastTask = currentTask
+		}
+		a.diskActiveRoot[tr.diskKey] = rootPath
+	}
+	snap := a.snapshotLocked()
+	a.mu.Unlock()
+	a.onProgress(snap)
+}
+
+func (a *scanProgressAggregator) finishRoot(rootPath string, scanned, total int, errMsg string) {
+	if a == nil || a.onProgress == nil {
+		return
+	}
+	a.mu.Lock()
+	tr, ok := a.roots[rootPath]
+	if ok && !tr.done {
+		tr.done = true
+		tr.errMsg = errMsg
+		if scanned >= tr.scanned {
+			tr.scanned = scanned
+		}
+		if total >= tr.total {
+			tr.total = total
+		}
+		if errMsg != "" {
+			tr.phase = "error"
+		} else {
+			tr.phase = "done"
+		}
+		a.completedRoots++
+	}
+	snap := a.snapshotLocked()
+	a.mu.Unlock()
+	a.onProgress(snap)
+}
+
+func (a *scanProgressAggregator) snapshotLocked() UploadScanProgress {
+	var totalScanned, totalFound int
+	anyReading := false
+	disks := make([]UploadDiskScanProgress, 0, len(a.diskOrder))
+
+	for _, dk := range a.diskOrder {
+		rPaths := a.diskRoots[dk]
+		var dScanned, dTotal int
+		allDone := true
+		anyErr := false
+		diskPhase := "discovering"
+		diskTask := ""
+		activeRoot := a.diskActiveRoot[dk]
+
+		for _, rp := range rPaths {
+			tr := a.roots[rp]
+			if tr == nil {
+				continue
+			}
+			dScanned += tr.scanned
+			dTotal += tr.total
+			if !tr.done {
+				allDone = false
+				activeRoot = rp
+				if tr.phase == "reading" {
+					diskPhase = "reading"
+					anyReading = true
+				}
+				if tr.lastTask != "" {
+					diskTask = tr.lastTask
+				}
+			} else if tr.errMsg != "" {
+				anyErr = true
+			}
+		}
+		if allDone {
+			if anyErr && dTotal == 0 {
+				diskPhase = "error"
+			} else {
+				diskPhase = "done"
+			}
+		}
+
+		totalScanned += dScanned
+		totalFound += dTotal
+		disks = append(disks, UploadDiskScanProgress{
+			DiskKey:      dk,
+			DiskLabel:    a.diskLabels[dk],
+			Root:         activeRoot,
+			Phase:        diskPhase,
+			ScannedCount: dScanned,
+			TotalCount:   dTotal,
+			CurrentTask:  diskTask,
+			Done:         allDone,
+		})
+	}
+
+	phase := "discovering"
+	if anyReading || (a.completedRoots > 0 && totalFound > 0) {
+		phase = "reading"
+	}
+	return UploadScanProgress{
+		Active:         true,
+		Phase:          phase,
+		ScannedCount:   totalScanned,
+		TotalCount:     totalFound,
+		CurrentTask:    a.lastTask,
+		CompletedRoots: a.completedRoots,
+		TotalRoots:     a.totalRoots,
+		Disks:          disks,
+	}
 }
 
 type scanEpisodeWork struct {
@@ -366,41 +729,44 @@ type scanEpisodeWork struct {
 	isFail   bool
 }
 
-// scanRootState 扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）
-func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanProgressFunc) {
+// scanRootState 单协程顺序扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）；返回是否完整扫完（未取消）
+func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootState, agg *scanProgressAggregator, rebuildOnDone bool) bool {
 	root := state.path
 	failRoot := state.failRoot
 
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
+	commitError := func(msg string) bool {
 		l.mu.Lock()
-		state.errMsg = formatRootAccessError(err)
+		state.errMsg = msg
+		state.scanning = false
 		state.episodes = make(map[string]EpisodeRow)
 		state.orderedIDs = nil
 		state.warnings = nil
+		if rebuildOnDone {
+			l.rebuildLocked()
+		}
 		l.mu.Unlock()
-		return
+		if agg != nil {
+			agg.finishRoot(root, 0, 0, msg)
+		}
+		return true
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return commitError(formatRootAccessError(err))
 	}
 	info, err := os.Stat(realRoot)
 	if err != nil || !info.IsDir() {
-		l.mu.Lock()
-		state.errMsg = "目录不可用，请检查硬盘连接"
-		state.episodes = make(map[string]EpisodeRow)
-		state.orderedIDs = nil
-		state.warnings = nil
-		l.mu.Unlock()
-		return
+		return commitError("目录不可用，请检查硬盘连接")
 	}
 
 	taskEntries, err := os.ReadDir(root)
 	if err != nil {
-		l.mu.Lock()
-		state.errMsg = formatRootAccessError(err)
-		state.episodes = make(map[string]EpisodeRow)
-		state.orderedIDs = nil
-		state.warnings = nil
-		l.mu.Unlock()
-		return
+		return commitError(formatRootAccessError(err))
 	}
 	sort.Slice(taskEntries, func(i, j int) bool {
 		return taskEntries[i].Name() < taskEntries[j].Name()
@@ -411,8 +777,11 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 	var work []scanEpisodeWork
 	seenWork := make(map[string]bool)
 
-	// 阶段 1：枚举任务目录与 FIN.mcap，先得出总条数
+	// 阶段 1：单线程顺序枚举任务目录与 FIN.mcap，先得出总条数
 	for _, taskEntry := range taskEntries {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		taskName := taskEntry.Name()
 		if isIgnoredUploadDir(taskName) {
 			continue
@@ -423,8 +792,11 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 			continue
 		}
 
-		finals, ferr := enumerateFinals(taskDir, nil)
+		finals, ferr := enumerateFinalsCtx(ctx, taskDir, nil)
 		if ferr != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
 			warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s 失败: %v", taskName, ferr))
 			continue
 		}
@@ -465,15 +837,21 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 				isFail:   false,
 			})
 		}
-		if onProgress != nil {
-			onProgress("discovering", 0, len(work), taskName)
+		if agg != nil {
+			agg.updateRoot(root, "discovering", 0, len(work), taskName)
 		}
 	}
 
 	// 扫描同级 fail_data 中的不合格归档目录，保持统计与界面完整展示
 	if failInfo, err := os.Stat(failRoot); err == nil && failInfo.IsDir() {
 		if failTasks, rerr := os.ReadDir(failRoot); rerr == nil {
+			sort.Slice(failTasks, func(i, j int) bool {
+				return failTasks[i].Name() < failTasks[j].Name()
+			})
 			for _, ft := range failTasks {
+				if ctx != nil && ctx.Err() != nil {
+					return false
+				}
 				ftName := ft.Name()
 				if isIgnoredUploadDir(ftName) {
 					continue
@@ -484,7 +862,13 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 					continue
 				}
 				epEntries, _ := os.ReadDir(ftDir)
+				sort.Slice(epEntries, func(i, j int) bool {
+					return epEntries[i].Name() < epEntries[j].Name()
+				})
 				for _, ep := range epEntries {
+					if ctx != nil && ctx.Err() != nil {
+						return false
+					}
 					epName := ep.Name()
 					if isIgnoredUploadDir(epName) {
 						continue
@@ -499,7 +883,10 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 						warnings = append(warnings, fmt.Sprintf("原目录与 fail_data 同时存在 %s，请核对，归档未合并。", relID))
 						continue
 					}
-					files, _ := enumerateFinals(epDir, nil)
+					files, ferr := enumerateFinalsCtx(ctx, epDir, nil)
+					if ferr != nil && ctx != nil && ctx.Err() != nil {
+						return false
+					}
 					if len(files) == 0 {
 						continue
 					}
@@ -514,124 +901,92 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 						isFail:   true,
 					})
 				}
-				if onProgress != nil {
-					onProgress("discovering", 0, len(work), ftName)
+				if agg != nil {
+					agg.updateRoot(root, "discovering", 0, len(work), ftName)
 				}
 			}
 		}
 	}
 
-	// 阶段 2：有限并发（最多 4 路）读取质检标记、回执与 MCAP 时长，同时汇报进度
+	// 阶段 2：单协程顺序读取质检标记、回执与 MCAP 时长（优先命中内存缓存与现有 episodes 表），同时汇报分盘进度
 	totalWork := len(work)
-	if onProgress != nil {
-		onProgress("reading", 0, totalWork, "")
+	if agg != nil {
+		agg.updateRoot(root, "reading", 0, totalWork, "")
 	}
 
-	results := make([]EpisodeRow, totalWork)
-	valid := make([]bool, totalWork)
-	if totalWork > 0 {
-		workers := runtime.NumCPU()
-		if workers < 2 {
-			workers = 2
+	for idx, item := range work {
+		if ctx != nil && ctx.Err() != nil {
+			return false
 		}
-		if workers > 4 {
-			workers = 4
-		}
-		if workers > totalWork {
-			workers = totalWork
+		file := item.files[0]
+		fInfo, serr := os.Stat(file)
+		if serr != nil {
+			if agg != nil {
+				agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
+			}
+			continue
 		}
 
-		var nextIdx atomic.Int64
-		var doneCount atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= totalWork {
-						return
-					}
-					item := work[idx]
-					file := item.files[0]
-					fInfo, serr := os.Stat(file)
-					if serr != nil {
-						done := int(doneCount.Add(1))
-						if onProgress != nil {
-							onProgress("reading", done, totalWork, item.taskName)
-						}
-						continue
-					}
-
-					var status, stateErr, relFile string
-					var uploaded bool
-					if item.isFail {
-						status = "fail"
-						if len(item.files) != 1 {
-							stateErr = "归档目录有多个 FIN.mcap。"
-						}
-						relFile, _ = filepath.Rel(failRoot, file)
-					} else {
-						status = "pending"
-						if st, rerr := ReadEpisodeStatus(item.dir, "pending"); rerr != nil {
-							stateErr = fmt.Sprintf("质检标记读取失败：%v", rerr)
-						} else {
-							status = st
-							if status == "pass" {
-								if rec, recErr := ReadUploadReceipt(item.dir, file); recErr == nil && rec != nil {
-									uploaded = true
-								}
-							}
-						}
-						if len(item.files) != 1 {
-							stateErr = fmt.Sprintf("此 UUID 目录内有 %d 个 FIN.mcap，请先整理为唯一文件。", len(item.files))
-						}
-						relFile, _ = filepath.Rel(root, file)
-					}
-
-					timing, tErr := l.cachedTiming(file, fInfo)
-					var durSec float64
-					var startUnix, endUnix string
-					if tErr == nil {
-						durSec = timing.DurationSeconds
-						startUnix = timing.StartTimeUnix
-						endUnix = timing.EndTimeUnix
-					}
-					results[idx] = EpisodeRow{
-						ID:                item.relID,
-						Root:              root,
-						Task:              item.taskName,
-						UUID:              item.uuid,
-						RelativeDirectory: item.relID,
-						Directory:         item.dir,
-						FileName:          filepath.Base(file),
-						RelativeFile:      filepath.ToSlash(relFile),
-						File:              file,
-						Size:              fInfo.Size(),
-						MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
-						Status:            status,
-						Uploaded:          uploaded,
-						DurationSeconds:   durSec,
-						StartTimeUnix:     startUnix,
-						EndTimeUnix:       endUnix,
-						Error:             stateErr,
-					}
-					valid[idx] = true
-					done := int(doneCount.Add(1))
-					if onProgress != nil {
-						onProgress("reading", done, totalWork, item.taskName)
+		var status, stateErr, relFile string
+		var uploaded bool
+		if item.isFail {
+			status = "fail"
+			if len(item.files) != 1 {
+				stateErr = "归档目录有多个 FIN.mcap。"
+			}
+			relFile, _ = filepath.Rel(failRoot, file)
+		} else {
+			status = "pending"
+			if st, rerr := ReadEpisodeStatus(item.dir, "pending"); rerr != nil {
+				stateErr = fmt.Sprintf("质检标记读取失败：%v", rerr)
+			} else {
+				status = st
+				if status == "pass" {
+					if rec, recErr := ReadUploadReceipt(item.dir, file); recErr == nil && rec != nil {
+						uploaded = true
 					}
 				}
-			}()
+			}
+			if len(item.files) != 1 {
+				stateErr = fmt.Sprintf("此 UUID 目录内有 %d 个 FIN.mcap，请先整理为唯一文件。", len(item.files))
+			}
+			relFile, _ = filepath.Rel(root, file)
 		}
-		wg.Wait()
+
+		timing, tErr := l.cachedTiming(item.uuid, file, fInfo)
+		var durSec float64
+		var startUnix, endUnix string
+		if tErr == nil {
+			durSec = timing.DurationSeconds
+			startUnix = timing.StartTimeUnix
+			endUnix = timing.EndTimeUnix
+		}
+		episodes[item.relID] = EpisodeRow{
+			ID:                item.relID,
+			Root:              root,
+			Task:              item.taskName,
+			UUID:              item.uuid,
+			RelativeDirectory: item.relID,
+			Directory:         item.dir,
+			FileName:          filepath.Base(file),
+			RelativeFile:      filepath.ToSlash(relFile),
+			File:              file,
+			Size:              fInfo.Size(),
+			MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
+			Status:            status,
+			Uploaded:          uploaded,
+			DurationSeconds:   durSec,
+			StartTimeUnix:     startUnix,
+			EndTimeUnix:       endUnix,
+			Error:             stateErr,
+		}
+		if agg != nil {
+			agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
+		}
 	}
 
-	for i, ok := range valid {
-		if ok {
-			episodes[results[i].ID] = results[i]
-		}
+	if ctx != nil && ctx.Err() != nil {
+		return false
 	}
 
 	orderedIDs := make([]string, 0, len(episodes))
@@ -642,27 +997,74 @@ func (l *UploadLibrary) scanRootState(state *uploadRootState, onProgress ScanPro
 
 	l.mu.Lock()
 	state.errMsg = ""
+	state.scanning = false
 	state.episodes = episodes
 	state.orderedIDs = orderedIDs
 	state.warnings = warnings
+	if rebuildOnDone {
+		l.rebuildLocked()
+	}
 	l.mu.Unlock()
+	if agg != nil {
+		agg.finishRoot(root, totalWork, totalWork, "")
+	}
+	return true
 }
 
-// rebuildLocked 按目录挂载顺序合并所有目录条目，对跨盘重复 task/uuid 去重（先挂载目录优先）
+func rootBaseName(rootPath string) string {
+	name := filepath.Base(rootPath)
+	if name == "" || name == "." || name == string(os.PathSeparator) {
+		return rootPath
+	}
+	return name
+}
+
+// rebuildLocked 按目录挂载顺序合并所有目录条目，对跨盘重复 task/uuid 去重（先挂载目录优先），并为同名多盘目录生成带盘符区分的名称
 func (l *UploadLibrary) rebuildLocked() {
 	merged := make(map[string]EpisodeRow)
 	var warnings []string
 	dirs := make([]UploadDirectorySummary, 0, len(l.roots))
 
+	baseCount := make(map[string]int, len(l.roots))
+	diskBaseCount := make(map[string]int, len(l.roots))
 	for _, r := range l.roots {
-		name := filepath.Base(r.path)
-		if name == "" || name == "." || name == string(os.PathSeparator) {
-			name = r.path
+		if r.diskKey == "" {
+			r.diskKey, r.diskLabel = resolveDiskIdentity(r.path)
+		}
+		base := rootBaseName(r.path)
+		baseCount[strings.ToLower(base)]++
+		if r.diskLabel != "" {
+			diskBaseCount[strings.ToLower(r.diskLabel+"/"+base)]++
+		}
+	}
+
+	for _, r := range l.roots {
+		base := rootBaseName(r.path)
+		name := base
+		if baseCount[strings.ToLower(base)] > 1 {
+			if r.diskLabel != "" && !strings.EqualFold(r.diskLabel, base) {
+				cand := r.diskLabel + "/" + base
+				if diskBaseCount[strings.ToLower(cand)] > 1 {
+					parent := filepath.Base(filepath.Dir(r.path))
+					if parent != "" && parent != "." && parent != string(os.PathSeparator) && !strings.EqualFold(parent, r.diskLabel) {
+						name = r.diskLabel + "/" + parent + "/" + base
+					} else {
+						name = r.path
+					}
+				} else {
+					name = cand
+				}
+			} else {
+				name = r.path
+			}
 		}
 		summary := UploadDirectorySummary{
-			Path:  r.path,
-			Name:  name,
-			Error: r.errMsg,
+			Path:      r.path,
+			Name:      name,
+			DiskKey:   r.diskKey,
+			DiskLabel: r.diskLabel,
+			Scanning:  r.scanning,
+			Error:     r.errMsg,
 		}
 		if r.errMsg == "" {
 			warnings = append(warnings, r.warnings...)
@@ -693,6 +1095,7 @@ func (l *UploadLibrary) rebuildLocked() {
 	l.orderedIDs = orderedIDs
 	l.warnings = warnings
 	l.directories = dirs
+	l.version++
 }
 
 func (l *UploadLibrary) findRootLocked(rootPath string) *uploadRootState {

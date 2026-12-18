@@ -843,7 +843,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function renderRootsList(lib) {
     const dirs = Array.isArray(lib?.directories) ? lib.directories : [];
     if (!el.uploadRootsList) return;
-    const cacheKey = dirs.map((d) => `${d.path}|${d.count || 0}|${d.duplicates || 0}|${d.error || ""}`).join("\n");
+    const cacheKey = dirs
+      .map((d) => `${d.path}|${d.name || ""}|${d.diskLabel || ""}|${d.scanning ? 1 : 0}|${d.count || 0}|${d.duplicates || 0}|${d.error || ""}`)
+      .join("\n");
     if (cacheKey === rootsListKeyCache) return;
     rootsListKeyCache = cacheKey;
 
@@ -855,8 +857,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const frag = document.createDocumentFragment();
     for (const dir of dirs) {
       const chip = document.createElement("div");
-      chip.className = dir.error ? "upload-root-chip is-error" : "upload-root-chip";
-      chip.title = dir.error ? `${dir.path}（${dir.error}）` : dir.path;
+      chip.className = dir.error
+        ? "upload-root-chip is-error"
+        : (dir.scanning ? "upload-root-chip is-scanning" : "upload-root-chip");
+      const diskPrefix = dir.diskLabel ? `[${dir.diskLabel}] ` : "";
+      chip.title = dir.error
+        ? `${diskPrefix}${dir.path}（${dir.error}）`
+        : (dir.scanning ? `${diskPrefix}${dir.path}（正在顺序扫描…）` : `${diskPrefix}${dir.path}`);
 
       const nameEl = document.createElement("span");
       nameEl.className = "upload-root-chip-path mono";
@@ -867,6 +874,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       metaEl.className = "upload-root-chip-meta";
       if (dir.error) {
         metaEl.textContent = dir.error;
+      } else if (dir.scanning) {
+        metaEl.textContent = dir.count > 0 ? `扫描中 · ${dir.count} 条` : "扫描中…";
       } else {
         const dupPart = dir.duplicates > 0 ? ` · 跳过 ${dir.duplicates} 重复` : "";
         metaEl.textContent = `${dir.count || 0} 条${dupPart}`;
@@ -930,23 +939,41 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         progressBox.classList.toggle("is-done", false);
         progressBox.classList.toggle("is-idle", false);
       }
+      const disks = Array.isArray(scanProg.disks) ? scanProg.disks : [];
+      const diskSummary = disks.length > 0
+        ? disks.map((d) => {
+          const label = d.diskLabel || d.diskKey || "磁盘";
+          if (d.done) return `${label} 完成(${d.totalCount || 0})`;
+          if (d.phase === "reading" && d.totalCount > 0) return `${label} ${d.scannedCount || 0}/${d.totalCount}`;
+          return `${label} 发现 ${d.totalCount || 0}`;
+        }).join(" · ")
+        : "";
+      const rootCountPart = scanProg.totalRoots > 1
+        ? `（已完成 ${scanProg.completedRoots || 0}/${scanProg.totalRoots} 个目录）`
+        : "";
+      const modeTip = disks.length > 1
+        ? `按 ${disks.length} 块磁盘分别单线程顺序扫描（缓存优先）`
+        : "单线程顺序读取质检标记、回执与时长（缓存优先）";
+
       if (scanProg.phase === "reading" && total > 0) {
         const ratio = Math.max(0, Math.min(1, scanned / total));
         el.uploadTotalProgress.value = ratio;
-        el.uploadProgressLabel.textContent = "正在读取目录与时长";
+        el.uploadProgressLabel.textContent = `正在顺序读取目录与时长${rootCountPart}`;
         el.uploadProgressStats.textContent = `${(ratio * 100).toFixed(1)}% · ${scanned} / ${total} 条`;
-        el.uploadQueueDetail.textContent = scanProg.currentTask
+        el.uploadQueueDetail.textContent = diskSummary || (scanProg.currentTask
           ? `当前任务：${scanProg.currentTask}`
-          : (scanProg.root || "正在解析 MCAP 时长与质检状态");
-        el.uploadTuneDetail.textContent = "4 路并发读取质检标记、回执与时长";
+          : (scanProg.root || "正在解析 MCAP 时长与质检状态"));
+        el.uploadTuneDetail.textContent = modeTip;
       } else {
         el.uploadTotalProgress.removeAttribute("value");
-        el.uploadProgressLabel.textContent = "正在扫描目录结构…";
+        el.uploadProgressLabel.textContent = `正在扫描目录结构…${rootCountPart}`;
         el.uploadProgressStats.textContent = total > 0 ? `已发现 ${total} 条` : "正在遍历目录";
-        el.uploadQueueDetail.textContent = scanProg.currentTask
+        el.uploadQueueDetail.textContent = diskSummary || (scanProg.currentTask
           ? `当前任务：${scanProg.currentTask}`
-          : (scanProg.root || "正在查找 FIN.mcap");
-        el.uploadTuneDetail.textContent = "枚举任务目录中";
+          : (scanProg.root || "正在查找 FIN.mcap"));
+        el.uploadTuneDetail.textContent = disks.length > 1
+          ? `按 ${disks.length} 块磁盘分别单线程顺序枚举目录`
+          : "单线程顺序枚举任务目录中";
       }
     } else {
       const pct = ((sum.liveProgress || 0) * 100).toFixed(1);
@@ -1315,6 +1342,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
   return {
     init,
-    openRoot
+    openRoot,
+    closeEvents
   };
 }

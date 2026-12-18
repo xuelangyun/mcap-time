@@ -179,6 +179,8 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		log.Printf("收到系统退出信号 %v，正在安全关闭 HTTP 服务...", sig)
+		// 先取消上传管理器上下文，立即断开 SSE 长连接并中止在途磁盘扫描，避免阻塞 srv.Shutdown
+		uploadMgr.Cancel()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
@@ -187,7 +189,11 @@ func main() {
 		}
 	case <-shutdownRequested:
 		log.Print("收到界面安全退出请求，正在等待当前请求完成...")
-		if err := srv.Shutdown(context.Background()); err != nil {
+		// 先取消上传管理器上下文，立即释放 SSE 长连接与后台扫描，确保安全退出秒级返回
+		uploadMgr.Cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
 			log.Printf("安全关闭 HTTP 服务失败: %v", err)
 			_ = srv.Close()
 		}

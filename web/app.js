@@ -393,12 +393,13 @@ async function requestSafeShutdown() {
   el.shutdownError.hidden = true;
   el.shutdownError.textContent = "";
 
-  // 先释放正在播放的视频请求，避免退出时仍有媒体连接占用服务。
+  // 先释放正在播放的视频请求并断开上传页 SSE 长连接，避免退出时阻塞服务关闭。
   if (el.videoDialog.open) {
     el.videoDialog.close();
   } else {
     videoController.cancel();
   }
+  uploadController?.closeEvents?.();
 
   try {
     const resp = await fetch("/api/shutdown", {

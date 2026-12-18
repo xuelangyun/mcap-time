@@ -2874,6 +2874,11 @@ dialog::backdrop {
   background: var(--err-bg);
 }
 
+.upload-root-chip.is-scanning {
+  border-color: var(--accent-border, var(--border));
+  background: color-mix(in srgb, var(--surface) 88%, var(--accent, #2563eb) 12%);
+}
+
 .upload-root-chip-path {
   max-width: 300px;
   overflow: hidden;

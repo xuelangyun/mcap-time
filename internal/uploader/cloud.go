@@ -128,10 +128,17 @@ type CloudClient struct {
 	signedOut         bool
 	loggingOut        bool
 	refreshing        bool
+	refreshSeq        uint64
+	refreshSession    uint64
+	refreshAuthority  uint64
+	refreshCancel     context.CancelFunc
 	bootstrapping     bool
+	bootstrapSeq      uint64
+	bootstrapSession  uint64
+	bootstrapAuth     uint64
 	flushing          bool
 	inventorySyncing  bool
-	inventorySig      string
+	inventorySigs     map[string]string
 	progressReports   map[string]progressThrottleEntry
 }
 
@@ -182,6 +189,7 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		locked:            true,
 		lockReason:        "正在连接云端…",
 		leaseMs:           25000,
+		inventorySigs:     make(map[string]string),
 		progressReports:   make(map[string]progressThrottleEntry),
 		local: CloudLocalState{
 			Uploads:            make(map[string]UploadTaskState),
@@ -706,8 +714,13 @@ func (c *CloudClient) SetAPIURL(raw string) error {
 		return nil
 	}
 	c.apiURL = norm
+	c.authorityEpoch++
+	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
 	c.bootstrappedAt = time.Time{}
+	c.inventorySigs = make(map[string]string)
+	c.policy = nil
+	c.online = false
 	c.locked = true
 	if norm == "" {
 		c.lockReason = "尚未配置云端服务地址。"
@@ -715,6 +728,9 @@ func (c *CloudClient) SetAPIURL(raw string) error {
 		c.lockReason = "正在连接云端…"
 	}
 	c.mu.Unlock()
+	if oldRefreshCancel != nil {
+		oldRefreshCancel()
+	}
 	c.emitChange()
 	return nil
 }
@@ -1076,9 +1092,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.mu.Lock()
-		if epoch != c.sessionEpoch {
+		if epoch != c.sessionEpoch || baseURL != c.apiURL {
 			c.mu.Unlock()
-			return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号已切换，忽略上一会话的响应。"}
+			return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号或服务地址已切换，忽略上一会话的响应。"}
 		}
 		c.connectionWarning = "云端请求暂时中断，已保留本地数据、传输断点和队列，将自动重试。"
 		if c.lastVerified.IsZero() && !c.updateRequired {
@@ -1102,9 +1118,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 	}
 
 	c.mu.Lock()
-	if epoch != c.sessionEpoch {
+	if epoch != c.sessionEpoch || baseURL != c.apiURL {
 		c.mu.Unlock()
-		return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号已切换，忽略上一会话的响应。"}
+		return &CloudAPIError{Code: "SESSION_CHANGED", Message: "账号或服务地址已切换，忽略上一会话的响应。"}
 	}
 	c.mu.Unlock()
 
@@ -1156,25 +1172,45 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 // Refresh 刷新云端策略、租约与（已登录时）任务清单 bootstrap
 func (c *CloudClient) Refresh(ctx context.Context) error {
 	c.mu.Lock()
-	if c.refreshing || c.apiURL == "" || c.signedOut || c.loggingOut {
+	if c.apiURL == "" || c.signedOut || c.loggingOut {
 		c.mu.Unlock()
 		return nil
 	}
+	// 仅去重同一会话与同一服务地址下的并发刷新；切地址或登录/切换账号后立即取消旧刷新并执行新刷新
+	if c.refreshing && c.refreshSession == c.sessionEpoch && c.refreshAuthority == c.authorityEpoch {
+		c.mu.Unlock()
+		return nil
+	}
+	prevCancel := c.refreshCancel
+	reqCtx, cancel := context.WithCancel(ctx)
+	c.refreshSeq++
+	mySeq := c.refreshSeq
 	c.refreshing = true
+	c.refreshSession = c.sessionEpoch
+	c.refreshAuthority = c.authorityEpoch
+	c.refreshCancel = cancel
 	epoch := c.sessionEpoch
 	authority := c.authorityEpoch
 	hasToken := c.device != nil && c.device.Token != ""
 	ver := c.appVersion
 	c.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+
 	defer func() {
+		cancel()
 		c.mu.Lock()
-		c.refreshing = false
+		if c.refreshSeq == mySeq {
+			c.refreshing = false
+			c.refreshCancel = nil
+		}
 		c.mu.Unlock()
 	}()
 
 	var policy CloudPolicy
-	if err := c.doJSON(ctx, http.MethodGet, "/api/policy", nil, hasToken, &policy); err != nil {
+	if err := c.doJSON(reqCtx, http.MethodGet, "/api/policy", nil, hasToken, &policy); err != nil {
 		c.mu.Lock()
 		if epoch == c.sessionEpoch && c.bootstrappedAt.IsZero() && !c.updateRequired && authority == c.authorityEpoch {
 			c.locked = true
@@ -1279,9 +1315,9 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	}
 
 	if initialBootstrap {
-		if err := c.bootstrap(ctx, epoch); err != nil {
+		if err := c.bootstrap(reqCtx, epoch, authority); err != nil {
 			c.mu.Lock()
-			if epoch == c.sessionEpoch {
+			if epoch == c.sessionEpoch && authority == c.authorityEpoch {
 				c.connectionWarning = err.Error()
 			}
 			c.mu.Unlock()
@@ -1300,9 +1336,9 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 
 	if periodicBootstrap {
 		go func() {
-			if err := c.bootstrap(ctx, epoch); err != nil {
+			if err := c.bootstrap(ctx, epoch, authority); err != nil {
 				c.mu.Lock()
-				if epoch == c.sessionEpoch {
+				if epoch == c.sessionEpoch && authority == c.authorityEpoch {
 					c.connectionWarning = err.Error()
 				}
 				c.mu.Unlock()
@@ -1327,17 +1363,23 @@ type bootstrapResponse struct {
 	Statistics   *CloudStatistics `json:"statistics"`
 }
 
-func (c *CloudClient) bootstrap(ctx context.Context, epoch uint64) error {
+func (c *CloudClient) bootstrap(ctx context.Context, epoch, authority uint64) error {
 	c.mu.Lock()
-	if c.bootstrapping {
+	if c.bootstrapping && c.bootstrapSession == epoch && c.bootstrapAuth == authority {
 		c.mu.Unlock()
 		return nil
 	}
+	c.bootstrapSeq++
+	mySeq := c.bootstrapSeq
 	c.bootstrapping = true
+	c.bootstrapSession = epoch
+	c.bootstrapAuth = authority
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		c.bootstrapping = false
+		if c.bootstrapSeq == mySeq {
+			c.bootstrapping = false
+		}
 		c.mu.Unlock()
 	}()
 
@@ -1347,7 +1389,7 @@ func (c *CloudClient) bootstrap(ctx context.Context, epoch uint64) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if epoch != c.sessionEpoch || c.signedOut || c.loggingOut || c.device == nil {
+	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut || c.device == nil {
 		return nil
 	}
 	if data.User == nil || data.User.ID != c.device.User.ID {
@@ -1416,8 +1458,10 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 
 	c.mu.Lock()
 	c.sessionEpoch++
+	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
 	c.bootstrappedAt = time.Time{}
+	c.inventorySigs = make(map[string]string)
 	c.signedOut = false
 	c.device = &dev
 	c.local = restored
@@ -1434,6 +1478,9 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 		c.statistics = restoredStats
 	}
 	c.mu.Unlock()
+	if oldRefreshCancel != nil {
+		oldRefreshCancel()
+	}
 
 	_ = c.persistAccountMeta()
 	return c.Refresh(ctx)
@@ -1468,14 +1515,19 @@ func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
 
 	c.mu.Lock()
 	c.sessionEpoch++
+	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
 	c.bootstrappedAt = time.Time{}
+	c.inventorySigs = make(map[string]string)
 	c.signedOut = false
 	c.device = &dev
 	c.local = CloudLocalState{OwnerID: resp.User.ID}
 	c.normalizeLocalMapsLocked()
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
+	if oldRefreshCancel != nil {
+		oldRefreshCancel()
+	}
 
 	_ = c.persistAccountMeta()
 	return c.Refresh(ctx)
@@ -1533,8 +1585,10 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.mu.Lock()
 	c.signedOut = true
 	c.sessionEpoch++
+	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
 	c.bootstrappedAt = time.Time{}
+	c.inventorySigs = make(map[string]string)
 	c.device = nil
 	c.tasks = nil
 	c.items = nil
@@ -1546,6 +1600,9 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.online = true
 	c.lockReason = "已退出登录，请输入账号和密码。"
 	c.mu.Unlock()
+	if oldRefreshCancel != nil {
+		oldRefreshCancel()
+	}
 
 	if c.store == nil {
 		_ = c.persistLocalFileFallback()
@@ -1651,7 +1708,7 @@ func (c *CloudClient) SyncPackages(ctx context.Context, root string, episodes []
 	sig := hex.EncodeToString(sigSum[:])
 
 	c.mu.Lock()
-	if c.inventorySig == sig {
+	if c.inventorySigs != nil && c.inventorySigs[diskID] == sig {
 		c.mu.Unlock()
 		return nil
 	}
@@ -1674,7 +1731,10 @@ func (c *CloudClient) SyncPackages(ctx context.Context, root string, episodes []
 	}
 
 	c.mu.Lock()
-	c.inventorySig = sig
+	if c.inventorySigs == nil {
+		c.inventorySigs = make(map[string]string)
+	}
+	c.inventorySigs[diskID] = sig
 	c.mu.Unlock()
 	return nil
 }

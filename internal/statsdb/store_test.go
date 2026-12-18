@@ -695,3 +695,52 @@ func TestUploadDirectoriesPersistence(t *testing.T) {
 		t.Fatalf("覆盖保存后结果异常: got=%v err=%v", got2, err)
 	}
 }
+
+func TestUploadTimingCacheFromEpisodesTable(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "timing_cache.sqlite"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	// 只读复用现有 episodes 表中目录扫描已入库的全局起止时间（三元组匹配命中，变更则失效）
+	if _, err := store.SaveScanBatch(SaveBatchRequest{
+		ScanRelativePath: "rosbagdata",
+		Episodes: []EpisodeIngestRecord{
+			{
+				EpisodeID:        "20261218_100100_000_ep2",
+				RelativePath:     "rosbagdata/data_original/PRT-100/20261218_100100_000_ep2",
+				OperateDate:      "2026-12-18",
+				OperatorCode:     "op01",
+				ScanStatus:       "ok",
+				PrimaryFinFile:   "ep2_FIN.mcap",
+				FinFileSize:      8192,
+				FinMtimeNS:       1797000100000000000,
+				GlobalStartNS:    1797000100000000000,
+				GlobalEndNS:      1797000145000000000,
+				GlobalDurationNS: 45_000_000_000,
+				QC:               qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPass},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveScanBatch 失败: %v", err)
+	}
+
+	got, ok := store.LoadUploadTimingCache(UploadTimingLookupRequest{
+		EpisodeID:   "20261218_100100_000_ep2",
+		FileName:    "ep2_FIN.mcap",
+		FileSize:    8192,
+		FileMtimeNS: 1797000100000000000,
+	})
+	if !ok || got.DurationSeconds != 45 || got.TimingSource != "episodes_cache" {
+		t.Fatalf("复用 episodes 表时长缓存失败: ok=%v got=%+v", ok, got)
+	}
+	if _, ok := store.LoadUploadTimingCache(UploadTimingLookupRequest{
+		EpisodeID:   "20261218_100100_000_ep2",
+		FileName:    "ep2_FIN.mcap",
+		FileSize:    8192,
+		FileMtimeNS: 1797000100999999999,
+	}); ok {
+		t.Fatalf("修改时间变更后不应命中旧缓存")
+	}
+}

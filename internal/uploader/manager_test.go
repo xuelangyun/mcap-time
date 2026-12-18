@@ -839,3 +839,325 @@ func TestReconcileIncludeUploaded(t *testing.T) {
 		t.Fatalf("复核模式不应删除本地 .qc_upload.json: %v", err)
 	}
 }
+
+func TestCloudSyncPackagesMultiDiskInventorySigDedup(t *testing.T) {
+	var syncCalls int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: ClientVersion,
+				LatestVersion:   ClientVersion,
+				LeaseSeconds:    30,
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-multi",
+				"user":  CloudUser{ID: "u-multi", Username: "multi"},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  CloudUser{ID: "u-multi", Username: "multi"},
+				"tasks": []CloudTask{},
+				"items": []CloudItem{},
+			})
+		case "/api/packages":
+			mu.Lock()
+			syncCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:   t.TempDir(),
+		APIURL:     srv.URL,
+		AppVersion: ClientVersion,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.Login(context.Background(), LoginRequest{Username: "multi", Password: "pw"}); err != nil {
+		t.Fatal(err)
+	}
+
+	epsA := []EpisodeRow{{ID: "T1/epA", FileName: "epA_FIN.mcap", Status: "pass"}}
+	epsB := []EpisodeRow{{ID: "T2/epB", FileName: "epB_FIN.mcap", Status: "pass"}}
+
+	// 连续两轮交替同步盘 A 与盘 B：签名按盘独立缓存，总共应仅上报 2 次而非 4 次
+	for range 2 {
+		if err := cc.SyncPackages(context.Background(), `E:\diskA\data_original`, epsA); err != nil {
+			t.Fatal(err)
+		}
+		if err := cc.SyncPackages(context.Background(), `F:\diskB\data_original`, epsB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	gotCalls := syncCalls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("多盘清单签名未按 diskID 独立去重：期望 2 次 /api/packages，实际 %d 次", gotCalls)
+	}
+}
+
+func TestUploadLibraryDiskNamingProgressAndSQLiteTimingCache(t *testing.T) {
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "upload_lib_cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := t.TempDir()
+	rootA := filepath.Join(base, "diskA", "data_original")
+	rootB := filepath.Join(base, "diskB", "data_original")
+	mkEp := func(root, task, uuid string) string {
+		dir := filepath.Join(root, task, uuid)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fin := filepath.Join(dir, uuid+"_FIN.mcap")
+		// 故意写入非 MCAP 占位内容以证明命中 SQLite 缓存时不会重新解析 MCAP 文件
+		if err := os.WriteFile(fin, []byte("cached-placeholder-bytes-"+uuid), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteEpisodeStatus(dir, "pass"); err != nil {
+			t.Fatal(err)
+		}
+		return fin
+	}
+	finA := mkEp(rootA, "PRT-101", "ep_cache_a")
+	_ = mkEp(rootB, "PRT-102", "ep_cache_b")
+
+	infoA, err := os.Stat(finA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveScanBatch(statsdb.SaveBatchRequest{
+		ScanRelativePath: "diskA/data_original",
+		Episodes: []statsdb.EpisodeIngestRecord{
+			{
+				EpisodeID:        "ep_cache_a",
+				RelativePath:     "diskA/data_original/PRT-101/ep_cache_a",
+				OperateDate:      "2026-12-18",
+				OperatorCode:     "op01",
+				ScanStatus:       "ok",
+				PrimaryFinFile:   filepath.Base(finA),
+				FinFileSize:      infoA.Size(),
+				FinMtimeNS:       infoA.ModTime().UnixNano(),
+				GlobalStartNS:    1797000000000000000,
+				GlobalEndNS:      1797000018250000000,
+				GlobalDurationNS: 18_250_000_000,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	lib := NewUploadLibraryWithStore(store)
+	lib.RegisterRootPlaceholders([]string{rootA, rootB})
+	initSnap := lib.Snapshot()
+	if len(initSnap.Directories) != 2 || !initSnap.Directories[0].Scanning || !initSnap.Directories[1].Scanning {
+		t.Fatalf("占位登记应保留 2 个目录且处于 scanning=true: %+v", initSnap.Directories)
+	}
+	if initSnap.Directories[0].Name == initSnap.Directories[1].Name {
+		t.Fatalf("同名 data_original 目录应自动区分展示名称: %q vs %q", initSnap.Directories[0].Name, initSnap.Directories[1].Name)
+	}
+	if initSnap.Directories[0].DiskKey == "" || initSnap.Directories[0].DiskLabel == "" {
+		t.Fatalf("应解析挂载磁盘分组键与标签: %+v", initSnap.Directories[0])
+	}
+
+	var maxScanned int
+	var sawDiskProgress bool
+	snap, err := lib.ScanWithContext(context.Background(), func(p UploadScanProgress) {
+		if p.ScannedCount < maxScanned {
+			t.Fatalf("多目录扫描进度不应倒退: prev=%d cur=%d", maxScanned, p.ScannedCount)
+		}
+		maxScanned = p.ScannedCount
+		if len(p.Disks) > 0 && p.TotalRoots == 2 {
+			sawDiskProgress = true
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawDiskProgress {
+		t.Fatalf("未收到包含分盘明细的扫描进度回调")
+	}
+	if snap.Directories[0].Scanning || snap.Directories[1].Scanning {
+		t.Fatalf("扫描完成后 scanning 应清零: %+v", snap.Directories)
+	}
+	var gotDur float64
+	for _, ep := range snap.Episodes {
+		if ep.UUID == "ep_cache_a" {
+			gotDur = ep.DurationSeconds
+		}
+	}
+	if gotDur != 18.25 {
+		t.Fatalf("重启后应直接命中 SQLite timingCache 返回 18.25s，实际 %v", gotDur)
+	}
+}
+
+func TestManagerAsyncStartupRestoreAndCancelReleasesSSE(t *testing.T) {
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "startup_restore.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	root := filepath.Join(t.TempDir(), "data_original")
+	epDir := filepath.Join(root, "PRT-200", "ep_restore_1")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "ep_restore_1_FIN.mcap"), []byte("placeholder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteEpisodeStatus(epDir, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveUploadDirectories([]string{root}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:    store,
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// 等待异步恢复扫描完成
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := mgr.State()
+		if len(st.Library.Episodes) == 1 && (st.ScanProgress == nil || !st.ScanProgress.Active) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := mgr.State()
+	if len(st.Library.Episodes) != 1 || st.Library.Directories[0].Scanning {
+		t.Fatalf("异步启动恢复未完成: eps=%d dirs=%+v", len(st.Library.Episodes), st.Library.Directories)
+	}
+
+	// 验证存在活跃 SSE 长连接时，调用 Cancel() 会立即释放连接而不阻塞退出
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		req := httptest.NewRequest(http.MethodGet, "/api/upload/events", nil)
+		rec := httptest.NewRecorder()
+		mgr.ServeSSE(rec, req)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	mgr.Cancel()
+	select {
+	case <-sseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("调用 Cancel() 后 ServeSSE 未立即释放，将导致安全退出卡死")
+	}
+}
+
+func TestCloudRefreshNotSkippedAfterSetAPIURLAndLogin(t *testing.T) {
+	slowStarted := make(chan struct{}, 1)
+	slowCanceled := make(chan struct{}, 1)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slowStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case slowCanceled <- struct{}{}:
+		default:
+		}
+	}))
+	defer slowSrv.Close()
+
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: ClientVersion,
+				LatestVersion:   ClientVersion,
+				LeaseSeconds:    30,
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-fast",
+				"user":  CloudUser{ID: "u-fast", Username: "fast-user"},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  CloudUser{ID: "u-fast", Username: "fast-user"},
+				"tasks": []CloudTask{},
+				"items": []CloudItem{},
+			})
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer fastSrv.Close()
+
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:   t.TempDir(),
+		APIURL:     slowSrv.URL,
+		AppVersion: ClientVersion,
+		HTTPClient: slowSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动一个会阻塞在旧地址上的 Refresh，确保 c.refreshing=true
+	oldDone := make(chan error, 1)
+	go func() {
+		oldDone <- cc.Refresh(context.Background())
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("旧地址 Refresh 未启动")
+	}
+
+	// 切换至新地址并立即登录：新 Refresh 不应被旧 refreshing 跳过，且应立即取消旧请求并解锁
+	if err := cc.SetAPIURL(fastSrv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.Login(context.Background(), LoginRequest{Username: "fast-user", Password: "pw"}); err != nil {
+		t.Fatalf("切换地址后登录失败: %v", err)
+	}
+
+	snap := cc.Snapshot()
+	if !snap.LoggedIn || snap.Locked {
+		t.Fatalf("切换地址并登录后应立即刷新解锁，实际 loggedIn=%v locked=%v reason=%q", snap.LoggedIn, snap.Locked, snap.LockReason)
+	}
+
+	select {
+	case <-slowCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("切换地址后旧地址在途 Refresh 未被取消")
+	}
+	select {
+	case <-oldDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("旧地址 Refresh 协程未及时退出")
+	}
+
+	// 旧请求退出后不应把已登录解锁状态覆盖回锁定
+	snapAfter := cc.Snapshot()
+	if !snapAfter.LoggedIn || snapAfter.Locked {
+		t.Fatalf("旧 Refresh 退出后污染了新会话状态: loggedIn=%v locked=%v reason=%q", snapAfter.LoggedIn, snapAfter.Locked, snapAfter.LockReason)
+	}
+}

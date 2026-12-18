@@ -2,6 +2,8 @@ package statsdb
 
 import (
 	"database/sql"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -769,4 +771,72 @@ func (s *Store) SaveUploadDirectories(roots []string) error {
 	}
 	err = tx.Commit()
 	return err
+}
+
+// UploadTimingLookupRequest 描述查询上传目录 MCAP 采集时长缓存的具名请求
+type UploadTimingLookupRequest struct {
+	EpisodeID   string // 单条数据唯一标识（uuid 文件夹名）
+	FileName    string // 主 FIN.mcap 文件名
+	FileSize    int64  // 主 FIN.mcap 字节数
+	FileMtimeNS int64  // 主 FIN.mcap 修改时间（Unix 纳秒）
+}
+
+// UploadTimingCacheEntry 描述从现有 episodes 表复用的 MCAP 采集起止时间缓存项
+type UploadTimingCacheEntry struct {
+	EpisodeID       string  // 单条数据唯一标识（uuid 文件夹名）
+	FileName        string  // 主 FIN.mcap 文件名
+	FileSize        int64   // 主 FIN.mcap 字节数
+	FileMtimeNS     int64   // 主 FIN.mcap 修改时间（Unix 纳秒）
+	StartTimeNs     string  // 起始时间戳（纳秒字符串）
+	EndTimeNs       string  // 结束时间戳（纳秒字符串）
+	StartTimeUnix   string  // 起始时间（秒.9位小数）
+	EndTimeUnix     string  // 结束时间（秒.9位小数）
+	DurationSeconds float64 // 采集时长（秒）
+	TimingSource    string  // 时间提取来源（episodes_cache）
+}
+
+func formatTimingUnixNS(ns uint64) string {
+	sec := ns / 1_000_000_000
+	rem := ns % 1_000_000_000
+	return fmt.Sprintf("%d.%09d", sec, rem)
+}
+
+// LoadUploadTimingCache 按 episode_id 与主 FIN 文件特征只读复用现有 episodes 表的全局起止时间（不新增表结构）
+func (s *Store) LoadUploadTimingCache(req UploadTimingLookupRequest) (UploadTimingCacheEntry, bool) {
+	if s == nil || s.db == nil || strings.TrimSpace(req.EpisodeID) == "" || strings.TrimSpace(req.FileName) == "" || req.FileSize <= 0 {
+		return UploadTimingCacheEntry{}, false
+	}
+	epID := strings.TrimSpace(req.EpisodeID)
+	fileName := strings.TrimSpace(req.FileName)
+
+	var storedFile string
+	var storedSize, storedMtime, gStart, gEnd int64
+	epErr := s.db.QueryRow(`
+		SELECT primary_fin_file, fin_file_size, fin_mtime_ns, global_start_ns, global_end_ns
+		FROM episodes
+		WHERE episode_id = ?
+	`, epID).Scan(&storedFile, &storedSize, &storedMtime, &gStart, &gEnd)
+	if epErr == nil &&
+		storedFile == fileName &&
+		storedSize == req.FileSize &&
+		storedMtime == req.FileMtimeNS &&
+		gStart > 0 &&
+		gEnd >= gStart {
+		uStart := uint64(gStart)
+		uEnd := uint64(gEnd)
+		return UploadTimingCacheEntry{
+			EpisodeID:       epID,
+			FileName:        fileName,
+			FileSize:        req.FileSize,
+			FileMtimeNS:     req.FileMtimeNS,
+			StartTimeNs:     strconv.FormatUint(uStart, 10),
+			EndTimeNs:       strconv.FormatUint(uEnd, 10),
+			StartTimeUnix:   formatTimingUnixNS(uStart),
+			EndTimeUnix:     formatTimingUnixNS(uEnd),
+			DurationSeconds: float64(uEnd-uStart) / 1e9,
+			TimingSource:    "episodes_cache",
+		}, true
+	}
+
+	return UploadTimingCacheEntry{}, false
 }

@@ -264,11 +264,14 @@ type UploadSummaryStats struct {
 
 // UploadDirectorySummary 描述已挂载的单个上传采集根目录状态与跨盘去重统计
 type UploadDirectorySummary struct {
-	Path       string `json:"path"`            // 规范化后的采集根目录绝对路径
-	Name       string `json:"name"`            // 目录名称（末级目录名）
-	Error      string `json:"error,omitempty"` // 目录不可用或读取异常原因
-	Count      int    `json:"count"`           // 本目录计入列表的有效条目数
-	Duplicates int    `json:"duplicates"`      // 与先前目录因 task/uuid 重复而跳过的条目数
+	Path       string `json:"path"`                 // 规范化后的采集根目录绝对路径
+	Name       string `json:"name"`                 // 区分展示名称（多盘同名时自动附加盘符或上级目录）
+	DiskKey    string `json:"diskKey,omitempty"`    // 所属挂载磁盘归一化分组键（Windows 盘符 / Unix 设备号）
+	DiskLabel  string `json:"diskLabel,omitempty"`  // 所属挂载磁盘展示标签（如 E: / disk1）
+	Scanning   bool   `json:"scanning,omitempty"`   // 该目录是否仍在扫描中
+	Error      string `json:"error,omitempty"`      // 目录不可用或读取异常原因
+	Count      int    `json:"count"`                // 本目录计入列表的有效条目数
+	Duplicates int    `json:"duplicates"`           // 与先前目录因 task/uuid 重复而跳过的条目数
 }
 
 // LibrarySnapshot 描述当前打开的上传根目录扫描结果（支持多目录挂载）
@@ -314,15 +317,30 @@ type ReconcileOptions struct {
 	IncludeUploaded bool // 是否同时复核本地已标“已上传”（存在 .qc_upload.json）的条目
 }
 
-// UploadScanProgress 描述上传目录扫描与元数据读取的实时进度
+// UploadDiskScanProgress 描述单个挂载磁盘当前的单线程顺序扫描进度
+type UploadDiskScanProgress struct {
+	DiskKey      string `json:"diskKey"`                 // 挂载磁盘归一化分组键
+	DiskLabel    string `json:"diskLabel"`               // 挂载磁盘展示标签（如 E: / F: / disk1）
+	Root         string `json:"root,omitempty"`          // 该盘当前正在扫描的根目录路径
+	Phase        string `json:"phase"`                   // "discovering" / "reading" / "done" / "error"
+	ScannedCount int    `json:"scannedCount"`            // 该盘已读取完成条数
+	TotalCount   int    `json:"totalCount"`              // 该盘已发现总条数
+	CurrentTask  string `json:"currentTask,omitempty"`   // 该盘当前处理的任务目录名
+	Done         bool   `json:"done,omitempty"`          // 该盘本次扫描是否已完成
+}
+
+// UploadScanProgress 描述上传目录扫描与元数据读取的实时进度（按挂载磁盘拆分并汇总）
 type UploadScanProgress struct {
-	Active       bool   `json:"active"`
-	Action       string `json:"action"`                // "add" / "open" / "refresh"
-	Root         string `json:"root,omitempty"`        // 当前正在扫描的根目录
-	Phase        string `json:"phase"`                 // "discovering" / "reading"
-	ScannedCount int    `json:"scannedCount"`          // 已读取完成条数
-	TotalCount   int    `json:"totalCount"`            // 已发现总条数
-	CurrentTask  string `json:"currentTask,omitempty"` // 当前处理的任务目录名
+	Active         bool                     `json:"active"`
+	Action         string                   `json:"action"`                   // "add" / "open" / "refresh"
+	Root           string                   `json:"root,omitempty"`           // 当前正在扫描的根目录或目录汇总描述
+	Phase          string                   `json:"phase"`                    // "discovering" / "reading"
+	ScannedCount   int                      `json:"scannedCount"`             // 所有磁盘合计已读取完成条数
+	TotalCount     int                      `json:"totalCount"`               // 所有磁盘合计已发现总条数
+	CurrentTask    string                   `json:"currentTask,omitempty"`    // 当前处理的任务目录名
+	CompletedRoots int                      `json:"completedRoots,omitempty"` // 已完成扫描的目录数
+	TotalRoots     int                      `json:"totalRoots,omitempty"`     // 本次需扫描的目录总数
+	Disks          []UploadDiskScanProgress `json:"disks,omitempty"`          // 按挂载磁盘分组的实时扫描进度列表
 }
 
 // LiveStateSnapshot 描述推送给前端的完整实时状态快照

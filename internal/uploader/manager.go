@@ -78,12 +78,18 @@ type Manager struct {
 	sse         *SSEHub
 
 	mu                   sync.Mutex
+	closeOnce            sync.Once
 	queue                map[string]EpisodeRow
 	active               map[string]*activeTaskHandle
 	cancelled            map[string]bool
 	paused               bool
 	reconciling          bool
 	scanProgress         *UploadScanProgress
+	scanGen              uint64
+	scanMu               sync.Mutex
+	scanCtrlMu           sync.Mutex
+	scanCancel           context.CancelFunc
+	scanActive           atomic.Bool
 	lastReconcile        *ReconcileResult
 	lastAuth             lastOSSAuthSummary
 	netWaitNotice        string
@@ -92,11 +98,16 @@ type Manager struct {
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
 	bgSyncRunning        atomic.Bool
+	bgSyncMu             sync.Mutex
+	lastBgSyncKey        string
+	lastBgSyncAt         time.Time
 	internalMu           sync.Mutex
 	internalHealthyUntil time.Time
 	internalRetryAt      time.Time
 	internalProbeCh      chan struct{}
 }
+
+const bgReconcileMinInterval = 2 * time.Minute
 
 func defaultUploadSettings() UploadSettings {
 	return UploadSettings{
@@ -156,7 +167,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		store:     opts.Store,
 		stateDir:  dir,
 		settings:  settings,
-		library:   NewUploadLibrary(),
+		library:   NewUploadLibraryWithStore(opts.Store),
 		hashCache: NewHashCache(2048),
 		meter:     NewMeter(),
 		queue:     make(map[string]EpisodeRow),
@@ -206,10 +217,12 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
-	// 恢复已持久化的多目录上传根目录列表（允许个别离线盘标错占位，不影响其他目录）
-	if savedRoots := loadUploadDirectoriesWithStore(opts.Store, dir); len(savedRoots) > 0 {
-		m.library.RestoreRoots(savedRoots)
+	// 启动时仅先登记上次记住的目录占位（不做磁盘 IO，不阻塞 HTTP 服务与浏览器启动），由后台按挂载盘异步单线程顺序扫描并推送进度
+	savedRoots := loadUploadDirectoriesWithStore(opts.Store, dir)
+	if len(savedRoots) > 0 {
+		m.library.RegisterRootPlaceholders(savedRoots)
 	}
+	registeredRoots := m.library.Roots()
 
 	m.bgWG.Add(2)
 	go m.leaseLoop()
@@ -218,6 +231,35 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.bgWG.Go(func() {
 		_ = m.cloud.Refresh(m.ctx)
 	})
+
+	if len(registeredRoots) > 0 {
+		m.bgWG.Go(func() {
+			scanCtx, gen, finish := m.beginScan(m.ctx)
+			defer finish()
+
+			start := time.Now()
+			rootLabel := formatScanRootLabel(registeredRoots)
+			m.setScanProgress(gen, &UploadScanProgress{
+				Active:     true,
+				Action:     "refresh",
+				Root:       rootLabel,
+				Phase:      "discovering",
+				TotalRoots: len(registeredRoots),
+			})
+			snap, err := m.library.ScanWithContext(scanCtx, m.makeScanProgressCallback(gen, "refresh", rootLabel))
+			m.setScanProgress(gen, nil)
+			if err != nil || scanCtx.Err() != nil || m.ctx.Err() != nil {
+				m.sse.Notify()
+				return
+			}
+			elapsed := time.Since(start)
+			m.appendLog(fmt.Sprintf("已恢复 %d 个挂载目录（%d 条数据，耗时 %s）", len(snap.Directories), len(snap.Episodes), formatElapsed(elapsed)))
+			m.sse.Notify()
+			if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn && hasReadyDirectories(snap) {
+				m.triggerBackgroundReconcile(snap)
+			}
+		})
+	}
 
 	return m, nil
 }
@@ -339,11 +381,33 @@ func (m *Manager) syncAllPackages(ctx context.Context, snap LibrarySnapshot) {
 		grouped[root] = append(grouped[root], ep)
 	}
 	for _, dir := range snap.Directories {
-		if dir.Error != "" {
+		if dir.Error != "" || dir.Scanning {
 			continue
 		}
 		_ = m.cloud.SyncPackages(ctx, dir.Path, grouped[dir.Path])
 	}
+}
+
+func hasReadyDirectories(snap LibrarySnapshot) bool {
+	if len(snap.Directories) == 0 {
+		return snap.Root != ""
+	}
+	for _, dir := range snap.Directories {
+		if !dir.Scanning && dir.Error == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatScanRootLabel(roots []string) string {
+	if len(roots) == 0 {
+		return ""
+	}
+	if len(roots) == 1 {
+		return roots[0]
+	}
+	return fmt.Sprintf("%s 等 %d 个目录", roots[0], len(roots))
 }
 
 func lastOSSAuthPath(stateDir string) string {
@@ -449,15 +513,27 @@ func (m *Manager) recordLastOSSAuth(episodeID string, authResp UploadAuthorizeRe
 	m.sse.Notify()
 }
 
-// Close 优雅停止上传管理器，取消在途传输并保留断点文件
-func (m *Manager) Close() {
+// Cancel 立即取消上传管理器上下文、断开 SSE 推送并中止在途扫描与传输（供 HTTP Shutdown 前调用，防止安全退出阻塞）
+func (m *Manager) Cancel() {
 	if m == nil {
 		return
 	}
 	m.cancel()
-	m.stopActiveTasks()
-	m.bgWG.Wait()
-	_ = m.cloud.persistAccountMeta()
+	m.cancelActiveScan()
+	m.cancelActiveTasks()
+}
+
+// Close 优雅停止上传管理器，取消在途扫描与传输并保留断点文件
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.Cancel()
+	m.closeOnce.Do(func() {
+		m.stopActiveTasks()
+		m.bgWG.Wait()
+		_ = m.cloud.persistAccountMeta()
+	})
 }
 
 func (m *Manager) appendLog(msg string) {
@@ -530,10 +606,8 @@ func (m *Manager) Login(ctx context.Context, req LoginRequest) (LiveStateSnapsho
 		m.mu.Unlock()
 	}
 	m.appendLog(fmt.Sprintf("已登录云端账号：%s", req.Username))
-	if m.library.Snapshot().Root != "" {
-		go func() {
-			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
-		}()
+	if snap := m.library.Snapshot(); !m.scanActive.Load() && hasReadyDirectories(snap) {
+		m.triggerBackgroundReconcile(snap)
 	}
 	return m.State(), nil
 }
@@ -547,10 +621,8 @@ func (m *Manager) Register(ctx context.Context, req RegisterRequest) (LiveStateS
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
 	m.appendLog(fmt.Sprintf("已注册并登录云端账号：%s（%s）", req.Username, req.Supplier))
-	if m.library.Snapshot().Root != "" {
-		go func() {
-			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
-		}()
+	if snap := m.library.Snapshot(); !m.scanActive.Load() && hasReadyDirectories(snap) {
+		m.triggerBackgroundReconcile(snap)
 	}
 	return m.State(), nil
 }
@@ -588,60 +660,155 @@ func formatElapsed(d time.Duration) string {
 	return d.Round(time.Millisecond).String()
 }
 
-func (m *Manager) setScanProgress(p *UploadScanProgress) {
+func (m *Manager) cancelActiveScan() {
+	m.scanCtrlMu.Lock()
+	cancel := m.scanCancel
+	m.scanCtrlMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Manager) beginScan(parent context.Context) (context.Context, uint64, func()) {
+	// 先取消正在进行的旧扫描，待其退出后再串行接管，防止并发扫描互相覆盖进度
+	m.cancelActiveScan()
+	m.scanMu.Lock()
+
+	scanCtx, cancel := context.WithCancel(m.ctx)
+	var stopParent func() bool
+	if parent != nil && parent != m.ctx {
+		stopParent = context.AfterFunc(parent, cancel)
+	}
+	m.scanCtrlMu.Lock()
+	m.scanCancel = cancel
+	m.scanCtrlMu.Unlock()
+
 	m.mu.Lock()
+	m.scanGen++
+	gen := m.scanGen
+	m.mu.Unlock()
+	m.scanActive.Store(true)
+
+	finish := func() {
+		if stopParent != nil {
+			stopParent()
+		}
+		cancel()
+		m.scanCtrlMu.Lock()
+		m.scanCancel = nil
+		m.scanCtrlMu.Unlock()
+		m.setScanProgress(gen, nil)
+		m.scanActive.Store(false)
+		m.scanMu.Unlock()
+	}
+	return scanCtx, gen, finish
+}
+
+func (m *Manager) setScanProgress(gen uint64, p *UploadScanProgress) {
+	m.mu.Lock()
+	if m.scanGen != gen {
+		m.mu.Unlock()
+		return
+	}
 	if p == nil {
 		m.scanProgress = nil
 	} else {
 		cp := *p
+		if len(p.Disks) > 0 {
+			cp.Disks = append([]UploadDiskScanProgress(nil), p.Disks...)
+		}
 		m.scanProgress = &cp
 	}
 	m.mu.Unlock()
 	m.sse.Notify()
 }
 
-func (m *Manager) makeScanProgressCallback(action, root string) ScanProgressFunc {
+func (m *Manager) makeScanProgressCallback(gen uint64, action, root string) ScanProgressFunc {
 	var cbMu sync.Mutex
 	var lastPhase string
+	var lastCompletedRoots int
 	var lastNotify time.Time
-	return func(phase string, scanned, total int, currentTask string) {
+	return func(prog UploadScanProgress) {
 		now := time.Now()
 		cbMu.Lock()
-		phaseChanged := phase != lastPhase
-		isDone := phase == "reading" && total > 0 && scanned >= total
-		if !phaseChanged && !isDone && now.Sub(lastNotify) < 120*time.Millisecond {
+		phaseChanged := prog.Phase != lastPhase
+		rootFinished := prog.CompletedRoots != lastCompletedRoots
+		isDone := prog.Phase == "reading" && prog.TotalCount > 0 && prog.ScannedCount >= prog.TotalCount
+		if !phaseChanged && !rootFinished && !isDone && now.Sub(lastNotify) < 120*time.Millisecond {
 			cbMu.Unlock()
 			return
 		}
-		lastPhase = phase
+		lastPhase = prog.Phase
+		lastCompletedRoots = prog.CompletedRoots
 		lastNotify = now
 		cbMu.Unlock()
 
-		m.setScanProgress(&UploadScanProgress{
-			Active:       true,
-			Action:       action,
-			Root:         root,
-			Phase:        phase,
-			ScannedCount: scanned,
-			TotalCount:   total,
-			CurrentTask:  currentTask,
-		})
+		prog.Active = true
+		prog.Action = action
+		if prog.Root == "" {
+			prog.Root = root
+		}
+		m.setScanProgress(gen, &prog)
 	}
+}
+
+func (m *Manager) bgSyncStateKey(cSnap CloudStateSnapshot) string {
+	userID := ""
+	if cSnap.Session != nil {
+		userID = cSnap.Session.ID
+	}
+	return fmt.Sprintf("%s|%d", userID, m.library.Version())
+}
+
+func (m *Manager) recordBgSyncDone(key string) {
+	m.bgSyncMu.Lock()
+	m.lastBgSyncKey = key
+	m.lastBgSyncAt = time.Now()
+	m.bgSyncMu.Unlock()
+}
+
+func (m *Manager) shouldRunPeriodicBgSync(key string) bool {
+	m.bgSyncMu.Lock()
+	defer m.bgSyncMu.Unlock()
+	if m.lastBgSyncKey != key {
+		return true
+	}
+	return m.lastBgSyncAt.IsZero() || time.Since(m.lastBgSyncAt) >= bgReconcileMinInterval
+}
+
+func (m *Manager) triggerBackgroundReconcile(snap LibrarySnapshot) {
+	if !hasReadyDirectories(snap) {
+		return
+	}
+	m.bgWG.Go(func() {
+		cSnap := m.cloud.Snapshot()
+		if !cSnap.LoggedIn || cSnap.Locked || m.ctx.Err() != nil {
+			return
+		}
+		key := m.bgSyncStateKey(cSnap)
+		m.syncAllPackages(m.ctx, snap)
+		if _, err := m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false}); err == nil && m.ctx.Err() == nil {
+			m.recordBgSyncDone(key)
+		}
+	})
 }
 
 // OpenRoot 以单目录模式打开并扫描上传根目录，仅只读核对云端状态，不自动开始上传
 func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	scanCtx, gen, finish := m.beginScan(ctx)
+	defer finish()
+
 	started := time.Now()
 	m.appendLog(fmt.Sprintf("开始扫描上传目录：%s …", rootPath))
-	m.setScanProgress(&UploadScanProgress{
-		Active: true,
-		Action: "open",
-		Root:   rootPath,
-		Phase:  "discovering",
+	m.setScanProgress(gen, &UploadScanProgress{
+		Active:     true,
+		Action:     "open",
+		Root:       rootPath,
+		Phase:      "discovering",
+		TotalRoots: 1,
 	})
-	defer m.setScanProgress(nil)
 
-	snap, err := m.library.OpenWithProgress(rootPath, m.makeScanProgressCallback("open", rootPath))
+	snap, err := m.library.OpenWithContext(scanCtx, rootPath, m.makeScanProgressCallback(gen, "open", rootPath))
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
@@ -649,27 +816,27 @@ func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnaps
 	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，耗时 %s，已就绪待手动上传）", snap.Root, len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
-		go func() {
-			m.syncAllPackages(m.ctx, snap)
-			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
-		}()
+		m.triggerBackgroundReconcile(snap)
 	}
 	return m.State(), nil
 }
 
 // AddRoot 追加挂载一个上传采集根目录（支持多目录并发上传与跨盘去重，仅核对云端状态不自动上传）
 func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
+	scanCtx, gen, finish := m.beginScan(ctx)
+	defer finish()
+
 	started := time.Now()
 	m.appendLog(fmt.Sprintf("开始扫描上传目录：%s …", rootPath))
-	m.setScanProgress(&UploadScanProgress{
-		Active: true,
-		Action: "add",
-		Root:   rootPath,
-		Phase:  "discovering",
+	m.setScanProgress(gen, &UploadScanProgress{
+		Active:     true,
+		Action:     "add",
+		Root:       rootPath,
+		Phase:      "discovering",
+		TotalRoots: 1,
 	})
-	defer m.setScanProgress(nil)
 
-	snap, added, err := m.library.AddRootWithProgress(rootPath, m.makeScanProgressCallback("add", rootPath))
+	snap, added, err := m.library.AddRootWithContext(scanCtx, rootPath, m.makeScanProgressCallback(gen, "add", rootPath))
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
@@ -682,10 +849,7 @@ func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapsh
 	}
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
-		go func() {
-			m.syncAllPackages(m.ctx, snap)
-			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
-		}()
+		m.triggerBackgroundReconcile(snap)
 	}
 	return m.State(), nil
 }
@@ -714,28 +878,31 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 	return m.State(), nil
 }
 
-// RefreshLibrary 重新扫描所有已挂载的上传目录（仅核对云端状态，不自动上传）
+// RefreshLibrary 重新扫描所有已挂载的上传目录（按挂载盘各自单线程顺序扫描，仅核对云端状态，不自动上传）
 func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error) {
+	scanCtx, gen, finish := m.beginScan(ctx)
+	defer finish()
+
+	roots := m.library.Roots()
+	rootLabel := formatScanRootLabel(roots)
 	started := time.Now()
 	m.appendLog("开始刷新已挂载上传目录 …")
-	m.setScanProgress(&UploadScanProgress{
-		Active: true,
-		Action: "refresh",
-		Phase:  "discovering",
+	m.setScanProgress(gen, &UploadScanProgress{
+		Active:     true,
+		Action:     "refresh",
+		Root:       rootLabel,
+		Phase:      "discovering",
+		TotalRoots: len(roots),
 	})
-	defer m.setScanProgress(nil)
 
-	snap, err := m.library.ScanWithProgress(m.makeScanProgressCallback("refresh", ""))
+	snap, err := m.library.ScanWithContext(scanCtx, m.makeScanProgressCallback(gen, "refresh", rootLabel))
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
 	m.appendLog(fmt.Sprintf("已刷新 %d 个上传目录：共 %d 条数据（耗时 %s）", len(snap.Directories), len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
-		go func() {
-			m.syncAllPackages(m.ctx, snap)
-			_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
-		}()
+		m.triggerBackgroundReconcile(snap)
 	}
 	return m.State(), nil
 }
@@ -1067,18 +1234,29 @@ func (m *Manager) backgroundLoop() {
 		case <-wakeTicker.C:
 			m.wake()
 		case <-syncTicker.C:
+			// 扫描进行中或目录尚未就绪时跳过，避免把占位空目录上报给云端或叠加外接盘 IO
+			if m.scanActive.Load() {
+				continue
+			}
 			libSnap := m.library.Snapshot()
 			cSnap := m.cloud.Snapshot()
 			m.mu.Lock()
 			paused := m.paused
 			m.mu.Unlock()
-			if (libSnap.Root != "" || len(libSnap.Directories) > 0) && cSnap.LoggedIn && !cSnap.Locked && !paused {
+			if hasReadyDirectories(libSnap) && cSnap.LoggedIn && !cSnap.Locked && !paused {
+				syncKey := m.bgSyncStateKey(cSnap)
+				// 目录库版本与账号均未变化且未满兜底周期时跳过，避免每 15s 空闲反复随机读盘
+				if !m.shouldRunPeriodicBgSync(syncKey) {
+					continue
+				}
 				if m.bgSyncRunning.CompareAndSwap(false, true) {
 					m.bgWG.Go(func() {
 						defer m.bgSyncRunning.Store(false)
 						m.syncAllPackages(m.ctx, libSnap)
 						// 后台仅做只读状态对账与清单同步，不自动入队触发上传
-						_, _ = m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false})
+						if _, err := m.Reconcile(m.ctx, ReconcileOptions{Retry: false, Enqueue: false}); err == nil && m.ctx.Err() == nil {
+							m.recordBgSyncDone(syncKey)
+						}
 					})
 				}
 			}
@@ -2869,6 +3047,9 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 	var scanProg *UploadScanProgress
 	if m.scanProgress != nil {
 		cp := *m.scanProgress
+		if len(m.scanProgress.Disks) > 0 {
+			cp.Disks = append([]UploadDiskScanProgress(nil), m.scanProgress.Disks...)
+		}
 		scanProg = &cp
 	}
 	var partPlans []UploadPartPlan
