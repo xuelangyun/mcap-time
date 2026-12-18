@@ -75,6 +75,7 @@ type Manager struct {
 	hashCache   *HashCache
 	meter       *Meter
 	fileLimiter *DynamicLimiter
+	logBuf      *logBuffer
 	sse         *SSEHub
 
 	mu                   sync.Mutex
@@ -94,8 +95,6 @@ type Manager struct {
 	lastReconcile        *ReconcileResult
 	lastAuth             lastOSSAuthSummary
 	netWaitNotice        string
-	logs                 []string
-	logSeq               uint64
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
 	prehashRunning       atomic.Bool
@@ -180,7 +179,8 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		cancelled: make(map[string]bool),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
-	m.sse = newSSEHub(m.captureSnapshotForSSE)
+	m.logBuf = newLogBuffer(sseMaxLogHistory)
+	m.sse = newSSEHub(m.captureSnapshotForSSE, m.logBuf)
 
 	cloudCli, err := NewCloudClient(CloudClientOptions{
 		Store:             opts.Store,
@@ -543,23 +543,14 @@ func (m *Manager) Close() {
 
 func (m *Manager) appendLog(msg string) {
 	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)
-	m.mu.Lock()
-	m.logs = append(m.logs, line)
-	m.logSeq++
-	if len(m.logs) > sseMaxLogHistory {
-		m.logs = append([]string(nil), m.logs[len(m.logs)-sseMaxLogHistory:]...)
-	}
-	m.mu.Unlock()
-	m.sse.Notify()
+	m.logBuf.Append(line)
+	m.sse.NotifyLog()
 }
 
 // ClearLogs 清空内存中的实时上传日志
 func (m *Manager) ClearLogs() {
-	m.mu.Lock()
-	m.logs = nil
-	m.logSeq++
-	m.mu.Unlock()
-	m.sse.Notify()
+	m.logBuf.Clear()
+	m.sse.NotifyLog()
 }
 
 // Settings 返回当前生效的上传配置
@@ -3173,8 +3164,10 @@ func formatByteSize(n int64) string {
 
 // State 返回当前上传面板全量状态快照（含最近日志尾）
 func (m *Manager) State() LiveStateSnapshot {
-	snap, logs, _ := m.captureSnapshotForSSE()
-	snap.Logs = tailLines(logs, sseInitialLogLimit)
+	snap, _ := m.captureSnapshotForSSE()
+	logs, logSeq := m.logBuf.Tail(sseInitialLogLimit)
+	snap.Logs = logs
+	snap.LogSeq = logSeq
 	snap.LogsReset = true
 	return snap
 }
@@ -3217,7 +3210,7 @@ func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, l
 	}
 }
 
-func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
+func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	cSnap := m.cloud.Snapshot()
 	libSnap := m.library.Snapshot()
 	settings := m.Settings()
@@ -3262,8 +3255,6 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 			partPlans = append(partPlans, h.plan)
 		}
 	}
-	logsCopy := append([]string(nil), m.logs...)
-	logSeq := m.logSeq
 	m.mu.Unlock()
 
 	var sum UploadSummaryStats
@@ -3408,6 +3399,5 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 		Paused:       paused,
 		ScanProgress: scanProg,
 		Reconcile:    lastRec,
-		LogSeq:       logSeq,
-	}, logsCopy, activeCount > 0 || (scanProg != nil && scanProg.Active)
+	}, activeCount > 0 || (scanProg != nil && scanProg.Active)
 }

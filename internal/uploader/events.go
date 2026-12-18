@@ -13,11 +13,69 @@ const (
 	sseUpdateInterval    = 250 * time.Millisecond
 	sseMinNotifyInterval = 250 * time.Millisecond
 	sseHeartbeatInterval = 15 * time.Second
-	sseClientBuffer      = 8
+	sseClientBuffer      = 16
 	sseWriteTimeout      = 10 * time.Second
 	sseInitialLogLimit   = 250
 	sseMaxLogHistory     = 2000
 )
+
+type logEventPayload struct {
+	Seq   uint64   `json:"seq"`
+	Logs  []string `json:"logs,omitempty"`
+	Reset bool     `json:"reset,omitempty"`
+}
+
+// logBuffer 独立维护实时上传日志与单调序号，与 Manager 主锁和全量状态快照解耦。
+type logBuffer struct {
+	mu         sync.Mutex
+	lines      []string
+	seq        uint64
+	maxHistory int
+}
+
+func newLogBuffer(maxHistory int) *logBuffer {
+	if maxHistory <= 0 {
+		maxHistory = sseMaxLogHistory
+	}
+	return &logBuffer{maxHistory: maxHistory}
+}
+
+func (b *logBuffer) Append(line string) uint64 {
+	b.mu.Lock()
+	b.lines = append(b.lines, line)
+	b.seq++
+	if len(b.lines) > b.maxHistory {
+		b.lines = append([]string(nil), b.lines[len(b.lines)-b.maxHistory:]...)
+	}
+	seq := b.seq
+	b.mu.Unlock()
+	return seq
+}
+
+func (b *logBuffer) Clear() uint64 {
+	b.mu.Lock()
+	b.lines = nil
+	b.seq++
+	seq := b.seq
+	b.mu.Unlock()
+	return seq
+}
+
+func (b *logBuffer) Tail(limit int) ([]string, uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return tailLines(b.lines, limit), b.seq
+}
+
+func (b *logBuffer) DeltaSince(prevSeq uint64, limit int) ([]string, uint64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if prevSeq == b.seq {
+		return nil, b.seq, false
+	}
+	delta, reset := computeLogDelta(prevSeq, b.seq, b.lines, limit)
+	return delta, b.seq, reset
+}
 
 type sseClient struct {
 	events chan []byte
@@ -25,20 +83,24 @@ type sseClient struct {
 	logSeq uint64
 }
 
-// SSEHub 管理上传页的实时状态推送通道，仅在存在活跃任务及客户端时启用高频推送
+// SSEHub 管理上传页的实时状态推送通道，状态与日志分事件推送，仅在存在活跃任务及客户端时启用高频推送
 type SSEHub struct {
-	mu       sync.Mutex
-	once     sync.Once
-	notify   chan struct{}
-	clients  map[*sseClient]struct{}
-	snapshot func() (LiveStateSnapshot, []string, bool)
+	mu        sync.Mutex
+	once      sync.Once
+	notify    chan struct{}
+	logNotify chan struct{}
+	clients   map[*sseClient]struct{}
+	snapshot  func() (LiveStateSnapshot, bool)
+	logBuf    *logBuffer
 }
 
-func newSSEHub(snapshotFn func() (LiveStateSnapshot, []string, bool)) *SSEHub {
+func newSSEHub(snapshotFn func() (LiveStateSnapshot, bool), logBuf *logBuffer) *SSEHub {
 	return &SSEHub{
-		notify:   make(chan struct{}, 1),
-		clients:  make(map[*sseClient]struct{}),
-		snapshot: snapshotFn,
+		notify:    make(chan struct{}, 1),
+		logNotify: make(chan struct{}, 1),
+		clients:   make(map[*sseClient]struct{}),
+		snapshot:  snapshotFn,
+		logBuf:    logBuf,
 	}
 }
 
@@ -49,6 +111,17 @@ func (h *SSEHub) Notify() {
 	}
 	select {
 	case h.notify <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyLog 触发一次独立日志增量推送（不重算、不序列化全量状态快照）
+func (h *SSEHub) NotifyLog() {
+	if h == nil || h.logNotify == nil {
+		return
+	}
+	select {
+	case h.logNotify <- struct{}{}:
 	default:
 	}
 }
@@ -73,58 +146,73 @@ func tailLines(lines []string, max int) []string {
 	return append([]string(nil), lines[len(lines)-max:]...)
 }
 
-func computeLogDelta(prevSeq, curSeq uint64, allLogs []string) ([]string, bool) {
+func computeLogDelta(prevSeq, curSeq uint64, allLogs []string, limit int) ([]string, bool) {
+	if limit <= 0 {
+		limit = sseInitialLogLimit
+	}
 	retained := uint64(len(allLogs))
 	if curSeq < retained || prevSeq > curSeq {
-		return tailLines(allLogs, sseInitialLogLimit), true
+		return tailLines(allLogs, limit), true
 	}
 	firstSeq := curSeq - retained
 	if prevSeq < firstSeq {
-		return tailLines(allLogs, sseInitialLogLimit), true
+		return tailLines(allLogs, limit), true
 	}
 	start := int(prevSeq - firstSeq)
 	return append([]string(nil), allLogs[start:]...), false
 }
 
-func encodeSSEFrame(snap LiveStateSnapshot, bodyWithoutLogs []byte, logs []string, reset bool) ([]byte, error) {
-	if !reset && len(logs) == 0 {
-		frame := make([]byte, 0, len(bodyWithoutLogs)+32)
-		frame = append(frame, "event: state\ndata: "...)
-		frame = append(frame, bodyWithoutLogs...)
-		frame = append(frame, '\n', '\n')
-		return frame, nil
-	}
-	snap.Logs = logs
-	snap.LogsReset = reset
-	raw, err := json.Marshal(snap)
+func encodeStateFrame(bodyWithoutLogs []byte) []byte {
+	frame := make([]byte, 0, len(bodyWithoutLogs)+32)
+	frame = append(frame, "event: state\ndata: "...)
+	frame = append(frame, bodyWithoutLogs...)
+	frame = append(frame, '\n', '\n')
+	return frame
+}
+
+func encodeLogFrame(seq uint64, logs []string, reset bool) ([]byte, error) {
+	raw, err := json.Marshal(logEventPayload{
+		Seq:   seq,
+		Logs:  logs,
+		Reset: reset,
+	})
 	if err != nil {
 		return nil, err
 	}
 	frame := make([]byte, 0, len(raw)+32)
-	frame = append(frame, "event: state\ndata: "...)
+	frame = append(frame, "event: log\ndata: "...)
 	frame = append(frame, raw...)
 	frame = append(frame, '\n', '\n')
 	return frame, nil
 }
 
 func (h *SSEHub) subscribe(ctx context.Context) (<-chan []byte, func(), error) {
-	snap, allLogs, _ := h.snapshot()
+	snap, _ := h.snapshot()
 	snap.Logs = nil
 	snap.LogsReset = false
+	snap.LogSeq = 0
 	baseBody, err := json.Marshal(snap)
 	if err != nil {
 		return nil, nil, err
 	}
-	initialFrame, err := encodeSSEFrame(snap, baseBody, tailLines(allLogs, sseInitialLogLimit), true)
+	initialStateFrame := encodeStateFrame(baseBody)
+
+	var initLogs []string
+	var initSeq uint64
+	if h.logBuf != nil {
+		initLogs, initSeq = h.logBuf.Tail(sseInitialLogLimit)
+	}
+	initialLogFrame, err := encodeLogFrame(initSeq, initLogs, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	cli := &sseClient{
 		events: make(chan []byte, sseClientBuffer),
 		body:   baseBody,
-		logSeq: snap.LogSeq,
+		logSeq: initSeq,
 	}
-	cli.events <- initialFrame
+	cli.events <- initialStateFrame
+	cli.events <- initialLogFrame
 
 	h.mu.Lock()
 	h.clients[cli] = struct{}{}
@@ -148,56 +236,96 @@ func (h *SSEHub) flush() bool {
 	h.mu.Lock()
 	n := len(h.clients)
 	type cursor struct {
-		cli    *sseClient
-		body   []byte
-		logSeq uint64
+		cli  *sseClient
+		body []byte
 	}
 	cursors := make([]cursor, 0, n)
 	for c := range h.clients {
-		cursors = append(cursors, cursor{cli: c, body: c.body, logSeq: c.logSeq})
+		cursors = append(cursors, cursor{cli: c, body: c.body})
 	}
 	h.mu.Unlock()
 
-	snap, allLogs, active := h.snapshot()
+	snap, active := h.snapshot()
 	if len(cursors) == 0 {
 		return active
 	}
 	snap.Logs = nil
 	snap.LogsReset = false
+	snap.LogSeq = 0
 	baseBody, err := json.Marshal(snap)
 	if err != nil {
 		return active
 	}
 
 	var sharedFrame []byte
+	var targets []*sseClient
+	for _, cur := range cursors {
+		if bytes.Equal(cur.body, baseBody) {
+			continue
+		}
+		if sharedFrame == nil {
+			sharedFrame = encodeStateFrame(baseBody)
+		}
+		targets = append(targets, cur.cli)
+	}
+	if len(targets) == 0 {
+		return active
+	}
+
+	h.mu.Lock()
+	for _, cli := range targets {
+		if _, exists := h.clients[cli]; !exists {
+			continue
+		}
+		select {
+		case cli.events <- sharedFrame:
+			cli.body = baseBody
+		default:
+			delete(h.clients, cli)
+			close(cli.events)
+		}
+	}
+	h.mu.Unlock()
+	return active
+}
+
+func (h *SSEHub) flushLogs() {
+	if h.logBuf == nil {
+		return
+	}
+	h.mu.Lock()
+	type logCursor struct {
+		cli    *sseClient
+		logSeq uint64
+	}
+	cursors := make([]logCursor, 0, len(h.clients))
+	for c := range h.clients {
+		cursors = append(cursors, logCursor{cli: c, logSeq: c.logSeq})
+	}
+	h.mu.Unlock()
+	if len(cursors) == 0 {
+		return
+	}
+
 	type delivery struct {
 		cli   *sseClient
 		frame []byte
+		seq   uint64
 	}
 	var out []delivery
-
 	for _, cur := range cursors {
-		delta, reset := computeLogDelta(cur.logSeq, snap.LogSeq, allLogs)
-		bodyChanged := !bytes.Equal(cur.body, baseBody)
-		if !bodyChanged && !reset && len(delta) == 0 {
+		delta, curSeq, reset := h.logBuf.DeltaSince(cur.logSeq, sseInitialLogLimit)
+		if !reset && len(delta) == 0 {
 			continue
 		}
-		var frame []byte
-		if !reset && len(delta) == 0 {
-			if sharedFrame == nil {
-				sharedFrame, err = encodeSSEFrame(snap, baseBody, nil, false)
-				if err != nil {
-					continue
-				}
-			}
-			frame = sharedFrame
-		} else {
-			frame, err = encodeSSEFrame(snap, baseBody, delta, reset)
-			if err != nil {
-				continue
-			}
+		frame, err := encodeLogFrame(curSeq, delta, reset)
+		if err != nil {
+			continue
 		}
-		out = append(out, delivery{cli: cur.cli, frame: frame})
+		out = append(out, delivery{cli: cur.cli, frame: frame, seq: curSeq})
+	}
+	if len(out) == 0 {
+		return
 	}
 
 	h.mu.Lock()
@@ -207,15 +335,13 @@ func (h *SSEHub) flush() bool {
 		}
 		select {
 		case d.cli.events <- d.frame:
-			d.cli.body = baseBody
-			d.cli.logSeq = snap.LogSeq
+			d.cli.logSeq = d.seq
 		default:
 			delete(h.clients, d.cli)
 			close(d.cli.events)
 		}
 	}
 	h.mu.Unlock()
-	return active
 }
 
 func (h *SSEHub) run(ctx context.Context) {
@@ -255,7 +381,7 @@ func (h *SSEHub) run(ctx context.Context) {
 		syncTicker(active)
 	}
 
-	_, _, initActive := h.snapshot()
+	_, initActive := h.snapshot()
 	syncTicker(initActive)
 
 	for {
@@ -276,6 +402,8 @@ func (h *SSEHub) run(ctx context.Context) {
 			doFlush()
 		case <-coalesceCh:
 			doFlush()
+		case <-h.logNotify:
+			h.flushLogs()
 		case <-h.notify:
 			elapsed := time.Since(lastPush)
 			if elapsed >= sseMinNotifyInterval {

@@ -3085,6 +3085,7 @@ dialog::backdrop {
   padding: 0.24rem 0.52rem;
   height: 86px;
   overflow: auto;
+  contain: strict;
   border: 1px solid #1e293b;
   border-radius: 6px;
   background: #0f172a;
@@ -3093,6 +3094,10 @@ dialog::backdrop {
   line-height: 1.32;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.upload-log-line {
+  min-height: 1.32em;
 }
 
 /* 数据列表工具栏与筛选 */

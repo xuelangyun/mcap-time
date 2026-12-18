@@ -261,7 +261,6 @@ export const el = {
   upCountOther: document.getElementById("upCountOther"),
   uploadKeywordInput: document.getElementById("uploadKeywordInput"),
   uploadTableContainer: document.getElementById("uploadTableContainer"),
-  uploadLogDetails: document.getElementById("uploadLogDetails"),
   uploadLogCount: document.getElementById("uploadLogCount"),
   uploadCopyLogBtn: document.getElementById("uploadCopyLogBtn"),
   uploadClearLogBtn: document.getElementById("uploadClearLogBtn"),

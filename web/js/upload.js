@@ -1,8 +1,8 @@
 import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
+import { createUploadLogPanel } from "./upload-log.js";
 
 const PUBLIC_ENDPOINT = "oss-cn-beijing.aliyuncs.com";
 const INTERNAL_ENDPOINT = "oss-cn-beijing-internal.aliyuncs.com";
-const MAX_LOG_LINES = 500;
 
 const UPLOAD_STATUS_LABELS = {
   queued: "排队中",
@@ -22,7 +22,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let bound = false;
   let registerMode = false;
   let liveState = null;
-  let logLines = [];
   let filterMode = "all";
   let keyword = "";
   let eventSource = null;
@@ -34,10 +33,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let rootsListKeyCache = "__init__";
   let progressBoxEl = null;
   let pendingSnapshotRender = false;
-  let pendingLogRender = false;
   let rowCache = new Map();
   let renderedOrder = [];
   let scanningRoots = false;
+
+  const logPanel = createUploadLogPanel({
+    boxEl: el.uploadLogBox,
+    countEl: el.uploadLogCount,
+    copyBtn: el.uploadCopyLogBtn,
+    clearBtn: el.uploadClearLogBtn,
+    onClear: () => apiJSON("/api/upload/logs/clear", "POST", {}),
+    onNotice: (msg) => showNotice(msg),
+    maxLines: 300
+  });
   let fetchingOssCred = false;
 
   function setOssDialogStatus(msg, isError = false) {
@@ -446,34 +454,11 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     });
 
-    el.uploadClearLogBtn.addEventListener("click", async (evt) => {
-      evt.preventDefault();
-      evt.stopPropagation();
-      await apiJSON("/api/upload/logs/clear", "POST", {}).catch(() => {});
-      logLines = [];
-      renderLogs();
-    });
-
-    el.uploadCopyLogBtn.addEventListener("click", async (evt) => {
-      evt.preventDefault();
-      evt.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(logLines.join("\n"));
-        showNotice("已复制全部上传日志");
-      } catch (_) {
-        showNotice("当前浏览器不支持剪贴板写入");
-      }
-    });
-
-    el.uploadLogDetails?.addEventListener("toggle", () => {
-      if (el.uploadLogDetails.open) {
-        renderLogs(true);
-      }
-    });
+    logPanel.bind();
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && liveState) {
-        if (pendingSnapshotRender) {
+      if (!document.hidden) {
+        if (liveState && pendingSnapshotRender) {
           pendingSnapshotRender = false;
           renderCloudBar(liveState);
           renderProgressAndKPIs(liveState);
@@ -482,14 +467,14 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           }
           scheduleRender();
         }
-        if (pendingLogRender) {
-          pendingLogRender = false;
-          renderLogs();
-        }
+        logPanel.flushIfVisible();
       }
     });
 
-    window.addEventListener("beforeunload", closeEvents);
+    window.addEventListener("beforeunload", () => {
+      logPanel.destroy();
+      closeEvents();
+    });
   }
 
   function syncAuthFormMode() {
@@ -539,6 +524,14 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         // 忽略无效帧
       }
     });
+    eventSource.addEventListener("log", (evt) => {
+      try {
+        const payload = JSON.parse(evt.data);
+        logPanel.applyEvent(payload);
+      } catch (_) {
+        // 忽略无效日志帧
+      }
+    });
     eventSource.onerror = () => {
       closeEvents();
       if (!reconnectTimer) {
@@ -564,16 +557,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function applySnapshot(snap) {
     if (!snap) return;
     liveState = snap;
-    let logsChanged = false;
-    if (snap.logsReset) {
-      logLines = Array.isArray(snap.logs) ? [...snap.logs] : [];
-      logsChanged = true;
-    } else if (Array.isArray(snap.logs) && snap.logs.length > 0) {
-      logLines.push(...snap.logs);
-      if (logLines.length > MAX_LOG_LINES) {
-        logLines = logLines.slice(logLines.length - MAX_LOG_LINES);
-      }
-      logsChanged = true;
+    if (snap.logsReset || (Array.isArray(snap.logs) && snap.logs.length > 0)) {
+      logPanel.applyEvent({
+        seq: snap.logSeq || 0,
+        logs: snap.logs || [],
+        reset: Boolean(snap.logsReset)
+      });
     }
 
     const activeTotal = (snap.summary?.activeCount || 0) + (snap.summary?.queuedCount || 0);
@@ -583,19 +572,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     if (document.hidden) {
       pendingSnapshotRender = true;
-      if (logsChanged) {
-        pendingLogRender = true;
-      }
       return;
     }
 
     pendingSnapshotRender = false;
     renderCloudBar(snap);
     renderProgressAndKPIs(snap);
-    if (logsChanged || pendingLogRender) {
-      pendingLogRender = false;
-      renderLogs();
-    }
     if (el.uploadOssConfigDialog.open) {
       renderOssConfigDialog(snap);
     }
@@ -1058,19 +1040,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const cloudSec = c.statistics?.totalPassDurationSeconds ?? c.session?.totalPassDurationSeconds ?? 0;
     el.upKpiCloudDuration.textContent = formatSecHMS(cloudSec);
     el.upKpiCloudSub.textContent = c.session ? `${c.session.username} 累计合格` : "登录后同步";
-  }
-
-  function renderLogs(force = false) {
-    el.uploadLogCount.textContent = String(logLines.length);
-    if (!force && el.uploadLogDetails && !el.uploadLogDetails.open) {
-      return;
-    }
-    const box = el.uploadLogBox;
-    const atBottom = force || box.scrollHeight - box.scrollTop - box.clientHeight < 28;
-    box.textContent = logLines.join("\n");
-    if (atBottom) {
-      box.scrollTop = box.scrollHeight;
-    }
   }
 
   function scheduleRender() {
