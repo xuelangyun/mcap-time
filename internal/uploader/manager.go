@@ -99,6 +99,9 @@ type Manager struct {
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
 	prehashRunning       atomic.Bool
+	diskHashMu           sync.Mutex
+	diskHashGates        map[string]chan struct{}
+	activeHashWaiters    atomic.Int32
 	bgSyncRunning        atomic.Bool
 	bgSyncMu             sync.Mutex
 	lastBgSyncKey        string
@@ -1230,11 +1233,68 @@ func (m *Manager) triggerPrehash() {
 	})
 }
 
+func (m *Manager) diskHashGateFor(dir string) chan struct{} {
+	diskKey, _ := resolveDiskIdentity(dir)
+	if diskKey == "" {
+		diskKey = "__default__"
+	}
+	m.diskHashMu.Lock()
+	defer m.diskHashMu.Unlock()
+	if m.diskHashGates == nil {
+		m.diskHashGates = make(map[string]chan struct{}, 4)
+	}
+	ch, ok := m.diskHashGates[diskKey]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		m.diskHashGates[diskKey] = ch
+	}
+	return ch
+}
+
+func (m *Manager) acquireDiskHashGate(dir string) hashGateAcquireFunc {
+	ch := m.diskHashGateFor(dir)
+	return func(ctx context.Context) (func(), error) {
+		if ctx == nil {
+			ch <- struct{}{}
+			return func() { <-ch }, nil
+		}
+		select {
+		case ch <- struct{}{}:
+			return func() { <-ch }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// waitForActiveHashing 让后台预计算主动礼让正在「校验/授权中」的活跃任务，避免抢占同一块外接 SSD 的读带宽。
+func (m *Manager) waitForActiveHashing(ctx context.Context) bool {
+	for m.activeHashWaiters.Load() > 0 {
+		m.mu.Lock()
+		paused := m.paused
+		m.mu.Unlock()
+		if paused {
+			return false
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	return ctx.Err() == nil
+}
+
 // runPrehashLoop 在后台单线程顺序预计算队列中下一批待传条目的文件 SHA-256 写入 hashCache，
 // 让任务切换时 CreateManifest 直接命中缓存，同时避免并发读盘争抢外接 SSD。
 func (m *Manager) runPrehashLoop() {
 	warmed := make(map[string]struct{}, 16)
 	for {
+		if !m.waitForActiveHashing(m.ctx) {
+			return
+		}
 		if m.ctx.Err() != nil {
 			return
 		}
@@ -1335,7 +1395,10 @@ func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) bo
 			if !typ.IsRegular() || isExcludedUploadMcap(name) {
 				continue
 			}
-			if _, err := ComputeFileSHA256(ctx, fullPath, m.hashCache); err != nil {
+			if !m.waitForActiveHashing(ctx) {
+				return false
+			}
+			if _, err := computeFileSHA256WithGate(ctx, fullPath, m.hashCache, m.acquireDiskHashGate(directory)); err != nil {
 				if ctx.Err() != nil {
 					return false
 				}
@@ -2065,7 +2128,9 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	if err := m.cloud.AssertReviewSynced(row.ID); err != nil {
 		return err
 	}
-	diskManifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
+	m.activeHashWaiters.Add(1)
+	diskManifest, err := createManifestWithGate(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
+	m.activeHashWaiters.Add(-1)
 	if err != nil {
 		return err
 	}

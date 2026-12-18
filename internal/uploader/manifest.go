@@ -373,8 +373,14 @@ func fileIdentityString(info os.FileInfo) string {
 	return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
 }
 
+type hashGateAcquireFunc func(context.Context) (func(), error)
+
 // ComputeFileSHA256 计算文件 SHA-256 并在读写前后校验证明文件未被修改
 func ComputeFileSHA256(ctx context.Context, filePath string, cache *HashCache) (string, error) {
+	return computeFileSHA256WithGate(ctx, filePath, cache, nil)
+}
+
+func computeFileSHA256WithGate(ctx context.Context, filePath string, cache *HashCache, acquire hashGateAcquireFunc) (string, error) {
 	before, err := os.Lstat(filePath)
 	if err != nil {
 		return "", err
@@ -385,6 +391,17 @@ func ComputeFileSHA256(ctx context.Context, filePath string, cache *HashCache) (
 	identity := fileIdentityString(before)
 	if cached, ok := cache.get(filePath, identity); ok {
 		return cached, nil
+	}
+
+	if acquire != nil {
+		release, err := acquire(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		if cached, ok := cache.get(filePath, identity); ok {
+			return cached, nil
+		}
 	}
 
 	f, err := os.Open(filePath)
@@ -458,6 +475,10 @@ func isIgnoredUploadEntry(name string) bool {
 
 // CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单（仅保留 *FIN.mcap，排除其他 .mcap 文件）
 func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]ManifestEntry, error) {
+	return createManifestWithGate(ctx, directory, cache, nil)
+}
+
+func createManifestWithGate(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, error) {
 	type pendingFile struct {
 		rel  string
 		full string
@@ -531,6 +552,9 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 	result := make([]ManifestEntry, len(pending))
 	if len(pending) > 0 {
 		workers := min(len(pending), 4)
+		if acquire != nil {
+			workers = 1
+		}
 		jobs := make(chan int, len(pending))
 		for i := range pending {
 			jobs <- i
@@ -550,7 +574,7 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 						return
 					}
 					item := pending[idx]
-					sum, err := ComputeFileSHA256(ctx, item.full, cache)
+					sum, err := computeFileSHA256WithGate(ctx, item.full, cache, acquire)
 					if err != nil {
 						errMu.Lock()
 						if firstErr == nil {
