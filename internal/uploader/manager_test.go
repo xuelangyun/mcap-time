@@ -1161,3 +1161,93 @@ func TestCloudRefreshNotSkippedAfterSetAPIURLAndLogin(t *testing.T) {
 		t.Fatalf("旧 Refresh 退出后污染了新会话状态: loggedIn=%v locked=%v reason=%q", snapAfter.LoggedIn, snapAfter.Locked, snapAfter.LockReason)
 	}
 }
+
+func TestManagerSummaryTotalETAAndBatchProgress(t *testing.T) {
+	mgr, err := NewManager(ManagerOptions{
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// 构造 3 条合格未上传数据：ep1 正在传（FIN 10MB，完整包 15MB，已传 5MB），ep2 在排队（FIN 10MB），ep3 未入队（FIN 100MB）
+	mgr.library.mu.Lock()
+	mgr.library.roots = []*uploadRootState{{
+		path:      "/mock",
+		diskKey:   "mock",
+		diskLabel: "mock",
+		episodes: map[string]EpisodeRow{
+			"T1/ep1": {ID: "T1/ep1", Root: "/mock", Task: "T1", UUID: "ep1", Status: "pass", Size: 10 * 1024 * 1024},
+			"T1/ep2": {ID: "T1/ep2", Root: "/mock", Task: "T1", UUID: "ep2", Status: "pass", Size: 10 * 1024 * 1024},
+			"T1/ep3": {ID: "T1/ep3", Root: "/mock", Task: "T1", UUID: "ep3", Status: "pass", Size: 100 * 1024 * 1024},
+		},
+		orderedIDs: []string{"T1/ep1", "T1/ep2", "T1/ep3"},
+	}}
+	mgr.library.rebuildLocked()
+	mgr.library.mu.Unlock()
+
+	mgr.cloud.UpdateUploadState("T1/ep1", func(st *UploadTaskState) {
+		st.Status = "uploading"
+		st.TotalBytes = 15 * 1024 * 1024
+		st.TransferredBytes = 5 * 1024 * 1024
+	}, false)
+
+	// 模拟已有一条 10MB 数据在本批次完成，ep1 在 active，ep2 在 queue，ep3 未入队
+	mgr.mu.Lock()
+	mgr.batchDoneBytes = 10 * 1024 * 1024
+	mgr.active["T1/ep1"] = &activeTaskHandle{cancel: func() {}, done: make(chan struct{})}
+	mgr.queue["T1/ep2"] = EpisodeRow{ID: "T1/ep2", Size: 10 * 1024 * 1024}
+	mgr.mu.Unlock()
+
+	// 注入 30s 平滑速率：5 MiB/s（10 MiB / 2s）
+	now := nowFloatSec()
+	mgr.etaMeter.mu.Lock()
+	mgr.etaMeter.total = 10 * 1024 * 1024
+	mgr.etaMeter.q = []meterPoint{
+		{t: now - 2.0, total: 0},
+		{t: now, total: 10 * 1024 * 1024},
+	}
+	mgr.etaMeter.mu.Unlock()
+
+	st := mgr.State()
+	// 体积系数 = 15/10 = 1.5 -> ep2 估算 15 MiB；当前批次在途总额 = 15 + 15 = 30 MiB，已传 = 5 MiB，剩余 = 25 MiB（不含未入队的 ep3 100 MiB）
+	wantRemaining := int64(25 * 1024 * 1024)
+	wantTotal := int64(40 * 1024 * 1024)       // batchDone 10 + inFlight 30
+	wantTransferred := int64(15 * 1024 * 1024) // batchDone 10 + inFlightDone 5
+	if st.Summary.RemainingBytes != wantRemaining || st.Summary.TotalBatchBytes != wantTotal || st.Summary.TransferredBytes != wantTransferred {
+		t.Fatalf("批次字节统计异常: remaining=%d(want %d) total=%d(want %d) transferred=%d(want %d)",
+			st.Summary.RemainingBytes, wantRemaining, st.Summary.TotalBatchBytes, wantTotal, st.Summary.TransferredBytes, wantTransferred)
+	}
+	// 25 MiB / 5 MiB/s ≈ 5s
+	if st.Summary.ETASeconds < 4.5 || st.Summary.ETASeconds > 5.6 {
+		t.Fatalf("总剩余时间估算异常: got=%.2fs, want ~5s", st.Summary.ETASeconds)
+	}
+	if st.Summary.ETAFinishUnixMs <= time.Now().UnixMilli() {
+		t.Fatalf("预计完成时间戳应晚于当前时间: %d", st.Summary.ETAFinishUnixMs)
+	}
+
+	// 暂停或断网等待时应清空 ETA，避免误导
+	mgr.mu.Lock()
+	mgr.paused = true
+	mgr.mu.Unlock()
+	pausedSt := mgr.State()
+	if pausedSt.Summary.ETASeconds != 0 || pausedSt.Summary.ETAFinishUnixMs != 0 {
+		t.Fatalf("暂停状态下不应返回 ETA: sec=%.2f finish=%d", pausedSt.Summary.ETASeconds, pausedSt.Summary.ETAFinishUnixMs)
+	}
+
+	mgr.mu.Lock()
+	mgr.paused = false
+	mgr.netWaitNotice = "网络中断，等待恢复"
+	mgr.mu.Unlock()
+	waitSt := mgr.State()
+	if waitSt.Summary.ETASeconds != 0 || waitSt.Summary.ETAFinishUnixMs != 0 {
+		t.Fatalf("断网等待状态下不应返回 ETA: sec=%.2f finish=%d", waitSt.Summary.ETASeconds, waitSt.Summary.ETAFinishUnixMs)
+	}
+
+	// 清理测试中手工注入的 active 句柄，避免 defer mgr.Close() 等待
+	mgr.mu.Lock()
+	delete(mgr.active, "T1/ep1")
+	delete(mgr.queue, "T1/ep2")
+	mgr.mu.Unlock()
+}

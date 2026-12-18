@@ -255,9 +255,11 @@ type UploadSummaryStats struct {
 	LiveProgress            float64 `json:"liveProgress"`            // 实时传输总进度（0..1）
 	TransferredBytes        int64   `json:"transferredBytes"`        // 当前批次已传输字节（含正在传和已完成）
 	TotalBatchBytes         int64   `json:"totalBatchBytes"`         // 当前批次估算总字节
+	RemainingBytes          int64   `json:"remainingBytes"`          // 当前待上传剩余总字节
 	SpeedBytesPerSecond     float64 `json:"speedBytesPerSecond"`     // 全局实测上传速率（B/s）
 	SpeedMbps               float64 `json:"speedMbps"`               // 全局实测上传速率（Mbps）
-	ETASeconds              float64 `json:"etaSeconds"`              // 预估剩余秒数（<=0 表示未知）
+	ETASeconds              float64 `json:"etaSeconds"`              // 预估总剩余秒数（<=0 表示未知）
+	ETAFinishUnixMs         int64   `json:"etaFinishUnixMs,omitempty"` // 预估全部完成时间戳（Unix 毫秒，<=0 表示未知）
 	PartSummary             string  `json:"partSummary"`             // 活跃分片参数摘要
 	NetworkWaitNotice       string  `json:"networkWaitNotice"`       // 断网等待恢复提示
 }

@@ -89,7 +89,7 @@ type meterPoint struct {
 	total int64
 }
 
-// Meter 按 5 秒滑动窗口计算真实网络发送吞吐（字节/秒）
+// Meter 按指定滑动窗口计算真实网络发送吞吐（字节/秒）
 type Meter struct {
 	mu    sync.Mutex
 	win   float64
@@ -97,13 +97,32 @@ type Meter struct {
 	total int64
 }
 
-// NewMeter 创建 5 秒滑动窗口速率计量器
+// NewMeter 创建 5 秒滑动窗口速率计量器（用于实时速率展示）
 func NewMeter() *Meter {
-	return &Meter{win: 5.0}
+	return NewMeterWithWindow(5.0)
+}
+
+// NewMeterWithWindow 创建自定义窗口秒数的滑动速率计量器（如 30 秒平滑窗用于总剩余时间估算）
+func NewMeterWithWindow(winSec float64) *Meter {
+	if winSec <= 0 {
+		winSec = 5.0
+	}
+	return &Meter{win: winSec}
 }
 
 func nowFloatSec() float64 {
 	return float64(time.Now().UnixNano()) / 1e9
+}
+
+// Reset 清空滑动采样队列与累计字节（新批次开始或暂停时调用，避免沿用历史速率）
+func (m *Meter) Reset() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.q = nil
+	m.total = 0
+	m.mu.Unlock()
 }
 
 // Add 累加实际网络发送字节数
@@ -113,8 +132,20 @@ func (m *Meter) Add(n int64) {
 	}
 	now := nowFloatSec()
 	m.mu.Lock()
+	prevTotal := m.total
 	m.total += n
-	m.q = append(m.q, meterPoint{t: now, total: m.total})
+	if len(m.q) == 0 {
+		// 首次采样记录基线与当前值，避免首块流量在计算差值时被忽略
+		m.q = append(m.q,
+			meterPoint{t: now, total: prevTotal},
+			meterPoint{t: now, total: m.total},
+		)
+	} else if len(m.q) >= 2 && now-m.q[len(m.q)-1].t < 0.1 {
+		// 高频分片回调原地合并，控制长窗口切片长度
+		m.q[len(m.q)-1] = meterPoint{t: now, total: m.total}
+	} else {
+		m.q = append(m.q, meterPoint{t: now, total: m.total})
+	}
 	for len(m.q) > 2 && now-m.q[0].t > m.win*2 {
 		m.q = m.q[1:]
 	}
@@ -131,7 +162,7 @@ func (m *Meter) Total() int64 {
 	return m.total
 }
 
-// Speed 返回最近 5 秒窗口内的平均吞吐（B/s）
+// Speed 返回最近窗口内的平均吞吐（B/s）
 func (m *Meter) Speed() float64 {
 	if m == nil {
 		return 0
@@ -139,10 +170,18 @@ func (m *Meter) Speed() float64 {
 	now := nowFloatSec()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.q) == 0 {
+		return 0
+	}
+	// 超过整个窗口没有任何字节推进视为停滞，速率归零
+	if now-m.q[len(m.q)-1].t > m.win {
+		m.q = m.q[len(m.q)-1:]
+		return 0
+	}
 	for len(m.q) > 1 && now-m.q[0].t > m.win {
 		m.q = m.q[1:]
 	}
-	if len(m.q) == 0 || now-m.q[0].t < 0.3 {
+	if len(m.q) < 2 || now-m.q[0].t < 0.3 {
 		return 0
 	}
 	dt := now - m.q[0].t

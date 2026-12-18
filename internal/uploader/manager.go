@@ -74,6 +74,7 @@ type Manager struct {
 	library     *UploadLibrary
 	hashCache   *HashCache
 	meter       *Meter
+	etaMeter    *Meter
 	fileLimiter *DynamicLimiter
 	sse         *SSEHub
 
@@ -82,6 +83,7 @@ type Manager struct {
 	queue                map[string]EpisodeRow
 	active               map[string]*activeTaskHandle
 	cancelled            map[string]bool
+	batchDoneBytes       int64
 	paused               bool
 	reconciling          bool
 	scanProgress         *UploadScanProgress
@@ -170,6 +172,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		library:   NewUploadLibraryWithStore(opts.Store),
 		hashCache: NewHashCache(2048),
 		meter:     NewMeter(),
+		etaMeter:  NewMeterWithWindow(30.0),
 		queue:     make(map[string]EpisodeRow),
 		active:    make(map[string]*activeTaskHandle),
 		cancelled: make(map[string]bool),
@@ -636,8 +639,11 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	}
 	m.mu.Lock()
 	m.queue = make(map[string]EpisodeRow)
+	m.batchDoneBytes = 0
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
+	m.meter.Reset()
+	m.etaMeter.Reset()
 	clearLastOSSAuthWithStore(m.store, m.stateDir, currentUserID)
 	if err := m.cloud.Logout(ctx); err != nil {
 		return LiveStateSnapshot{}, err
@@ -813,6 +819,11 @@ func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnaps
 		return LiveStateSnapshot{}, err
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	m.mu.Lock()
+	if len(m.active) == 0 && len(m.queue) == 0 {
+		m.batchDoneBytes = 0
+	}
+	m.mu.Unlock()
 	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，耗时 %s，已就绪待手动上传）", snap.Root, len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
@@ -913,6 +924,8 @@ func (m *Manager) PauseAll() LiveStateSnapshot {
 	m.paused = true
 	m.mu.Unlock()
 	m.stopActiveTasks()
+	m.meter.Reset()
+	m.etaMeter.Reset()
 	m.appendLog("已暂停全部上传任务（已保留续传断点）")
 	m.sse.Notify()
 	return m.State()
@@ -1069,8 +1082,16 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 			return false, nil
 		}
 	}
+	startingFreshBatch := len(m.active) == 0 && len(m.queue) == 0
+	if startingFreshBatch {
+		m.batchDoneBytes = 0
+	}
 	m.queue[row.ID] = row
 	m.mu.Unlock()
+	if startingFreshBatch {
+		m.meter.Reset()
+		m.etaMeter.Reset()
+	}
 
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 		st.UUID = row.UUID
@@ -2015,6 +2036,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 			if traffic && delta > 0 {
 				pkgMeter.Add(delta)
 				m.meter.Add(delta)
+				m.etaMeter.Add(delta)
 			}
 			if shouldEmit {
 				prog := 0.0
@@ -2268,6 +2290,11 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	if err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, completedAt)
 		return err
+	}
+	if totalBytes > 0 {
+		m.mu.Lock()
+		m.batchDoneBytes += totalBytes
+		m.mu.Unlock()
 	}
 	m.persistUploadRecord(row, authResp, diskManifest, metaBundle, receipt, "completed", "", totalBytes, startedAt, completedAt)
 	m.notifyActualUploadCompleted(row, authResp, diskManifest, metaBundle, receipt, completedAt)
@@ -3036,6 +3063,15 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 	m.mu.Lock()
 	activeCount := len(m.active)
 	queuedCount := len(m.queue)
+	activeIDs := make(map[string]struct{}, activeCount)
+	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	queueIDs := make(map[string]struct{}, queuedCount)
+	for id := range m.queue {
+		queueIDs[id] = struct{}{}
+	}
+	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
 	netNotice := m.netWaitNotice
 	lastAuth := m.lastAuth
@@ -3064,7 +3100,29 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 
 	var sum UploadSummaryStats
 	sum.TotalCount = len(libSnap.Episodes)
-	var batchTransferred, batchTotal int64
+
+	// 根据已获知精确包体积的任务推算 目录总大小/FIN.mcap 膨胀系数，使尚未授权的排队条目体积估算更准确
+	var sampleManifestBytes, sampleFinBytes int64
+	for _, ep := range libSnap.Episodes {
+		if ep.Size <= 0 {
+			continue
+		}
+		if st, ok := stateByID[ep.ID]; ok && st.TotalBytes >= ep.Size {
+			sampleManifestBytes += st.TotalBytes
+			sampleFinBytes += ep.Size
+		}
+	}
+	sizeRatio := 1.0
+	if sampleFinBytes > 0 && sampleManifestBytes > sampleFinBytes {
+		sizeRatio = float64(sampleManifestBytes) / float64(sampleFinBytes)
+		if sizeRatio > 2.5 {
+			sizeRatio = 2.5
+		}
+	}
+
+	hasBatch := activeCount > 0 || queuedCount > 0
+	var inFlightTransferred, inFlightTotal int64
+	var pendingTransferred, pendingTotal int64
 
 	for _, ep := range libSnap.Episodes {
 		switch ep.Status {
@@ -3076,12 +3134,23 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 				sum.UploadedDurationSeconds += ep.DurationSeconds
 			} else {
 				sum.PendingUploadDuration += ep.DurationSeconds
-				st, hasSt := stateByID[ep.ID]
-				if hasSt && st.TotalBytes > 0 {
-					batchTotal += st.TotalBytes
-					batchTransferred += st.TransferredBytes
+				var itemTotal, itemDone int64
+				if st, hasSt := stateByID[ep.ID]; hasSt && st.TotalBytes > 0 {
+					itemTotal = st.TotalBytes
+					itemDone = min(max(st.TransferredBytes, 0), itemTotal)
 				} else if ep.Size > 0 {
-					batchTotal += ep.Size
+					itemTotal = int64(float64(ep.Size) * sizeRatio)
+				}
+				pendingTotal += itemTotal
+				pendingTransferred += itemDone
+
+				if hasBatch {
+					_, isAct := activeIDs[ep.ID]
+					_, isQ := queueIDs[ep.ID]
+					if isAct || isQ {
+						inFlightTotal += itemTotal
+						inFlightTransferred += itemDone
+					}
 				}
 			}
 		case "fail":
@@ -3089,6 +3158,19 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 		default:
 			sum.PendingCount++
 		}
+	}
+
+	var batchTransferred, batchTotal, remainingBytes int64
+	if hasBatch {
+		// 上传执行期间仅围绕当前批次（已完成 + 活跃 + 排队）汇总总进度与总剩余时间，
+		// 避免单条完成时进度回跳，也不把未入队或报错待修的条目混入剩余时间
+		batchTotal = batchDoneBytes + inFlightTotal
+		batchTransferred = batchDoneBytes + inFlightTransferred
+		remainingBytes = max(inFlightTotal-inFlightTransferred, 0)
+	} else {
+		batchTotal = pendingTotal
+		batchTransferred = pendingTransferred
+		remainingBytes = max(pendingTotal-pendingTransferred, 0)
 	}
 
 	retrying := 0
@@ -3105,6 +3187,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 	sum.FileSlotLimit = fileSlotLimit
 	sum.TransferredBytes = batchTransferred
 	sum.TotalBatchBytes = batchTotal
+	sum.RemainingBytes = remainingBytes
 	if batchTotal > 0 {
 		p := float64(batchTransferred) / float64(batchTotal)
 		if p < 0 {
@@ -3120,8 +3203,17 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, []string, bool) {
 	spd := m.meter.Speed()
 	sum.SpeedBytesPerSecond = spd
 	sum.SpeedMbps = spd * 8 / 1e6
-	if spd > 0 && batchTotal > batchTransferred {
-		sum.ETASeconds = float64(batchTotal-batchTransferred) / spd
+	if hasBatch && !paused && netNotice == "" && remainingBytes > 0 {
+		// 优先使用 30 秒平滑窗估算总剩余时间，吸收包间哈希与授权空隙；刚起步时回退 5 秒瞬时速率
+		etaSpd := m.etaMeter.Speed()
+		if etaSpd <= 0 {
+			etaSpd = spd
+		}
+		if etaSpd > 0 {
+			etaSec := float64(remainingBytes) / etaSpd
+			sum.ETASeconds = etaSec
+			sum.ETAFinishUnixMs = time.Now().Add(time.Duration(etaSec * float64(time.Second))).UnixMilli()
+		}
 	}
 	if len(partPlans) > 0 {
 		best := partPlans[0]

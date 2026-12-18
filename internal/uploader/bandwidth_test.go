@@ -55,3 +55,40 @@ func TestDynamicLimiterAndAdaptivePlan(t *testing.T) {
 		t.Fatalf("大文件分片计划异常: %+v", large)
 	}
 }
+
+func TestMeterWindowSmoothingAndReset(t *testing.T) {
+	m := NewMeterWithWindow(30.0)
+	now := nowFloatSec()
+	// 注入 2 秒前到 1 秒前的 2 MiB 样本（模拟刚换包出现 1 秒空隙）
+	m.mu.Lock()
+	m.total = 2 * 1024 * 1024
+	m.q = []meterPoint{
+		{t: now - 2.0, total: 0},
+		{t: now - 1.0, total: 2 * 1024 * 1024},
+	}
+	m.mu.Unlock()
+
+	spd := m.Speed()
+	// 2 MiB / 2s ≈ 1 MiB/s，包间短暂空隙不应归零
+	if spd < 900*1024 || spd > 1200*1024 {
+		t.Fatalf("30s 平滑窗速率异常: got=%.0f B/s, want ~1 MiB/s", spd)
+	}
+
+	// 超过整个窗口无新流量应归零
+	m.mu.Lock()
+	m.q = []meterPoint{
+		{t: now - 40.0, total: 0},
+		{t: now - 35.0, total: 2 * 1024 * 1024},
+	}
+	m.mu.Unlock()
+	if got := m.Speed(); got != 0 {
+		t.Fatalf("超过窗口停滞后速率应归零，实际=%.0f", got)
+	}
+
+	// Reset 应清零累计与采样
+	m.Add(1024)
+	m.Reset()
+	if m.Total() != 0 || m.Speed() != 0 {
+		t.Fatalf("Reset 后累计与速率应归零: total=%d speed=%.0f", m.Total(), m.Speed())
+	}
+}

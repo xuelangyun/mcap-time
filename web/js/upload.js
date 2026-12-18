@@ -91,12 +91,31 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function formatETA(sec) {
     if (!Number.isFinite(sec) || sec <= 0) return "-";
     const total = Math.ceil(sec);
-    const h = Math.floor(total / 3600);
+    const d = Math.floor(total / 86400);
+    const h = Math.floor((total % 86400) / 3600);
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
-    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
-    if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
-    return `${s}s`;
+    if (d > 0) return `${d}天${h}小时${String(m).padStart(2, "0")}分`;
+    if (h > 0) return `${h}小时${String(m).padStart(2, "0")}分`;
+    if (m > 0) return `${m}分${String(s).padStart(2, "0")}秒`;
+    return `${s}秒`;
+  }
+
+  function formatFinishClock(unixMs) {
+    if (!Number.isFinite(unixMs) || unixMs <= 0) return "";
+    const finish = new Date(unixMs);
+    if (Number.isNaN(finish.getTime())) return "";
+    const now = new Date();
+    const hh = String(finish.getHours()).padStart(2, "0");
+    const mm = String(finish.getMinutes()).padStart(2, "0");
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfFinishDay = new Date(finish.getFullYear(), finish.getMonth(), finish.getDate()).getTime();
+    const dayDiff = Math.round((startOfFinishDay - startOfToday) / 86400000);
+    if (dayDiff === 0) return `${hh}:${mm}`;
+    if (dayDiff === 1) return `明日 ${hh}:${mm}`;
+    const mo = String(finish.getMonth() + 1).padStart(2, "0");
+    const da = String(finish.getDate()).padStart(2, "0");
+    return `${mo}-${da} ${hh}:${mm}`;
   }
 
   function bindEvents() {
@@ -988,16 +1007,35 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
         progressBox.classList.toggle("is-idle", isIdle);
       }
+      const etaText = formatETA(sum.etaSeconds);
+      const finishClock = sum.etaSeconds > 0 ? formatFinishClock(sum.etaFinishUnixMs) : "";
       if (snap.paused) {
         el.uploadProgressLabel.textContent = "上传已全局暂停";
+        el.uploadProgressLabel.title = "";
+      } else if (sum.networkWaitNotice) {
+        el.uploadProgressLabel.textContent = "网络中断，等待恢复…";
+        el.uploadProgressLabel.title = sum.networkWaitNotice;
       } else if ((sum.activeCount || 0) > 0) {
-        el.uploadProgressLabel.textContent = sum.partSummary ? `正在并发上传（${sum.partSummary}）` : "正在并发上传";
+        if (etaText !== "-") {
+          el.uploadProgressLabel.textContent = finishClock
+            ? `剩余约 ${etaText} · 预计 ${finishClock} 完成`
+            : `剩余约 ${etaText}`;
+          el.uploadProgressLabel.title = sum.remainingBytes > 0
+            ? `剩余待传 ${formatBytes(sum.remainingBytes)}`
+            : "";
+        } else {
+          el.uploadProgressLabel.textContent = "正在并发上传 · 正在估算剩余时间…";
+          el.uploadProgressLabel.title = "";
+        }
       } else if ((sum.queuedCount || 0) > 0) {
         el.uploadProgressLabel.textContent = "队列等待调度";
+        el.uploadProgressLabel.title = "";
       } else if (isAllDone) {
         el.uploadProgressLabel.textContent = "当前目录合格数据已全部上传";
+        el.uploadProgressLabel.title = "";
       } else {
         el.uploadProgressLabel.textContent = "等待任务";
+        el.uploadProgressLabel.title = "";
       }
 
       el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
@@ -1014,7 +1052,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     const mbPerSec = (sum.speedBytesPerSecond || 0) / (1024 * 1024);
     el.upKpiSpeed.textContent = `${mbPerSec.toFixed(2)} MB/s`;
-    el.upKpiSpeedSub.textContent = `${(sum.speedMbps || 0).toFixed(1)} Mbps · ETA ${formatETA(sum.etaSeconds)}`;
+    const speedEta = formatETA(sum.etaSeconds);
+    el.upKpiSpeedSub.textContent = `${(sum.speedMbps || 0).toFixed(1)} Mbps · 剩余 ${speedEta}`;
 
     const cloudSec = c.statistics?.totalPassDurationSeconds ?? c.session?.totalPassDurationSeconds ?? 0;
     el.upKpiCloudDuration.textContent = formatSecHMS(cloudSec);
