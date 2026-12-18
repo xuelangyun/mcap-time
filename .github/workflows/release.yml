@@ -110,11 +110,71 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('v0.0.{0}', github.run_number) }}
     steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
       - name: Download packages
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate and update CHANGELOG.md
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          TARGET_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          previous_tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [[ -n "$previous_tag" ]]; then
+            commits="$(git log --no-merges --pretty=format:'- %s (%h)' "${previous_tag}..${TARGET_SHA}")"
+          else
+            commits="$(git log --no-merges --pretty=format:'- %s (%h)' "${TARGET_SHA}")"
+          fi
+
+          if [[ -z "$commits" ]]; then
+            commits="- Maintenance release; no new commit subjects."
+          fi
+
+          {
+            printf '# Changelog\n\n'
+            printf '## %s (%s)\n\n' "$RELEASE_TAG" "$(date -u +'%Y-%m-%d')"
+            printf '%s\n\n' "$commits"
+            if [[ -f CHANGELOG.md ]]; then
+              sed '1{/^# Changelog$/d;}' CHANGELOG.md
+            fi
+          } > CHANGELOG.next.md
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("CHANGELOG.next.md")
+          content = path.read_text(encoding="utf-8")
+          parts = re.split(r"(?m)(?=^## )", content)
+          header = parts[0].strip()
+          entries = [part.strip() for part in parts[1:] if part.strip()]
+          kept = entries[:3]
+          result = header + "\n\n" + "\n\n---\n\n".join(kept) + "\n"
+          Path("CHANGELOG.md").write_text(result, encoding="utf-8")
+          path.unlink()
+          PY
+
+          if ! git diff --quiet -- CHANGELOG.md; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add CHANGELOG.md
+            git commit -m "docs: update changelog for ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
