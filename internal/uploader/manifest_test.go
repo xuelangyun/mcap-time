@@ -107,3 +107,59 @@ func TestCreateManifestFiltersAndReceipts(t *testing.T) {
 		t.Fatalf("包含 .qc_fail 的目录未拦截")
 	}
 }
+
+func TestCreateManifestExcludesNonFinMcap(t *testing.T) {
+	epDir := filepath.Join(t.TempDir(), "task_1", "20261218_100000_uuid")
+	if err := os.MkdirAll(filepath.Join(epDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "video.FIN.mcap"), []byte("fin-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"20261218_100000_uuid"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"status":"pass"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "metadata.yaml"), []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 非 *FIN.mcap 的 .mcap 文件均应被排除（含大小写变体与子目录）
+	for _, excluded := range []string{"video.SYNC.mcap", "raw.mcap", "CLIP.MCAP", filepath.Join("sub", "extra.mcap")} {
+		if err := os.WriteFile(filepath.Join(epDir, excluded), []byte("ignored-mcap"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache := NewHashCache(16)
+	manifest, err := CreateManifest(context.Background(), epDir, cache)
+	if err != nil {
+		t.Fatalf("生成 manifest 失败: %v", err)
+	}
+	if len(manifest) != 4 {
+		t.Fatalf("期望仅保留 4 个合法文件，实际 %d: %+v", len(manifest), manifest)
+	}
+	wantPaths := []string{"meta.json", "metadata.yaml", "qc_record.json", "video.FIN.mcap"}
+	for i, want := range wantPaths {
+		if manifest[i].Path != want {
+			t.Fatalf("manifest[%d] 期望 %s，实际 %s", i, want, manifest[i].Path)
+		}
+	}
+
+	// 验证独立文件名 FIN.mcap 以及多个 *FIN.mcap 同时保留（确保上游唯一性校验不漏报）
+	multiDir := filepath.Join(t.TempDir(), "task_1", "20261218_100001_uuid")
+	if err := os.MkdirAll(multiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(multiDir, "FIN.mcap"), []byte("fin-1"), 0o600)
+	_ = os.WriteFile(filepath.Join(multiDir, "b_fin.mcap"), []byte("fin-2"), 0o600)
+	_ = os.WriteFile(filepath.Join(multiDir, "b.SYNC.mcap"), []byte("sync"), 0o600)
+	multiManifest, err := CreateManifest(context.Background(), multiDir, cache)
+	if err != nil {
+		t.Fatalf("多 FIN.mcap 目录生成 manifest 失败: %v", err)
+	}
+	if len(multiManifest) != 2 || multiManifest[0].Path != "FIN.mcap" || multiManifest[1].Path != "b_fin.mcap" {
+		t.Fatalf("多 *FIN.mcap 未按预期全部保留: %+v", multiManifest)
+	}
+}

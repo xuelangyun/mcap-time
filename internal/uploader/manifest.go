@@ -418,6 +418,17 @@ func ComputeFileSHA256(ctx context.Context, filePath string, cache *HashCache) (
 	return sum, nil
 }
 
+// isFinMcapName 判断文件名或相对路径是否为目标 *FIN.mcap 文件（不区分大小写）
+func isFinMcapName(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), "fin.mcap")
+}
+
+// isExcludedUploadMcap 判断普通文件是否为需排除的非 *FIN.mcap 的 MCAP 文件（如 *.SYNC.mcap 等）
+func isExcludedUploadMcap(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".mcap") && !strings.HasSuffix(lower, "fin.mcap")
+}
+
 func isIgnoredUploadEntry(name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return true
@@ -435,7 +446,7 @@ func isIgnoredUploadEntry(name string) bool {
 	return false
 }
 
-// CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单
+// CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单（仅保留 *FIN.mcap，排除其他 .mcap 文件）
 func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]ManifestEntry, error) {
 	type pendingFile struct {
 		rel  string
@@ -487,6 +498,9 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 			}
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("数据目录包含不支持的文件类型")
+			}
+			if isExcludedUploadMcap(name) {
+				continue
 			}
 			pending = append(pending, pendingFile{
 				rel:  childRel,

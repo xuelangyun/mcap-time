@@ -1251,3 +1251,235 @@ func TestManagerSummaryTotalETAAndBatchProgress(t *testing.T) {
 	delete(mgr.queue, "T1/ep2")
 	mgr.mu.Unlock()
 }
+
+func TestManagerUploadExcludesNonFinMcap(t *testing.T) {
+	mockOSS := newMockOSSServer()
+	ossSrv := httptest.NewServer(mockOSS)
+	defer ossSrv.Close()
+
+	var authMu sync.Mutex
+	var authManifest []ManifestEntry
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: "1.2.18",
+				LatestVersion:   "1.2.18",
+				LeaseSeconds:    30,
+				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-excl",
+				"user": CloudUser{
+					ID:           "user-excl",
+					Username:     "inspector_excl",
+					Supplier:     "测试供应商",
+					SupplierAbbr: "testsup",
+				},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user": CloudUser{
+					ID:           "user-excl",
+					Username:     "inspector_excl",
+					Supplier:     "测试供应商",
+					SupplierAbbr: "testsup",
+				},
+				"tasks": []CloudTask{{ID: "PRT-001", Name: "抓取"}},
+				"items": []CloudItem{},
+			})
+		case "/api/packages", "/api/uploads/progress":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Reviews: []CloudReviewRecord{
+					{
+						ID:       "rev-sync-01",
+						SourceID: "PRT-001/ep-sync-01",
+						Status:   "pass",
+						UserID:   "user-excl",
+					},
+				},
+			})
+		case "/api/uploads/authorize":
+			var req UploadAuthorizeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			authMu.Lock()
+			authManifest = append([]ManifestEntry(nil), req.Manifest...)
+			authMu.Unlock()
+			_ = json.NewEncoder(w).Encode(UploadAuthorizeResponse{
+				Status:   "authorized",
+				UploadID: "up-sync-01",
+				Bucket:   AllowedBucket,
+				Region:   AllowedRegion,
+				Endpoint: PublicOSSEndpoint,
+				Prefix:   "testsup/PRT-001/ep-sync-01/",
+				Credentials: &STSCredentials{
+					AccessKeyID:     "ak-excl",
+					AccessKeySecret: "sk-excl",
+					SecurityToken:   "sts-excl",
+				},
+			})
+		case "/api/uploads/up-sync-01/complete":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"upload": map[string]any{
+					"uploadId":    "up-sync-01",
+					"completedAt": "2026-12-18T10:00:00Z",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	rootDir := t.TempDir()
+	epDir := filepath.Join(rootDir, "data_original", "PRT-001", "ep-sync-01")
+	if err := os.MkdirAll(filepath.Join(epDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcMCAP := buildMinimalMCAPWithStats(t, 1765245338_000000000, 1765245358_000000000)
+	mcapBytes, _ := os.ReadFile(srcMCAP)
+	if err := os.WriteFile(filepath.Join(epDir, "ep-sync-01.FIN.mcap"), mcapBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 写入非 *FIN.mcap 的 .mcap 文件（含无效字节与子目录），验证扫描与上传均排除
+	for _, excluded := range []string{"ep-sync-01.SYNC.mcap", "raw.mcap", filepath.Join("sub", "other.MCAP")} {
+		if err := os.WriteFile(filepath.Join(epDir, excluded), []byte("not-a-fin-mcap"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"ep-sync-01","task-id":"PRT-001","operator-id":"op-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"episode_uuid":"ep-sync-01","status":"pass","inspector":{"id":"user-excl","username":"inspector_excl","supplier":"测试供应商"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var uploadedMu sync.Mutex
+	var uploadedDone bool
+
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "upload-excl.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:               store,
+		StateDir:            t.TempDir(),
+		CloudHTTPClient:     cloudSrv.Client(),
+		OSSHTTPClient:       ossSrv.Client(),
+		OverrideOSSEndpoint: ossSrv.URL,
+		UseOSSPathStyle:     true,
+		OnUploaded: func(episodeID string, receipt UploadReceipt) {
+			if episodeID == "ep-sync-01" {
+				uploadedMu.Lock()
+				uploadedDone = true
+				uploadedMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:         cloudSrv.URL,
+		ClientVersion:  "1.2.18",
+		Concurrency:    2,
+		NetWaitMinutes: 5,
+	}); err != nil {
+		t.Fatalf("UpdateSettings 失败: %v", err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector_excl", Password: "password123"}); err != nil {
+		t.Fatalf("Login 失败: %v", err)
+	}
+
+	snap, err := mgr.OpenRoot(context.Background(), rootDir)
+	if err != nil {
+		t.Fatalf("OpenRoot 失败: %v", err)
+	}
+	if len(snap.Library.Episodes) != 1 || snap.Library.Episodes[0].Error != "" {
+		t.Fatalf("期望识别 1 条无错数据，实际: %+v", snap.Library.Episodes)
+	}
+
+	recRes, err := mgr.Reconcile(context.Background(), ReconcileOptions{Retry: true, Enqueue: true})
+	if err != nil || recRes.Queued != 1 {
+		t.Fatalf("Reconcile 入队异常: res=%+v err=%v", recRes, err)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		uploadedMu.Lock()
+		done := uploadedDone
+		uploadedMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	uploadedMu.Lock()
+	done := uploadedDone
+	uploadedMu.Unlock()
+	if !done {
+		st := mgr.State()
+		t.Fatalf("等待上传完成超时: tasks=%+v logs=%+v", st.Tasks, st.Logs)
+	}
+
+	authMu.Lock()
+	gotManifest := append([]ManifestEntry(nil), authManifest...)
+	authMu.Unlock()
+	if len(gotManifest) != 3 {
+		t.Fatalf("/authorize 清单期望 3 个文件，实际 %d: %+v", len(gotManifest), gotManifest)
+	}
+	wantPaths := []string{"ep-sync-01.FIN.mcap", "meta.json", "qc_record.json"}
+	for i, want := range wantPaths {
+		if gotManifest[i].Path != want {
+			t.Fatalf("authManifest[%d] 期望 %s，实际 %s", i, want, gotManifest[i].Path)
+		}
+	}
+
+	mockOSS.mu.Lock()
+	objectKeys := make([]string, 0, len(mockOSS.objects))
+	for k := range mockOSS.objects {
+		objectKeys = append(objectKeys, k)
+	}
+	mockOSS.mu.Unlock()
+	if len(objectKeys) != 3 {
+		t.Fatalf("OSS 上传对象数量期望 3，实际 %d: %v", len(objectKeys), objectKeys)
+	}
+	for _, forbidden := range []string{
+		"testsup/PRT-001/ep-sync-01/ep-sync-01.SYNC.mcap",
+		"testsup/PRT-001/ep-sync-01/raw.mcap",
+		"testsup/PRT-001/ep-sync-01/sub/other.MCAP",
+	} {
+		mockOSS.mu.Lock()
+		_, exists := mockOSS.objects[forbidden]
+		mockOSS.mu.Unlock()
+		if exists {
+			t.Fatalf("非 *FIN.mcap 文件不应上传到 OSS: %s", forbidden)
+		}
+	}
+
+	upRecs, err := store.ListUploadRecords(10)
+	if err != nil || len(upRecs) == 0 || upRecs[0].FileCount != 3 {
+		t.Fatalf("upload_records 期望 FileCount=3，实际 err=%v recs=%+v", err, upRecs)
+	}
+	if _, err := os.Stat(filepath.Join(epDir, ".qc_upload.json")); err != nil {
+		t.Fatalf("未生成 .qc_upload.json 回执: %v", err)
+	}
+}

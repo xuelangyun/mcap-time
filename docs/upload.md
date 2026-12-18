@@ -85,7 +85,7 @@
 3. **云端 100 条批量对账（`/api/uploads/status`）**：命中云端 `uploads[]` 确认记录时直接本地补写 `.qc_upload.json` 并标记已完成（同步更新已有扫描库状态，不触发实际上传统计新增）。
 4. **跨账号防重复计工时校验**：本地存在 `qc_record.json` 但云端对账未赋予当前账号可恢复 `review` 时，严格比对 `qc_record.json` 内 `inspector.id`/`username`，禁止由非原质检账号代提 review。
 5. **授权期完整性校验与二次校验**：
-   - 计算 `<uuid>/` 全部合法文件 SHA-256（过滤 `.` 开头文件、`meta.before-qc.json`、系统缩略图/临时目录，若遇 `.qc_fail`、符号链接或未知非常规文件直接中止）。
+   - 计算 `<uuid>/` 全部合法文件 SHA-256（仅保留满足校验规则的 `*FIN.mcap`，排除 `*.SYNC.mcap` 等其他 `.mcap` 文件以及 `.` 开头文件、`meta.before-qc.json`、系统缩略图/临时目录；若遇 `.qc_fail`、符号链接或未知非常规文件直接中止）。
    - `/authorize` 返回 `409 RESUME_METADATA_MISMATCH` 且附带 `original-pass-metadata` 时，校验 UUID 一致后备份本地 `meta.json` 至 `.qc-cloud-recovery/` + `upload_metadata_backups` 表，覆写修复后保持其余文件清单完全一致再重试授权。
    - **授权凭据兼容性**：同时支持带 `SecurityToken` 的临时 STS Token 与 `SecurityToken` 为空的云端直发子账号 AK/SK。
    - **二次 Manifest 校验**：全部文件上传完毕后重算 `afterManifest`，确认与上传前 `diskManifest` 一字不差，才调用 `/api/uploads/:id/complete`。

@@ -110,7 +110,7 @@ func enumerateFinalsCtx(ctx context.Context, directory string, out []string) ([]
 			if err != nil {
 				return out, err
 			}
-		} else if info.Mode().IsRegular() && strings.HasSuffix(strings.ToLower(name), "fin.mcap") {
+		} else if info.Mode().IsRegular() && isFinMcapName(name) {
 			out = append(out, full)
 		}
 	}

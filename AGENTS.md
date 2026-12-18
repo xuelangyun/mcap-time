@@ -86,6 +86,7 @@
 
 ## 5. 持续改进记录
 
+- **2026-12-18**：限定「数据上传」单条数据目录内的 `.mcap` 文件仅保留满足校验规则的 `*FIN.mcap`（[manifest.go](internal/uploader/manifest.go)、[library.go](internal/uploader/library.go)、[manager.go](internal/uploader/manager.go)）：统一 `isFinMcapName` 判定，在 `CreateManifest` 排除 `*.SYNC.mcap` 等其他 `.mcap` 文件，确保非 `*FIN.mcap` 文件不参与 SHA-256 清单、OSS 上传与二次一致性校验。
 - **2026-12-18**（`34dcda5`）：重构上传速率计量与传输请求复用（[bandwidth.go](internal/uploader/bandwidth.go)、[manager.go](internal/uploader/manager.go)）：移除冗余 `etaMeter`，统一由 30 秒窗口 `Meter.SpeedWindow(winSec)` 提供 5s 实时速率与 30s 平滑 ETA；单文件主传、内网回退公网与 STS 过期重传复用同一 `UploadFileRequest`，避免回调埋点遗漏。
 - **2026-12-18**（`0b273df`）：新增上传总剩余时间与预计完成时刻（[bandwidth.go](internal/uploader/bandwidth.go)、[types.go](internal/uploader/types.go)、[manager.go](internal/uploader/manager.go)、[web/js/upload.js](web/js/upload.js)）：支持 `Meter.Reset()`、高频采样合并与批次级 `remainingBytes` / `etaFinishUnixMs` 估算，在总进度条主标题与速率 KPI 副文本展示中文剩余时长与预计完成时间。
 - **2026-12-18**（`1310222`）：修复启动恢复阻塞、外接盘扫描竞态、安全退出卡死与云端刷新竞态（[library.go](internal/uploader/library.go)、[manager.go](internal/uploader/manager.go)、[cloud.go](internal/uploader/cloud.go)、[main.go](main.go)、[disk_key_windows.go](internal/uploader/disk_key_windows.go)、[disk_key_unix.go](internal/uploader/disk_key_unix.go)）：启动先登记占位后后台异步恢复；按挂载磁盘分组执行同盘单线程顺序扫描与增量刷新，多盘同名目录自动区分盘符；复用现有 `episodes` 表全局起止时间缓存（保持 15 张表不变）；`inventorySigs` 按 `diskID` 独立去重；`SetAPIURL`/`Login`/`Register`/`Logout` 取消旧 `Refresh`；安全退出先 `uploadMgr.Cancel()` 释放 SSE 与扫描再关闭 HTTP 服务；收敛 15s 后台对账节流。

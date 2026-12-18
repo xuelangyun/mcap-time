@@ -1762,7 +1762,7 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 	var finPath string
 	finCount := 0
 	for _, entry := range manifest {
-		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+		if isFinMcapName(entry.Path) {
 			finPath = entry.Path
 			finCount++
 		}
@@ -1944,7 +1944,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	finCount := 0
 	var hasMeta, hasQC bool
 	for _, entry := range diskManifest {
-		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+		if isFinMcapName(entry.Path) {
 			finCount++
 		}
 		if entry.Path == metaJSONFile {
@@ -2495,7 +2495,7 @@ func (m *Manager) FetchOSSCredentials(ctx context.Context, episodeID string) (Li
 		finCount := 0
 		var hasMeta, hasQC bool
 		for _, entry := range diskManifest {
-			if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+			if isFinMcapName(entry.Path) {
 				finCount++
 			}
 			if entry.Path == metaJSONFile {
@@ -2809,10 +2809,10 @@ func (m *Manager) notifyActualUploadCompleted(
 	}
 	var finFiles []string
 	for _, entry := range manifest {
-		if strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+		if isFinMcapName(entry.Path) {
 			finFiles = append(finFiles, filepath.Base(entry.Path))
 		}
-		if entry.Path == mcapName || strings.HasSuffix(strings.ToLower(entry.Path), "fin.mcap") {
+		if entry.Path == mcapName || isFinMcapName(entry.Path) {
 			if mcapBytes == 0 {
 				mcapBytes = entry.Size
 			}
