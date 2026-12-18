@@ -157,7 +157,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		sourceBucket = inferBucketFromPath(cleanPath)
 	}
 
-	level, groups, tasks, err := buildScanPlan(cleanPath, workers > 1)
+	level, groups, tasks, preScanned, err := buildScanPlan(cleanPath, workers > 1)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -174,11 +174,15 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		for gi := range groups {
 			for ii := range groups[gi].Items {
 				item := groups[gi].Items[ii]
-				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path, sourceBucket, opts.CacheLookup)
+				var pre *dirListing
+				if gi < len(preScanned) && ii < len(preScanned[gi]) {
+					pre = preScanned[gi][ii]
+				}
+				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path, sourceBucket, opts.CacheLookup, pre)
 			}
 		}
 	} else if len(tasks) > 0 {
-		runWorkerPool(workers, tasks, groups, sourceBucket, opts.CacheLookup)
+		runWorkerPool(workers, tasks, groups, preScanned, sourceBucket, opts.CacheLookup)
 	}
 
 	// 汇总所有出现过的视频 topic 并挑选默认主视频 topic
@@ -208,7 +212,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 }
 
 // runWorkerPool 启动固定数量协程并行处理扫描任务，每个协程独占一个 Parser
-func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) {
+func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScanned [][]*dirListing, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) {
 	if workers > len(tasks) {
 		workers = len(tasks)
 	}
@@ -231,7 +235,11 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, sourceBu
 			parser := mcap.NewParser()
 			for task := range taskCh {
 				item := groups[task.groupIdx].Items[task.itemIdx]
-				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path, sourceBucket, cacheLookup)
+				var pre *dirListing
+				if task.groupIdx < len(preScanned) && task.itemIdx < len(preScanned[task.groupIdx]) {
+					pre = preScanned[task.groupIdx][task.itemIdx]
+				}
+				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path, sourceBucket, cacheLookup, pre)
 			}
 		}()
 	}
@@ -243,15 +251,24 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, sourceBu
 	wg.Wait()
 }
 
+// dirListing 缓存单次目录探测收集到的子目录与 MCAP 文件列表，避免后续扫描阶段重复遍历
+type dirListing struct {
+	finFiles  []string
+	otherMcap []string
+	fileCount int
+	subDirs   []string
+	finInfo   os.FileInfo
+}
+
 // buildScanPlan 自动识别目录层级并构建按名称升序排列的顺序扫描计划
-func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, []scanTask, error) {
-	hasDirectFin, subDirs, err := inspectDir(rootPath)
+func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, []scanTask, [][]*dirListing, error) {
+	rootRes, err := inspectDir(rootPath)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 
-	// 情况 1：当前目录直接包含 *.FIN.mcap -> 单条数据层
-	if hasDirectFin {
+	// 情况 1：当前目录直接包含 *.FIN.mcap -> 单条数据层（直接复用探测结果，避免重复遍历）
+	if len(rootRes.finFiles) > 0 {
 		name := filepath.Base(rootPath)
 		groups := []GroupResult{
 			{
@@ -264,9 +281,11 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 		if includeTasks {
 			tasks = []scanTask{{groupIdx: 0, itemIdx: 0}}
 		}
-		return LevelItem, groups, tasks, nil
+		preScanned := [][]*dirListing{{rootRes}}
+		return LevelItem, groups, tasks, preScanned, nil
 	}
 
+	subDirs := rootRes.subDirs
 	// 无子目录也无 FIN.mcap -> 按空任务层处理
 	if len(subDirs) == 0 {
 		groups := []GroupResult{
@@ -277,30 +296,30 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 				Items:   []ItemResult{},
 			},
 		}
-		return LevelBatch, groups, nil, nil
+		return LevelBatch, groups, nil, nil, nil
 	}
 
 	// 检查直接子目录的结构以区分 batch 与 root 层级
 	anyChildHasFin := false
 	anyChildHasSubdir := false
-	childSubDirs := make([][]string, len(subDirs))
+	childResults := make([]*dirListing, len(subDirs))
 
 	for i, childName := range subDirs {
 		childPath := filepath.Join(rootPath, childName)
-		childFin, grandChildren, err := inspectDir(childPath)
+		res, err := inspectDir(childPath)
 		if err != nil {
 			continue
 		}
-		childSubDirs[i] = grandChildren
-		if childFin {
+		childResults[i] = res
+		if len(res.finFiles) > 0 {
 			anyChildHasFin = true
 		}
-		if len(grandChildren) > 0 {
+		if len(res.subDirs) > 0 {
 			anyChildHasSubdir = true
 		}
 	}
 
-	// 情况 2：直接子目录包含 FIN.mcap 或全部都没有更深层子目录 -> 任务分组层
+	// 情况 2：直接子目录包含 FIN.mcap 或全部都没有更深层子目录 -> 任务分组层（复用已探测目录项，避免二次遍历）
 	if anyChildHasFin || !anyChildHasSubdir {
 		items := make([]ItemResult, len(subDirs))
 		var tasks []scanTask
@@ -321,7 +340,8 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 				Items: items,
 			},
 		}
-		return LevelBatch, groups, tasks, nil
+		preScanned := [][]*dirListing{childResults}
+		return LevelBatch, groups, tasks, preScanned, nil
 	}
 
 	// 情况 3：存在二级子目录 -> 合集根目录层（如 data_original）
@@ -329,14 +349,19 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 	var tasks []scanTask
 	if includeTasks {
 		taskCount := 0
-		for _, children := range childSubDirs {
-			taskCount += len(children)
+		for _, res := range childResults {
+			if res != nil {
+				taskCount += len(res.subDirs)
+			}
 		}
 		tasks = make([]scanTask, 0, taskCount)
 	}
 	for gIdx, groupName := range subDirs {
 		groupPath := filepath.Join(rootPath, groupName)
-		grandChildren := childSubDirs[gIdx]
+		var grandChildren []string
+		if childResults[gIdx] != nil {
+			grandChildren = childResults[gIdx].subDirs
+		}
 		if len(grandChildren) == 0 {
 			groups[gIdx] = GroupResult{
 				Name:    groupName,
@@ -360,31 +385,44 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 			Items: items,
 		}
 	}
-	return LevelRoot, groups, tasks, nil
+	return LevelRoot, groups, tasks, nil, nil
 }
 
-// inspectDir 探测目录是否直接包含 FIN.mcap，并返回按名称升序排序的直接子目录名列表
-func inspectDir(dirPath string) (bool, []string, error) {
-	hasFin := false
-	subDirs := make([]string, 0, 32)
+// inspectDir 单次遍历目录，收集直接子目录、FIN.mcap 与其他 .mcap 列表（供层级识别与扫描阶段复用）
+func inspectDir(dirPath string) (*dirListing, error) {
+	res := &dirListing{
+		subDirs: make([]string, 0, 16),
+	}
 	err := readDirBatches(dirPath, func(entry os.DirEntry) {
 		name := entry.Name()
 		if entry.IsDir() {
 			if !isIgnoredDirName(name) {
-				subDirs = append(subDirs, name)
+				res.subDirs = append(res.subDirs, name)
 			}
 			return
 		}
+		res.fileCount++
 		if IsFinMcap(name) {
-			hasFin = true
+			res.finFiles = append(res.finFiles, name)
+			if len(res.finFiles) == 1 {
+				if info, ierr := entry.Info(); ierr == nil {
+					res.finInfo = info
+				}
+			} else {
+				res.finInfo = nil
+			}
+		} else if strings.HasSuffix(name, ".mcap") {
+			res.otherMcap = append(res.otherMcap, name)
 		}
 	})
 	if err != nil {
-		return false, nil, fmt.Errorf("读取目录 %s 失败: %w", dirPath, err)
+		return nil, fmt.Errorf("读取目录 %s 失败: %w", dirPath, err)
 	}
 	// ReadDir(n) 按文件系统返回顺序读取；显式排序以保持原有扫描顺序。
-	sort.Strings(subDirs)
-	return hasFin, subDirs, nil
+	sort.Strings(res.subDirs)
+	sort.Strings(res.finFiles)
+	sort.Strings(res.otherMcap)
+	return res, nil
 }
 
 // readDirBatches 分批读取目录项，避免 os.ReadDir 一次性分配完整的 DirEntry 切片。
@@ -412,33 +450,50 @@ func readDirBatches(dirPath string, visit func(os.DirEntry)) error {
 }
 
 // scanItemDir 解析单条数据目录下的 *.FIN.mcap 文件及质检元数据
-func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) ItemResult {
-	finFiles := make([]string, 0, 2)
-	otherMcap := make([]string, 0, 2)
-	fileCount := 0
+func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool), pre *dirListing) ItemResult {
+	var finFiles []string
+	var otherMcap []string
+	var fileCount int
+	var finInfo os.FileInfo
 
-	err := readDirBatches(dirPath, func(entry os.DirEntry) {
-		if entry.IsDir() {
-			return
+	if pre != nil {
+		finFiles = pre.finFiles
+		otherMcap = pre.otherMcap
+		fileCount = pre.fileCount
+		finInfo = pre.finInfo
+	} else {
+		finFiles = make([]string, 0, 2)
+		otherMcap = make([]string, 0, 2)
+		err := readDirBatches(dirPath, func(entry os.DirEntry) {
+			if entry.IsDir() {
+				return
+			}
+			fileCount++
+			name := entry.Name()
+			if IsFinMcap(name) {
+				finFiles = append(finFiles, name)
+				if len(finFiles) == 1 {
+					if info, ierr := entry.Info(); ierr == nil {
+						finInfo = info
+					}
+				} else {
+					finInfo = nil
+				}
+			} else if strings.HasSuffix(name, ".mcap") {
+				otherMcap = append(otherMcap, name)
+			}
+		})
+		if err != nil {
+			return enrichItemResult(ItemResult{
+				Name:         dirName,
+				Path:         dirPath,
+				Status:       StatusInvalidMcap,
+				ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
+			}, sourceBucket)
 		}
-		fileCount++
-		name := entry.Name()
-		if IsFinMcap(name) {
-			finFiles = append(finFiles, name)
-		} else if strings.HasSuffix(name, ".mcap") {
-			otherMcap = append(otherMcap, name)
-		}
-	})
-	if err != nil {
-		return enrichItemResult(ItemResult{
-			Name:         dirName,
-			Path:         dirPath,
-			Status:       StatusInvalidMcap,
-			ErrorMessage: fmt.Sprintf("读取目录失败: %v", err),
-		}, sourceBucket)
+		sort.Strings(finFiles)
+		sort.Strings(otherMcap)
 	}
-	sort.Strings(finFiles)
-	sort.Strings(otherMcap)
 
 	if len(finFiles) == 0 {
 		msg := "未找到 *.FIN.mcap"
@@ -459,7 +514,10 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 		fullPath := filepath.Join(dirPath, finFiles[0])
 		var finSize int64
 		var finMtimeNS int64
-		if statInfo, statErr := os.Stat(fullPath); statErr == nil {
+		if finInfo != nil {
+			finSize = finInfo.Size()
+			finMtimeNS = finInfo.ModTime().UnixNano()
+		} else if statInfo, statErr := os.Stat(fullPath); statErr == nil {
 			finSize = statInfo.Size()
 			finMtimeNS = statInfo.ModTime().UnixNano()
 		}
@@ -486,6 +544,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 			}
 		}
 		if !cacheHit {
+			var err error
 			parsed, err = parser.ParseVideoDurations(fullPath)
 			if err != nil {
 				return enrichItemResult(ItemResult{

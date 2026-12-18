@@ -203,7 +203,7 @@ type EpisodeRow struct {
 	FileName          string  `json:"fileName"`          // 主 FIN 文件名
 	RelativeFile      string  `json:"relativeFile"`      // 相对根目录的 FIN 路径
 	File              string  `json:"file"`              // 主 FIN 绝对路径
-	Size              int64   `json:"size"`              // 主 FIN 文件字节数
+	Size              int64   `json:"size"`              // 数据包待上传文件总字节数（含 FIN.mcap 等有效文件，排除 SYNC.mcap 等非 FIN 文件）
 	MtimeMs           float64 `json:"mtimeMs"`           // 主 FIN 修改时间毫秒值
 	Status            string  `json:"status"`            // 质检状态（pass/fail/pending）
 	Uploaded          bool    `json:"uploaded"`          // 是否已存在有效上传回执

@@ -84,37 +84,80 @@ func isIgnoredUploadDir(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.EqualFold(name, "yujian")
 }
 
-func enumerateFinalsCtx(ctx context.Context, directory string, out []string) ([]string, error) {
+func entryModeType(entry os.DirEntry, fullPath string) (os.FileMode, bool) {
+	typ := entry.Type()
+	if typ != 0 {
+		return typ, true
+	}
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return 0, false
+	}
+	return info.Mode(), true
+}
+
+type episodeScanAssets struct {
+	finals    []string
+	finInfos  map[string]os.FileInfo
+	totalSize int64
+}
+
+// enumerateEpisodeAssetsCtx 递归遍历目录（不限制嵌套深度），在单次遍历中收集 *FIN.mcap（含 FileInfo）
+// 以及全部待上传普通文件（按 isIgnoredUploadEntry 与 isExcludedUploadMcap 过滤，排除 SYNC.mcap 等非 FIN.mcap）的总字节数。
+func enumerateEpisodeAssetsCtx(ctx context.Context, directory string, out *episodeScanAssets) error {
 	if ctx != nil && ctx.Err() != nil {
-		return out, ctx.Err()
+		return ctx.Err()
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return out, err
+		return err
 	}
 	for _, entry := range entries {
 		if ctx != nil && ctx.Err() != nil {
-			return out, ctx.Err()
+			return ctx.Err()
 		}
 		name := entry.Name()
 		if isIgnoredUploadDir(name) {
 			continue
 		}
 		full := filepath.Join(directory, name)
-		info, lerr := os.Lstat(full)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+		mode, ok := entryModeType(entry, full)
+		if !ok || mode&os.ModeSymlink != 0 {
 			continue
 		}
-		if info.IsDir() {
-			out, err = enumerateFinalsCtx(ctx, full, out)
-			if err != nil {
-				return out, err
+		if mode.IsDir() {
+			if isIgnoredUploadEntry(name) {
+				continue
 			}
-		} else if info.Mode().IsRegular() && isFinMcapName(name) {
-			out = append(out, full)
+			if err := enumerateEpisodeAssetsCtx(ctx, full, out); err != nil {
+				return err
+			}
+			continue
+		}
+		if !mode.IsRegular() {
+			continue
+		}
+		ignored := isIgnoredUploadEntry(name)
+		isFin := isFinMcapName(name)
+		excludedMcap := isExcludedUploadMcap(name)
+		if (ignored && !isFin) || excludedMcap {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr == nil && !ignored {
+			out.totalSize += info.Size()
+		}
+		if isFin {
+			out.finals = append(out.finals, full)
+			if ierr == nil {
+				if out.finInfos == nil {
+					out.finInfos = make(map[string]os.FileInfo, 2)
+				}
+				out.finInfos[full] = info
+			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 func isDirInside(root, target string) bool {
@@ -721,12 +764,14 @@ func (a *scanProgressAggregator) snapshotLocked() UploadScanProgress {
 }
 
 type scanEpisodeWork struct {
-	relID    string
-	taskName string
-	uuid     string
-	dir      string
-	files    []string
-	isFail   bool
+	relID     string
+	taskName  string
+	uuid      string
+	dir       string
+	files     []string
+	finInfo   os.FileInfo
+	totalSize int64
+	isFail    bool
 }
 
 // scanRootState 单协程顺序扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）；返回是否完整扫完（未取消）
@@ -777,7 +822,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 	var work []scanEpisodeWork
 	seenWork := make(map[string]bool)
 
-	// 阶段 1：单线程顺序枚举任务目录与 FIN.mcap，先得出总条数
+	// 阶段 1：单线程顺序枚举任务目录与各 UUID 目录（保留任意嵌套深度，单次遍历同时汇总 FIN.mcap 与待上传总大小）
 	for _, taskEntry := range taskEntries {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -787,54 +832,63 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			continue
 		}
 		taskDir := filepath.Join(root, taskName)
-		tInfo, lerr := os.Lstat(taskDir)
-		if lerr != nil || tInfo.Mode()&os.ModeSymlink != 0 || !tInfo.IsDir() {
+		tMode, ok := entryModeType(taskEntry, taskDir)
+		if !ok || tMode&os.ModeSymlink != 0 || !tMode.IsDir() {
 			continue
 		}
 
-		finals, ferr := enumerateFinalsCtx(ctx, taskDir, nil)
-		if ferr != nil {
+		epEntries, rerr := os.ReadDir(taskDir)
+		if rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s 失败: %v", taskName, rerr))
+			continue
+		}
+		sort.Slice(epEntries, func(i, j int) bool {
+			return epEntries[i].Name() < epEntries[j].Name()
+		})
+
+		for _, epEntry := range epEntries {
 			if ctx != nil && ctx.Err() != nil {
 				return false
 			}
-			warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s 失败: %v", taskName, ferr))
-			continue
-		}
-
-		grouped := make(map[string][]string)
-		for _, fPath := range finals {
-			rel, rerr := filepath.Rel(taskDir, fPath)
-			if rerr != nil {
+			epName := epEntry.Name()
+			if isIgnoredUploadDir(epName) {
 				continue
 			}
-			parts := strings.Split(filepath.ToSlash(rel), "/")
-			if len(parts) <= 1 {
-				warnings = append(warnings, fmt.Sprintf("%s 下的 %s 未位于 UUID 子目录，已跳过。", taskName, filepath.Base(fPath)))
+			epFull := filepath.Join(taskDir, epName)
+			eMode, eok := entryModeType(epEntry, epFull)
+			if !eok || eMode&os.ModeSymlink != 0 {
 				continue
 			}
-			epDir := filepath.Join(taskDir, parts[0])
-			epRel, _ := filepath.Rel(root, epDir)
-			key := filepath.ToSlash(epRel)
-			grouped[key] = append(grouped[key], fPath)
-		}
+			if !eMode.IsDir() {
+				if eMode.IsRegular() && isFinMcapName(epName) {
+					warnings = append(warnings, fmt.Sprintf("%s 下的 %s 未位于 UUID 子目录，已跳过。", taskName, epName))
+				}
+				continue
+			}
 
-		groupKeys := make([]string, 0, len(grouped))
-		for relID := range grouped {
-			groupKeys = append(groupKeys, relID)
-		}
-		sort.Strings(groupKeys)
-		for _, relID := range groupKeys {
-			files := grouped[relID]
-			sort.Strings(files)
-			dir := filepath.Join(root, filepath.FromSlash(relID))
+			var assets episodeScanAssets
+			if ferr := enumerateEpisodeAssetsCtx(ctx, epFull, &assets); ferr != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return false
+				}
+				warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s/%s 失败: %v", taskName, epName, ferr))
+				continue
+			}
+			if len(assets.finals) == 0 {
+				continue
+			}
+			sort.Strings(assets.finals)
+			relID := taskName + "/" + epName
 			seenWork[relID] = true
 			work = append(work, scanEpisodeWork{
-				relID:    relID,
-				taskName: taskName,
-				uuid:     filepath.Base(dir),
-				dir:      dir,
-				files:    files,
-				isFail:   false,
+				relID:     relID,
+				taskName:  taskName,
+				uuid:      epName,
+				dir:       epFull,
+				files:     assets.finals,
+				finInfo:   assets.finInfos[assets.finals[0]],
+				totalSize: assets.totalSize,
+				isFail:    false,
 			})
 		}
 		if agg != nil {
@@ -857,8 +911,8 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 					continue
 				}
 				ftDir := filepath.Join(failRoot, ftName)
-				ftInfo, lerr := os.Lstat(ftDir)
-				if lerr != nil || ftInfo.Mode()&os.ModeSymlink != 0 || !ftInfo.IsDir() {
+				ftMode, ftOK := entryModeType(ft, ftDir)
+				if !ftOK || ftMode&os.ModeSymlink != 0 || !ftMode.IsDir() {
 					continue
 				}
 				epEntries, _ := os.ReadDir(ftDir)
@@ -874,8 +928,8 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 						continue
 					}
 					epDir := filepath.Join(ftDir, epName)
-					epInfo, elerr := os.Lstat(epDir)
-					if elerr != nil || epInfo.Mode()&os.ModeSymlink != 0 || !epInfo.IsDir() {
+					epMode, epOK := entryModeType(ep, epDir)
+					if !epOK || epMode&os.ModeSymlink != 0 || !epMode.IsDir() {
 						continue
 					}
 					relID := ftName + "/" + epName
@@ -883,22 +937,25 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 						warnings = append(warnings, fmt.Sprintf("原目录与 fail_data 同时存在 %s，请核对，归档未合并。", relID))
 						continue
 					}
-					files, ferr := enumerateFinalsCtx(ctx, epDir, nil)
+					var assets episodeScanAssets
+					ferr := enumerateEpisodeAssetsCtx(ctx, epDir, &assets)
 					if ferr != nil && ctx != nil && ctx.Err() != nil {
 						return false
 					}
-					if len(files) == 0 {
+					if len(assets.finals) == 0 {
 						continue
 					}
-					sort.Strings(files)
+					sort.Strings(assets.finals)
 					seenWork[relID] = true
 					work = append(work, scanEpisodeWork{
-						relID:    relID,
-						taskName: ftName,
-						uuid:     epName,
-						dir:      epDir,
-						files:    files,
-						isFail:   true,
+						relID:     relID,
+						taskName:  ftName,
+						uuid:      epName,
+						dir:       epDir,
+						files:     assets.finals,
+						finInfo:   assets.finInfos[assets.finals[0]],
+						totalSize: assets.totalSize,
+						isFail:    true,
 					})
 				}
 				if agg != nil {
@@ -919,12 +976,16 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			return false
 		}
 		file := item.files[0]
-		fInfo, serr := os.Stat(file)
-		if serr != nil {
-			if agg != nil {
-				agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
+		fInfo := item.finInfo
+		if fInfo == nil {
+			var serr error
+			fInfo, serr = os.Stat(file)
+			if serr != nil {
+				if agg != nil {
+					agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
+				}
+				continue
 			}
-			continue
 		}
 
 		var status, stateErr, relFile string
@@ -942,7 +1003,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			} else {
 				status = st
 				if status == "pass" {
-					if rec, recErr := ReadUploadReceipt(item.dir, file); recErr == nil && rec != nil {
+					if rec, recErr := readUploadReceiptWithInfo(item.dir, file, fInfo); recErr == nil && rec != nil {
 						uploaded = true
 					}
 				}
@@ -961,6 +1022,10 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			startUnix = timing.StartTimeUnix
 			endUnix = timing.EndTimeUnix
 		}
+		displaySize := item.totalSize
+		if displaySize <= 0 {
+			displaySize = fInfo.Size()
+		}
 		episodes[item.relID] = EpisodeRow{
 			ID:                item.relID,
 			Root:              root,
@@ -971,7 +1036,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			FileName:          filepath.Base(file),
 			RelativeFile:      filepath.ToSlash(relFile),
 			File:              file,
-			Size:              fInfo.Size(),
+			Size:              displaySize,
 			MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
 			Status:            status,
 			Uploaded:          uploaded,

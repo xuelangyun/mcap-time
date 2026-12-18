@@ -568,9 +568,16 @@ func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]
 
 // ComputeRecordingIdentity 生成用于核对上传回执的录制身份指纹
 func ComputeRecordingIdentity(directory, finalFile string) (RecordingIdentity, error) {
-	info, err := os.Stat(finalFile)
-	if err != nil {
-		return RecordingIdentity{}, err
+	return computeRecordingIdentityWithInfo(directory, finalFile, nil)
+}
+
+func computeRecordingIdentityWithInfo(directory, finalFile string, info os.FileInfo) (RecordingIdentity, error) {
+	if info == nil {
+		var err error
+		info, err = os.Stat(finalFile)
+		if err != nil {
+			return RecordingIdentity{}, err
+		}
 	}
 	rel, err := filepath.Rel(directory, finalFile)
 	if err != nil {
@@ -599,9 +606,13 @@ func ComputeRecordingIdentity(directory, finalFile string) (RecordingIdentity, e
 
 // ReadUploadReceipt 读取并校验数据目录下的 .qc_upload.json 回执，无效或不匹配则返回 nil
 func ReadUploadReceipt(directory, finalFile string) (*UploadReceipt, error) {
+	return readUploadReceiptWithInfo(directory, finalFile, nil)
+}
+
+func readUploadReceiptWithInfo(directory, finalFile string, info os.FileInfo) (*UploadReceipt, error) {
 	receiptPath := filepath.Join(directory, uploadReceiptFile)
-	info, err := RegularFileInfo(receiptPath)
-	if err != nil || info == nil {
+	rInfo, err := RegularFileInfo(receiptPath)
+	if err != nil || rInfo == nil {
 		return nil, err
 	}
 	raw, err := os.ReadFile(receiptPath)
@@ -615,7 +626,7 @@ func ReadUploadReceipt(directory, finalFile string) (*UploadReceipt, error) {
 	if receipt.Status != "complete" || receipt.UploadID == "" || receipt.Prefix == "" {
 		return nil, nil
 	}
-	id, err := ComputeRecordingIdentity(directory, finalFile)
+	id, err := computeRecordingIdentityWithInfo(directory, finalFile, info)
 	if err != nil {
 		return nil, err
 	}
