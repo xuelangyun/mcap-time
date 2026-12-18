@@ -504,13 +504,16 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function applySnapshot(snap) {
     if (!snap) return;
     liveState = snap;
+    let logsChanged = false;
     if (snap.logsReset) {
       logLines = Array.isArray(snap.logs) ? [...snap.logs] : [];
+      logsChanged = true;
     } else if (Array.isArray(snap.logs) && snap.logs.length > 0) {
       logLines.push(...snap.logs);
       if (logLines.length > MAX_LOG_LINES) {
         logLines = logLines.slice(logLines.length - MAX_LOG_LINES);
       }
+      logsChanged = true;
     }
 
     const activeTotal = (snap.summary?.activeCount || 0) + (snap.summary?.queuedCount || 0);
@@ -520,7 +523,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     renderCloudBar(snap);
     renderProgressAndKPIs(snap);
-    renderLogs();
+    if (logsChanged) {
+      renderLogs();
+    }
     if (el.uploadOssConfigDialog.open) {
       renderOssConfigDialog(snap);
     }

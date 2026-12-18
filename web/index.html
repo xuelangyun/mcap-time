@@ -364,54 +364,59 @@
         </div>
         <div class="upload-roots-bar" id="uploadRootsList" aria-label="已挂载上传目录" hidden></div>
 
-        <div class="upload-progress-box is-idle">
-          <div class="upload-progress-head">
-            <span id="uploadProgressLabel">等待任务</span>
-            <span class="tabular mono" id="uploadProgressStats">0.0% · 0 B / 0 B</span>
+        <div class="upload-status-row">
+          <div class="upload-progress-box is-idle">
+            <div class="upload-progress-panel">
+              <div class="upload-progress-head">
+                <span id="uploadProgressLabel">等待任务</span>
+                <span class="tabular mono" id="uploadProgressStats">0.0% · 0 B / 0 B</span>
+              </div>
+              <progress id="uploadTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="当前目录传输总进度"></progress>
+              <div class="upload-progress-sub">
+                <span id="uploadQueueDetail">活跃 0 · 等待 0 · 暂停或重试 0</span>
+                <span class="mono" id="uploadTuneDetail">分片自动分配（4~64 MiB，1~12 路）</span>
+              </div>
+            </div>
           </div>
-          <progress id="uploadTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="当前目录传输总进度"></progress>
-          <div class="upload-progress-sub">
-            <span id="uploadQueueDetail">活跃 0 · 等待 0 · 暂停或重试 0</span>
-            <span class="mono" id="uploadTuneDetail">分片自动分配（4~64 MiB，1~12 路）</span>
-          </div>
-          <details id="uploadLogDetails" class="upload-log-inline">
-            <summary class="upload-log-summary">
-              <span class="upload-log-title">实时上传日志（<span id="uploadLogCount">0</span> 条）</span>
-              <span class="upload-log-actions">
-                <button type="button" id="uploadCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
-                <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
-              </span>
-            </summary>
-            <pre id="uploadLogBox" class="upload-log-box mono" aria-live="off"></pre>
-          </details>
-        </div>
-      </section>
 
-      <section class="stats-kpi-grid" aria-label="上传时长与速率统计">
-        <div class="kpi-card is-primary">
-          <span class="kpi-label">当前目录合格时长</span>
-          <strong class="kpi-value tabular mono" id="upKpiPassDuration">00:00:00</strong>
-          <span class="kpi-sub tabular" id="upKpiPassSub">0 条合格</span>
+          <div class="stats-kpi-grid upload-kpi-strip" role="region" aria-label="上传时长与速率统计">
+            <div class="kpi-card is-primary">
+              <span class="kpi-label">目录合格</span>
+              <strong class="kpi-value tabular mono" id="upKpiPassDuration">00:00:00</strong>
+              <span class="kpi-sub tabular" id="upKpiPassSub">0 条合格</span>
+            </div>
+            <div class="kpi-card is-ok">
+              <span class="kpi-label">已上传</span>
+              <strong class="kpi-value tabular mono" id="upKpiUploadedDuration">00:00:00</strong>
+              <span class="kpi-sub tabular" id="upKpiUploadedSub">0 条已完成</span>
+            </div>
+            <div class="kpi-card is-warn">
+              <span class="kpi-label">待上传</span>
+              <strong class="kpi-value tabular mono" id="upKpiPendingDuration">00:00:00</strong>
+              <span class="kpi-sub tabular" id="upKpiPendingSub">0 条待传</span>
+            </div>
+            <div class="kpi-card is-speed">
+              <span class="kpi-label">实时速率</span>
+              <strong class="kpi-value tabular mono" id="upKpiSpeed">0.00 MB/s</strong>
+              <span class="kpi-sub tabular" id="upKpiSpeedSub">0.0 Mbps · ETA -</span>
+            </div>
+            <div class="kpi-card is-cloud">
+              <span class="kpi-label">云端累计</span>
+              <strong class="kpi-value tabular mono" id="upKpiCloudDuration">00:00:00</strong>
+              <span class="kpi-sub tabular" id="upKpiCloudSub">以云端验收为准</span>
+            </div>
+          </div>
         </div>
-        <div class="kpi-card is-ok">
-          <span class="kpi-label">已上传合格时长</span>
-          <strong class="kpi-value tabular mono" id="upKpiUploadedDuration">00:00:00</strong>
-          <span class="kpi-sub tabular" id="upKpiUploadedSub">0 条已完成</span>
-        </div>
-        <div class="kpi-card is-warn">
-          <span class="kpi-label">待上传合格时长</span>
-          <strong class="kpi-value tabular mono" id="upKpiPendingDuration">00:00:00</strong>
-          <span class="kpi-sub tabular" id="upKpiPendingSub">0 条待传</span>
-        </div>
-        <div class="kpi-card is-speed">
-          <span class="kpi-label">实时上传速率</span>
-          <strong class="kpi-value tabular mono" id="upKpiSpeed">0.00 MB/s</strong>
-          <span class="kpi-sub tabular" id="upKpiSpeedSub">0.0 Mbps · ETA -</span>
-        </div>
-        <div class="kpi-card is-cloud">
-          <span class="kpi-label">云端账号累计合格</span>
-          <strong class="kpi-value tabular mono" id="upKpiCloudDuration">00:00:00</strong>
-          <span class="kpi-sub tabular" id="upKpiCloudSub">以云端验收为准</span>
+
+        <div class="upload-log-panel" aria-label="实时上传日志">
+          <div class="upload-log-head">
+            <span class="upload-log-title">实时上传日志（<span id="uploadLogCount">0</span> 条）</span>
+            <span class="upload-log-actions">
+              <button type="button" id="uploadCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
+              <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
+            </span>
+          </div>
+          <pre id="uploadLogBox" class="upload-log-box mono" aria-live="off"></pre>
         </div>
       </section>
 

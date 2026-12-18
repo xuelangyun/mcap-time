@@ -2590,16 +2590,19 @@ dialog::backdrop {
 }
 
 #uploadPanel .stats-kpi-grid {
-  gap: 0.62rem;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.42rem;
 }
 
 #uploadPanel .kpi-card {
   position: relative;
   overflow: hidden;
-  padding: 0.68rem 0.85rem 0.65rem;
-  gap: 0.2rem;
-  border-radius: 10px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  min-width: 0;
+  justify-content: center;
+  padding: 0.42rem 0.56rem 0.4rem;
+  gap: 0.1rem;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 
@@ -2607,7 +2610,7 @@ dialog::backdrop {
   content: "";
   position: absolute;
   inset: 0 0 auto 0;
-  height: 3px;
+  height: 2px;
   background: var(--border-strong);
 }
 
@@ -2637,14 +2640,29 @@ dialog::backdrop {
 }
 
 #uploadPanel .kpi-label {
-  font-size: 0.75rem;
+  font-size: 0.7rem;
+  line-height: 1.2;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #uploadPanel .kpi-value {
-  font-size: 1.24rem;
-  line-height: 1.25;
-  letter-spacing: -0.01em;
+  font-size: 1.02rem;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#uploadPanel .kpi-sub {
+  font-size: 0.68rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 #uploadPanel .kpi-card.is-speed .kpi-value {
@@ -2896,12 +2914,20 @@ dialog::backdrop {
   color: var(--err-text);
 }
 
-/* 总进度条与实时日志面板 */
+/* 上行：左紧凑进度条 + 右 5 个简洁 KPI；下行：全宽实时日志 */
+.upload-status-row {
+  display: grid;
+  grid-template-columns: minmax(260px, 32%) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0.55rem;
+}
+
 .upload-progress-box {
   display: flex;
   flex-direction: column;
-  gap: 0.42rem;
-  padding: 0.65rem 0.82rem;
+  justify-content: center;
+  min-width: 0;
+  padding: 0.42rem 0.68rem;
   border: 1px solid var(--border);
   border-inline-start: 3px solid var(--border-strong);
   border-radius: 8px;
@@ -2909,19 +2935,16 @@ dialog::backdrop {
   transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 
-.upload-progress-box.is-idle {
-  gap: 0.25rem;
-  padding: 0.42rem 0.72rem;
+.upload-progress-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.28rem;
+  min-width: 0;
 }
 
-.upload-progress-box.is-idle .upload-progress-bar,
-.upload-progress-box.is-idle .upload-progress-sub {
-  display: none;
-}
-
-.upload-progress-box.is-idle .upload-log-inline {
-  margin-top: 0;
-  padding-top: 0.2rem;
+.upload-progress-box.is-idle .upload-progress-bar {
+  opacity: 0.65;
 }
 
 .upload-progress-box.is-active {
@@ -2945,7 +2968,7 @@ dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.35rem 0.75rem;
+  gap: 0.3rem 0.65rem;
   font-size: 0.8rem;
 }
 
@@ -2969,14 +2992,14 @@ dialog::backdrop {
 
 .upload-progress-sub {
   color: var(--text-muted);
-  font-size: 0.75rem;
+  font-size: 0.74rem;
 }
 
 .upload-progress-bar {
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
-  height: 10px;
+  height: 7px;
   border: 0;
   border-radius: 999px;
   overflow: hidden;
@@ -3016,63 +3039,48 @@ dialog::backdrop {
   background: linear-gradient(90deg, #d97706, #f59e0b);
 }
 
-.upload-log-inline {
-  margin-top: 0.18rem;
+.upload-log-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   padding-top: 0.36rem;
   border-top: 1px dashed var(--border);
 }
 
-.upload-log-summary {
+.upload-log-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  cursor: pointer;
+  gap: 0.4rem;
   font-weight: 600;
-  font-size: 0.78rem;
+  font-size: 0.74rem;
+  line-height: 1.2;
   color: var(--text-muted);
-  padding: 0.16rem 0.28rem;
-  border-radius: 6px;
-  list-style: none;
-  user-select: none;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.upload-log-summary:hover {
-  background: rgba(15, 23, 42, 0.04);
-  color: var(--text);
-}
-
-.upload-log-summary::-webkit-details-marker {
-  display: none;
-}
-
-.upload-log-title::before {
-  content: "▸";
-  display: inline-block;
-  margin-inline-end: 0.38rem;
-  transition: transform 0.15s ease;
-}
-
-.upload-log-inline[open] .upload-log-title::before {
-  transform: rotate(90deg);
 }
 
 .upload-log-actions {
   display: inline-flex;
-  gap: 0.25rem;
+  gap: 0.2rem;
+}
+
+.upload-log-actions .btn-sm {
+  padding: 0.08rem 0.36rem;
+  font-size: 0.72rem;
+  line-height: 1.2;
+  min-height: auto;
 }
 
 .upload-log-box {
-  margin: 0.42rem 0 0;
-  padding: 0.58rem 0.75rem;
-  max-height: 200px;
+  margin: 0.22rem 0 0;
+  padding: 0.32rem 0.56rem;
+  height: 62px;
   overflow: auto;
   border: 1px solid #1e293b;
-  border-radius: 8px;
+  border-radius: 6px;
   background: #0f172a;
   color: #dbe7f8;
-  font-size: 0.74rem;
-  line-height: 1.48;
+  font-size: 0.72rem;
+  line-height: 1.38;
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -3406,8 +3414,12 @@ dialog::backdrop {
 }
 
 @media (max-width: 1180px) {
+  .upload-status-row {
+    grid-template-columns: 1fr;
+  }
+
   #uploadPanel .stats-kpi-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 
   .upload-toolbar-card .stats-actions-right {
