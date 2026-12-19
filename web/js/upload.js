@@ -524,38 +524,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   function connectEvents() {
     if (eventSource) return;
     eventSource = new EventSource("/api/upload/events");
-    eventSource.addEventListener("state", (evt) => {
-      try {
-        const snap = JSON.parse(evt.data);
-        applySnapshot(snap);
-      } catch (_) {
-        // 忽略无效帧
-      }
-    });
-    eventSource.addEventListener("progress", (evt) => {
-      try {
-        const prog = JSON.parse(evt.data);
-        applyProgress(prog);
-      } catch (_) {
-        // 忽略无效进度帧
-      }
-    });
-    eventSource.addEventListener("patch", (evt) => {
-      try {
-        const patch = JSON.parse(evt.data);
-        applyPatch(patch);
-      } catch (_) {
-        // 忽略无效增量补丁帧
-      }
-    });
-    eventSource.addEventListener("log", (evt) => {
-      try {
-        const payload = JSON.parse(evt.data);
-        logPanel.applyEvent(payload);
-      } catch (_) {
-        // 忽略无效日志帧
-      }
-    });
+    const onJSON = (type, handler) => {
+      eventSource.addEventListener(type, (evt) => {
+        try {
+          handler(JSON.parse(evt.data));
+        } catch (_) {
+          // 忽略无效帧
+        }
+      });
+    };
+    onJSON("state", applySnapshot);
+    onJSON("progress", applyProgress);
+    onJSON("patch", applyPatch);
+    onJSON("log", (payload) => logPanel.applyEvent(payload));
     eventSource.onerror = () => {
       closeEvents();
       if (!reconnectTimer) {
@@ -578,6 +559,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
   }
 
+  function syncActiveBadge(summary) {
+    const activeTotal = (summary?.activeCount || 0) + (summary?.queuedCount || 0);
+    state.uploadActiveCount = summary?.activeCount || 0;
+    setText(el.uploadActiveBadge, activeTotal);
+    el.uploadActiveBadge.hidden = activeTotal === 0;
+  }
+
   function rebuildTaskIndexes(tasks) {
     liveTaskMap = new Map();
     liveTaskIndexMap = new Map();
@@ -595,6 +583,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
   }
 
+  function upsertById(list, indexMap, items, valueMap = null) {
+    for (const item of items) {
+      const idx = indexMap.get(item.id);
+      if (idx !== undefined && list[idx]?.id === item.id) {
+        list[idx] = item;
+      } else {
+        indexMap.set(item.id, list.length);
+        list.push(item);
+      }
+      if (valueMap) valueMap.set(item.id, item);
+    }
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
     const reusedEpisodes = Boolean(snap.library?.episodesOmitted && liveState?.library?.episodes);
@@ -602,11 +603,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       snap.library.episodes = liveState.library.episodes;
     }
     const reusedTasks = Boolean(snap.tasksOmitted && Array.isArray(liveState?.tasks));
-    if (reusedTasks) {
-      snap.tasks = liveState.tasks;
-    } else if (!Array.isArray(snap.tasks)) {
-      snap.tasks = [];
-    }
+    snap.tasks = reusedTasks ? liveState.tasks : (Array.isArray(snap.tasks) ? snap.tasks : []);
     liveState = snap;
     if (!reusedTasks || liveTaskIndexMap.size !== snap.tasks.length) {
       rebuildTaskIndexes(snap.tasks);
@@ -623,16 +620,11 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       });
     }
 
-    const activeTotal = (snap.summary?.activeCount || 0) + (snap.summary?.queuedCount || 0);
-    state.uploadActiveCount = snap.summary?.activeCount || 0;
-    setText(el.uploadActiveBadge, activeTotal);
-    el.uploadActiveBadge.hidden = activeTotal === 0;
-
+    syncActiveBadge(snap.summary);
     if (document.hidden) {
       pendingSnapshotRender = true;
       return;
     }
-
     pendingSnapshotRender = false;
     scheduleRender();
   }
@@ -643,51 +635,20 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     liveState.paused = Boolean(patch.paused);
 
     if (Array.isArray(patch.episodes) && patch.episodes.length > 0) {
-      if (!liveState.library) {
-        liveState.library = { episodes: [] };
-      }
-      if (!Array.isArray(liveState.library.episodes)) {
-        liveState.library.episodes = [];
-      }
-      const episodes = liveState.library.episodes;
-      for (const ep of patch.episodes) {
-        const idx = liveEpisodeIndexMap.get(ep.id);
-        if (idx !== undefined && episodes[idx]?.id === ep.id) {
-          episodes[idx] = ep;
-        } else {
-          liveEpisodeIndexMap.set(ep.id, episodes.length);
-          episodes.push(ep);
-        }
-      }
+      if (!liveState.library) liveState.library = { episodes: [] };
+      if (!Array.isArray(liveState.library.episodes)) liveState.library.episodes = [];
+      upsertById(liveState.library.episodes, liveEpisodeIndexMap, patch.episodes);
     }
-
     if (Array.isArray(patch.tasks) && patch.tasks.length > 0) {
-      if (!Array.isArray(liveState.tasks)) {
-        liveState.tasks = [];
-      }
-      const tasks = liveState.tasks;
-      for (const task of patch.tasks) {
-        const idx = liveTaskIndexMap.get(task.id);
-        if (idx !== undefined && tasks[idx]?.id === task.id) {
-          tasks[idx] = task;
-        } else {
-          liveTaskIndexMap.set(task.id, tasks.length);
-          tasks.push(task);
-        }
-        liveTaskMap.set(task.id, task);
-      }
+      if (!Array.isArray(liveState.tasks)) liveState.tasks = [];
+      upsertById(liveState.tasks, liveTaskIndexMap, patch.tasks, liveTaskMap);
     }
 
-    const activeTotal = (liveState.summary?.activeCount || 0) + (liveState.summary?.queuedCount || 0);
-    state.uploadActiveCount = liveState.summary?.activeCount || 0;
-    setText(el.uploadActiveBadge, activeTotal);
-    el.uploadActiveBadge.hidden = activeTotal === 0;
-
+    syncActiveBadge(liveState.summary);
     if (document.hidden) {
       pendingSnapshotRender = true;
       return;
     }
-
     scheduleRender();
   }
 
@@ -732,10 +693,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       pendingProgressIds.add(at.id);
     }
 
-    const activeTotal = (liveState.summary?.activeCount || 0) + (liveState.summary?.queuedCount || 0);
-    state.uploadActiveCount = liveState.summary?.activeCount || 0;
-    setText(el.uploadActiveBadge, activeTotal);
-    el.uploadActiveBadge.hidden = activeTotal === 0;
+    syncActiveBadge(liveState.summary);
 
     if (document.hidden) {
       pendingSnapshotRender = true;
