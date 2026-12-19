@@ -180,7 +180,10 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
-	m.sse = newSSEHub(m.captureSnapshotForSSE, m.captureProgressForSSE, m.logBuf)
+	m.sse = newSSEHub(m.captureSnapshotForSSE, m.captureProgressForSSE, m.capturePatchForSSE, m.logBuf)
+	m.library.SetOnEpisodeMutated(func(id string) {
+		m.sse.NotifyEpisodePatch(id)
+	})
 
 	cloudCli, err := NewCloudClient(CloudClientOptions{
 		Store:             opts.Store,
@@ -191,6 +194,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		HTTPClient:        opts.CloudHTTPClient,
 		OnChange: func() {
 			m.onCloudStateChanged()
+		},
+		OnTaskChange: func(id string) {
+			m.sse.NotifyTaskPatch(id)
 		},
 		OnVersionFollow: func(oldVer, newVer string) {
 			m.settingsMu.Lock()
@@ -1213,7 +1219,7 @@ func (m *Manager) wake() {
 				}
 				m.mu.Unlock()
 				m.wake()
-				m.sse.Notify()
+				m.sse.NotifyTaskPatch(ep.ID)
 			}()
 			m.processEpisode(tctx, ep, h)
 		}(row, taskCtx, handle)
@@ -3456,6 +3462,78 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	}, activeCount > 0 || (scanProg != nil && scanProg.Active)
 }
 
+// capturePatchForSSE 构造单条状态跃迁的轻量增量补丁（仅携带本轮脏 ID 的完整对象与最新汇总）
+func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSnapshot, bool) {
+	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
+	taskStates := m.cloud.UploadStateSnapshots()
+	stateByID := make(map[string]UploadTaskState, len(taskStates))
+	for _, st := range taskStates {
+		stateByID[st.ID] = st
+	}
+
+	m.mu.Lock()
+	activeCount := len(m.active)
+	queuedCount := len(m.queue)
+	activeIDs := make(map[string]struct{}, activeCount)
+	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	queueIDs := make(map[string]struct{}, queuedCount)
+	for id := range m.queue {
+		queueIDs[id] = struct{}{}
+	}
+	batchDoneBytes := m.batchDoneBytes
+	paused := m.paused
+	netNotice := m.netWaitNotice
+	scanActive := m.scanProgress != nil && m.scanProgress.Active
+	var partPlans []UploadPartPlan
+	for _, h := range m.active {
+		if h.plan.PartSize > 0 {
+			partPlans = append(partPlans, h.plan)
+		}
+	}
+	m.mu.Unlock()
+
+	sum := m.computeSummaryFromVisitor(summaryBuildInput{
+		stateByID:       stateByID,
+		taskStates:      taskStates,
+		activeIDs:       activeIDs,
+		queueIDs:        queueIDs,
+		batchDoneBytes:  batchDoneBytes,
+		paused:          paused,
+		netNotice:       netNotice,
+		activeFileSlots: activeFileSlots,
+		fileSlotLimit:   fileSlotLimit,
+		partPlans:       partPlans,
+	}, m.library.VisitEpisodes)
+
+	var episodes []EpisodeRow
+	if len(episodeIDs) > 0 {
+		episodes = make([]EpisodeRow, 0, len(episodeIDs))
+		for _, id := range episodeIDs {
+			if ep, ok := m.library.EpisodeByID(id); ok {
+				episodes = append(episodes, ep)
+			}
+		}
+	}
+	var tasks []UploadTaskState
+	if len(taskIDs) > 0 {
+		tasks = make([]UploadTaskState, 0, len(taskIDs))
+		for _, id := range taskIDs {
+			if st, ok := stateByID[id]; ok {
+				tasks = append(tasks, st)
+			}
+		}
+	}
+
+	return LivePatchSnapshot{
+		Summary:  sum,
+		Episodes: episodes,
+		Tasks:    tasks,
+		Paused:   paused,
+	}, activeCount > 0 || scanActive
+}
+
 func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	cSnap := m.cloud.Snapshot()
 	libSnap := m.library.Snapshot()
@@ -3530,6 +3608,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 		OSSConfig:    buildOSSConfigSnapshot(cSnap, settings, lastAuth),
 		Library:      libSnap,
 		Summary:      sum,
+		TasksVersion: m.cloud.TasksVersion(),
 		Tasks:        taskStates,
 		Paused:       paused,
 		ScanProgress: scanProg,

@@ -256,6 +256,14 @@ type LiveProgressSnapshot struct {
 	ScanProgress *UploadScanProgress  `json:"scanProgress,omitempty"` // 目录扫描实时进度
 }
 
+// LivePatchSnapshot 描述单条状态跃迁（event: patch）推送的轻量增量补丁
+type LivePatchSnapshot struct {
+	Summary  UploadSummaryStats `json:"summary"`            // 最新 KPI 与总进度汇总
+	Episodes []EpisodeRow       `json:"episodes,omitempty"` // 本轮发生原地变更的完整条目列表
+	Tasks    []UploadTaskState  `json:"tasks,omitempty"`    // 本轮发生持久状态跃迁的完整任务列表
+	Paused   bool               `json:"paused"`             // 是否手动全局暂停
+}
+
 // UploadSummaryStats 描述上传面板顶部 KPI 汇总与总进度
 type UploadSummaryStats struct {
 	TotalCount              int     `json:"totalCount"`              // 扫描到的总条目数
@@ -373,7 +381,9 @@ type LiveStateSnapshot struct {
 	OSSConfig    OSSConfigSnapshot   `json:"ossConfig"`              // OSS 上传配置与授权摘要
 	Library      LibrarySnapshot     `json:"library"`                // 目录扫描状态
 	Summary      UploadSummaryStats  `json:"summary"`                // KPI 与总进度汇总
-	Tasks        []UploadTaskState   `json:"tasks"`                  // 上传队列与状态明细
+	TasksVersion uint64              `json:"tasksVersion,omitempty"` // 上传任务全量结构版本号（登录/退出/重置时递增）
+	TasksOmitted bool                `json:"tasksOmitted,omitempty"` // true 表示本次 SSE 省略全量 tasks，前端沿用缓存
+	Tasks        []UploadTaskState   `json:"tasks,omitempty"`        // 上传队列与状态明细
 	Paused       bool                `json:"paused"`                 // 是否手动全局暂停
 	ScanProgress *UploadScanProgress `json:"scanProgress,omitempty"` // 目录扫描实时进度
 	Reconcile    *ReconcileResult    `json:"reconcile,omitempty"`    // 最近一次对账结果

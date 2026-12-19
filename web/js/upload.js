@@ -31,6 +31,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let progressRenderPending = false;
   let pendingProgressIds = new Set();
   let liveTaskMap = new Map();
+  let liveTaskIndexMap = new Map();
+  let liveEpisodeIndexMap = new Map();
   let supplierKeyCache = "";
   let ossSummaryKeyCache = "__init__";
   let ossConfigDialogKeyCache = "__init__";
@@ -538,6 +540,14 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         // 忽略无效进度帧
       }
     });
+    eventSource.addEventListener("patch", (evt) => {
+      try {
+        const patch = JSON.parse(evt.data);
+        applyPatch(patch);
+      } catch (_) {
+        // 忽略无效增量补丁帧
+      }
+    });
     eventSource.addEventListener("log", (evt) => {
       try {
         const payload = JSON.parse(evt.data);
@@ -568,13 +578,43 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
   }
 
+  function rebuildTaskIndexes(tasks) {
+    liveTaskMap = new Map();
+    liveTaskIndexMap = new Map();
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      liveTaskMap.set(t.id, t);
+      liveTaskIndexMap.set(t.id, i);
+    }
+  }
+
+  function rebuildEpisodeIndex(episodes) {
+    liveEpisodeIndexMap = new Map();
+    for (let i = 0; i < episodes.length; i += 1) {
+      liveEpisodeIndexMap.set(episodes[i].id, i);
+    }
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
-    if (snap.library?.episodesOmitted && liveState?.library?.episodes) {
+    const reusedEpisodes = Boolean(snap.library?.episodesOmitted && liveState?.library?.episodes);
+    if (reusedEpisodes) {
       snap.library.episodes = liveState.library.episodes;
     }
+    const reusedTasks = Boolean(snap.tasksOmitted && Array.isArray(liveState?.tasks));
+    if (reusedTasks) {
+      snap.tasks = liveState.tasks;
+    } else if (!Array.isArray(snap.tasks)) {
+      snap.tasks = [];
+    }
     liveState = snap;
-    liveTaskMap = new Map((snap.tasks || []).map((t) => [t.id, t]));
+    if (!reusedTasks || liveTaskIndexMap.size !== snap.tasks.length) {
+      rebuildTaskIndexes(snap.tasks);
+    }
+    const episodes = snap.library?.episodes || [];
+    if (!reusedEpisodes || liveEpisodeIndexMap.size !== episodes.length) {
+      rebuildEpisodeIndex(episodes);
+    }
     if (snap.logsReset || (Array.isArray(snap.logs) && snap.logs.length > 0)) {
       logPanel.applyEvent({
         seq: snap.logSeq || 0,
@@ -594,6 +634,60 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
 
     pendingSnapshotRender = false;
+    scheduleRender();
+  }
+
+  function applyPatch(patch) {
+    if (!patch || !liveState) return;
+    liveState.summary = patch.summary || liveState.summary;
+    liveState.paused = Boolean(patch.paused);
+
+    if (Array.isArray(patch.episodes) && patch.episodes.length > 0) {
+      if (!liveState.library) {
+        liveState.library = { episodes: [] };
+      }
+      if (!Array.isArray(liveState.library.episodes)) {
+        liveState.library.episodes = [];
+      }
+      const episodes = liveState.library.episodes;
+      for (const ep of patch.episodes) {
+        const idx = liveEpisodeIndexMap.get(ep.id);
+        if (idx !== undefined && episodes[idx]?.id === ep.id) {
+          episodes[idx] = ep;
+        } else {
+          liveEpisodeIndexMap.set(ep.id, episodes.length);
+          episodes.push(ep);
+        }
+      }
+    }
+
+    if (Array.isArray(patch.tasks) && patch.tasks.length > 0) {
+      if (!Array.isArray(liveState.tasks)) {
+        liveState.tasks = [];
+      }
+      const tasks = liveState.tasks;
+      for (const task of patch.tasks) {
+        const idx = liveTaskIndexMap.get(task.id);
+        if (idx !== undefined && tasks[idx]?.id === task.id) {
+          tasks[idx] = task;
+        } else {
+          liveTaskIndexMap.set(task.id, tasks.length);
+          tasks.push(task);
+        }
+        liveTaskMap.set(task.id, task);
+      }
+    }
+
+    const activeTotal = (liveState.summary?.activeCount || 0) + (liveState.summary?.queuedCount || 0);
+    state.uploadActiveCount = liveState.summary?.activeCount || 0;
+    setText(el.uploadActiveBadge, activeTotal);
+    el.uploadActiveBadge.hidden = activeTotal === 0;
+
+    if (document.hidden) {
+      pendingSnapshotRender = true;
+      return;
+    }
+
     scheduleRender();
   }
 
@@ -630,6 +724,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           speedBytesPerSecond: at.speedBytesPerSecond || 0,
           currentFile: at.currentFile || ""
         };
+        liveTaskIndexMap.set(at.id, liveState.tasks.length);
         liveState.tasks.push(created);
         liveTaskMap.set(at.id, created);
         needFullTable = true;

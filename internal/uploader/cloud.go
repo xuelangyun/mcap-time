@@ -92,7 +92,8 @@ type CloudClientOptions struct {
 	AppVersion        string                      // 客户端版本号（默认 1.2.19）
 	AutoFollowVersion bool                        // 是否在策略要求更高版本时自动跟随云端版本号
 	HTTPClient        *http.Client                // 可选自定义 HTTP 客户端（供测试注入）
-	OnChange          func()                      // 状态发生变化时触发通知
+	OnChange          func()                      // 云端/租约/登录等结构状态发生变化时触发通知
+	OnTaskChange      func(id string)             // 单条上传任务持久状态跃迁时触发增量通知（为空则回退 OnChange）
 	OnVersionFollow   func(oldVer, newVer string) // 自动跟随云端版本后回调（用于持久化与记录日志）
 }
 
@@ -106,7 +107,9 @@ type CloudClient struct {
 	autoFollowVersion bool
 	httpClient        *http.Client
 	onChange          func()
+	onTaskChange      func(id string)
 	onVersionFollow   func(oldVer, newVer string)
+	tasksVersion      uint64
 	device            *DeviceCredential
 	local             CloudLocalState
 	policy            *CloudPolicy
@@ -185,7 +188,9 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		autoFollowVersion: opts.AutoFollowVersion,
 		httpClient:        httpCli,
 		onChange:          opts.OnChange,
+		onTaskChange:      opts.OnTaskChange,
 		onVersionFollow:   opts.OnVersionFollow,
+		tasksVersion:      1,
 		locked:            true,
 		lockReason:        "正在连接云端…",
 		leaseMs:           25000,
@@ -702,6 +707,21 @@ func (c *CloudClient) emitChange() {
 	}
 }
 
+func (c *CloudClient) emitTaskChange(id string) {
+	if c.onTaskChange != nil {
+		c.onTaskChange(id)
+		return
+	}
+	c.emitChange()
+}
+
+// TasksVersion 返回上传任务集合结构版本号（仅在登录、注册、退出等整体切换账号状态时递增）
+func (c *CloudClient) TasksVersion() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tasksVersion
+}
+
 // SetAPIURL 更新云端服务地址并触发重连刷新
 func (c *CloudClient) SetAPIURL(raw string) error {
 	norm, err := normalizeCloudAPIURL(raw)
@@ -894,7 +914,7 @@ func (c *CloudClient) GetUploadState(id string) (UploadTaskState, bool) {
 	return st, ok
 }
 
-// UpdateUploadState 更新单条上传状态（persist=false 对齐 exe uploadProgress 仅写内存且不触发全量 state 推送；persist=true 对齐 exe uploadState 单行写 upload_tasks 并通知状态变更）
+// UpdateUploadState 更新单条上传状态（persist=false 对齐 exe uploadProgress 仅写内存；persist=true 对齐 exe uploadState 单行写 upload_tasks 并触发单条任务增量通知）
 func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskState), persist bool) UploadTaskState {
 	c.mu.Lock()
 	c.normalizeLocalMapsLocked()
@@ -906,7 +926,7 @@ func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskSt
 	c.mu.Unlock()
 	if persist {
 		_ = c.persistUploadTask(st)
-		c.emitChange()
+		c.emitTaskChange(id)
 	}
 	c.reportUploadProgressAsync(st)
 	return st
@@ -1466,6 +1486,7 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 	c.device = &dev
 	c.local = restored
 	c.local.OwnerID = resp.User.ID
+	c.tasksVersion++
 	if c.store != nil {
 		c.hydrateAccountRowsLocked(resp.User.ID)
 	} else {
@@ -1522,6 +1543,7 @@ func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
 	c.signedOut = false
 	c.device = &dev
 	c.local = CloudLocalState{OwnerID: resp.User.ID}
+	c.tasksVersion++
 	c.normalizeLocalMapsLocked()
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
@@ -1594,6 +1616,7 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.items = nil
 	c.statistics = nil
 	c.local = CloudLocalState{}
+	c.tasksVersion++
 	c.normalizeLocalMapsLocked()
 	c.updateSyncWarningLocked()
 	c.locked = true

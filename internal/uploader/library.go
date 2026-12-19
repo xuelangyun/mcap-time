@@ -41,15 +41,16 @@ type uploadRootState struct {
 
 // UploadLibrary 管理多个上传采集根目录的扫描、防重叠校验、跨盘去重、路径安全定位与本地回执状态更新
 type UploadLibrary struct {
-	mu          sync.Mutex
-	store       *statsdb.Store
-	roots       []*uploadRootState
-	episodes    map[string]EpisodeRow
-	orderedIDs  []string
-	warnings    []string
-	directories []UploadDirectorySummary
-	timingCache map[string]timingCacheEntry
-	version     uint64
+	mu               sync.Mutex
+	store            *statsdb.Store
+	roots            []*uploadRootState
+	episodes         map[string]EpisodeRow
+	orderedIDs       []string
+	warnings         []string
+	directories      []UploadDirectorySummary
+	timingCache      map[string]timingCacheEntry
+	version          uint64
+	onEpisodeMutated func(id string)
 }
 
 // NewUploadLibrary 创建上传目录库管理器（仅内存缓存）
@@ -66,11 +67,51 @@ func NewUploadLibraryWithStore(store *statsdb.Store) *UploadLibrary {
 	}
 }
 
-// Version 返回目录库内容变更版本号（每次目录增删、扫描完成或状态变更均单调递增）
+// Version 返回目录库结构版本号（仅在目录增删、扫描完成等列表结构变更时递增）
 func (l *UploadLibrary) Version() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.version
+}
+
+// SetOnEpisodeMutated 注册单条条目原地变更回调（用于增量 SSE event: patch，避免重发全量 episodes）
+func (l *UploadLibrary) SetOnEpisodeMutated(fn func(id string)) {
+	l.mu.Lock()
+	l.onEpisodeMutated = fn
+	l.mu.Unlock()
+}
+
+// EpisodeByID 按两级 ID 读取单条目录条目快照
+func (l *UploadLibrary) EpisodeByID(id string) (EpisodeRow, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ep, ok := l.episodes[id]
+	return ep, ok
+}
+
+// mutateEpisode 统一收口所有单条条目原地修改，同步更新主索引与所属根目录并触发增量回调
+func (l *UploadLibrary) mutateEpisode(id string, mutator func(ep *EpisodeRow) bool) bool {
+	l.mu.Lock()
+	cur, ok := l.episodes[id]
+	if !ok {
+		l.mu.Unlock()
+		return false
+	}
+	changed := mutator(&cur)
+	if changed {
+		l.episodes[id] = cur
+		if r := l.findRootLocked(cur.Root); r != nil {
+			if _, rok := r.episodes[id]; rok {
+				r.episodes[id] = cur
+			}
+		}
+	}
+	cb := l.onEpisodeMutated
+	l.mu.Unlock()
+	if changed && cb != nil {
+		cb(id)
+	}
+	return changed
 }
 
 func pathCompareKey(p string) string {
@@ -1431,23 +1472,13 @@ func (l *UploadLibrary) ConfirmUploaded(id string, conf UploadConfirmation) (*Up
 		}
 	}
 
-	l.mu.Lock()
-	if cur, ok := l.episodes[row.ID]; ok {
-		changed := !cur.Uploaded
+	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
+		if cur.Uploaded {
+			return false
+		}
 		cur.Uploaded = true
-		l.episodes[row.ID] = cur
-		if r := l.findRootLocked(cur.Root); r != nil {
-			if rep, rok := r.episodes[row.ID]; rok {
-				rep.Uploaded = true
-				r.episodes[row.ID] = rep
-			}
-		}
-		if changed {
-			// 递增目录版本号，确保 SSE 下发最新 episodes，前端立即由「已完成」切换为「已上传」
-			l.version++
-		}
-	}
-	l.mu.Unlock()
+		return true
+	})
 	return &receipt, nil
 }
 
@@ -1463,23 +1494,13 @@ func (l *UploadLibrary) MarkAccepted(id string) error {
 	if err := WriteEpisodeStatus(row.Directory, "pass"); err != nil {
 		return err
 	}
-	l.mu.Lock()
-	if cur, ok := l.episodes[row.ID]; ok {
-		changed := cur.Status != "pass"
+	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
+		if cur.Status == "pass" {
+			return false
+		}
 		cur.Status = "pass"
-		l.episodes[row.ID] = cur
-		if r := l.findRootLocked(cur.Root); r != nil {
-			if rep, rok := r.episodes[row.ID]; rok {
-				rep.Status = "pass"
-				r.episodes[row.ID] = rep
-			}
-		}
-		if changed {
-			// 递增目录版本号，确保 SSE 下发最新质检状态
-			l.version++
-		}
-	}
-	l.mu.Unlock()
+		return true
+	})
 	return nil
 }
 
@@ -1488,27 +1509,16 @@ func (l *UploadLibrary) ApplyCloudStatus(id, status string) {
 	if status != "pass" && status != "fail" && status != "pending" {
 		return
 	}
-	l.mu.Lock()
-	if cur, ok := l.episodes[id]; ok {
+	l.mutateEpisode(id, func(cur *EpisodeRow) bool {
 		nextUploaded := cur.Uploaded
 		if status != "pass" {
 			nextUploaded = false
 		}
-		changed := cur.Status != status || cur.Uploaded != nextUploaded
+		if cur.Status == status && cur.Uploaded == nextUploaded {
+			return false
+		}
 		cur.Status = status
 		cur.Uploaded = nextUploaded
-		l.episodes[id] = cur
-		if r := l.findRootLocked(cur.Root); r != nil {
-			if rep, rok := r.episodes[id]; rok {
-				rep.Status = status
-				rep.Uploaded = nextUploaded
-				r.episodes[id] = rep
-			}
-		}
-		if changed {
-			// 递增目录版本号，确保云端同步后的状态变更立即通过 SSE 推送给前端
-			l.version++
-		}
-	}
-	l.mu.Unlock()
+		return true
+	})
 }
