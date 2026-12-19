@@ -679,16 +679,16 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 				lastProgressNs.Store(time.Now().UnixNano())
 				progMu.Lock()
 				reported += inc
+				// 断点续传恢复瞬间 SDK 会一次性上报历史已传字节，不计入实时网络流量
+				skipTraffic := resumePending && inc == resumeBytes && transferred == resumeBytes
+				resumePending = false
 				progMu.Unlock()
 				if req.OnProgress != nil {
 					req.OnProgress(inc)
 				}
-				// 断点续传恢复瞬间 SDK 会一次性上报历史已传字节，不计入实时网络流量
-				if resumePending && inc == resumeBytes && transferred == resumeBytes {
-					resumePending = false
+				if skipTraffic {
 					return
 				}
-				resumePending = false
 				if req.OnTraffic != nil {
 					req.OnTraffic(inc)
 				}

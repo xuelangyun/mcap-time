@@ -82,10 +82,14 @@ type Manager struct {
 	closeOnce            sync.Once
 	queue                map[string]EpisodeRow
 	active               map[string]*activeTaskHandle
+	queueEpoch           uint64
 	cancelled            map[string]bool
 	batchDoneBytes       int64
 	paused               bool
 	reconciling          bool
+	summaryEpoch         atomic.Uint64
+	summaryCacheMu       sync.Mutex
+	summaryCache         summaryBaselineCache
 	scanProgress         *UploadScanProgress
 	scanGen              uint64
 	scanMu               sync.Mutex
@@ -182,6 +186,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
 	m.sse = newSSEHub(m.captureSnapshotForSSE, m.captureProgressForSSE, m.capturePatchForSSE, m.logBuf)
 	m.library.SetOnEpisodeMutated(func(id string) {
+		m.summaryEpoch.Add(1)
 		m.sse.NotifyEpisodePatch(id)
 	})
 
@@ -196,6 +201,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 			m.onCloudStateChanged()
 		},
 		OnTaskChange: func(id string) {
+			m.summaryEpoch.Add(1)
 			m.sse.NotifyTaskPatch(id)
 		},
 		OnVersionFollow: func(oldVer, newVer string) {
@@ -641,6 +647,7 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	}
 	m.mu.Lock()
 	m.queue = make(map[string]EpisodeRow)
+	m.queueEpoch++
 	m.batchDoneBytes = 0
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
@@ -889,6 +896,7 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 	for id, row := range m.queue {
 		if pathCompareKey(row.Root) == key {
 			delete(m.queue, id)
+			m.queueEpoch++
 		}
 	}
 	m.mu.Unlock()
@@ -955,7 +963,10 @@ func (m *Manager) CancelID(id string) LiveStateSnapshot {
 	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
 	m.mu.Lock()
 	m.cancelled[normID] = true
-	delete(m.queue, normID)
+	if _, existed := m.queue[normID]; existed {
+		delete(m.queue, normID)
+		m.queueEpoch++
+	}
 	handle := m.active[normID]
 	m.mu.Unlock()
 	if handle != nil {
@@ -1095,6 +1106,7 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 		m.batchDoneBytes = 0
 	}
 	m.queue[row.ID] = row
+	m.queueEpoch++
 	m.mu.Unlock()
 	if startingFreshBatch {
 		m.meter.Reset()
@@ -1189,6 +1201,7 @@ func (m *Manager) wake() {
 		st, _ := m.cloud.GetUploadState(id)
 		if st.ManualRetryOnly {
 			delete(m.queue, id)
+			m.queueEpoch++
 			continue
 		}
 		if st.RetryAtUnixMs > nowMs {
@@ -1196,6 +1209,7 @@ func (m *Manager) wake() {
 		}
 		if st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
 			delete(m.queue, id)
+			m.queueEpoch++
 			continue
 		}
 		row := m.queue[id]
@@ -1207,6 +1221,7 @@ func (m *Manager) wake() {
 			done:   make(chan struct{}),
 		}
 		m.active[id] = handle
+		m.queueEpoch++
 		m.bgWG.Add(1)
 		go func(ep EpisodeRow, tctx context.Context, h *activeTaskHandle) {
 			defer m.bgWG.Done()
@@ -1216,6 +1231,7 @@ func (m *Manager) wake() {
 				m.mu.Lock()
 				if cur, ok := m.active[ep.ID]; ok && cur == h {
 					delete(m.active, ep.ID)
+					m.queueEpoch++
 				}
 				m.mu.Unlock()
 				m.wake()
@@ -2081,12 +2097,14 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 			} else {
 				m.mu.Lock()
 				m.queue[row.ID] = row
+				m.queueEpoch++
 				m.mu.Unlock()
 				m.appendLog(fmt.Sprintf("✘ %s 失败（%d 秒后自动重试）：%v", row.ID, int(delay.Seconds()), err))
 			}
 		} else if nextStatus == "paused" {
 			m.mu.Lock()
 			m.queue[row.ID] = row
+			m.queueEpoch++
 			m.mu.Unlock()
 			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 				st.Status = "paused"
@@ -2366,6 +2384,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 				}
 			}
 
+			var filePlan atomic.Pointer[UploadPartPlan]
 			uploadReq := UploadFileRequest{
 				LocalPath:     validatedPath,
 				Key:           objectKey,
@@ -2374,12 +2393,14 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 				CheckpointDir: ckptDir,
 				ParallelLimit: MaxPartParallel,
 				OnPlan: func(plan UploadPartPlan) {
+					planCopy := plan
+					filePlan.Store(&planCopy)
 					m.mu.Lock()
 					handle.plan = plan
 					m.mu.Unlock()
 				},
 				OnProgress: func(delta int64) {
-					updatePkgProgress(delta, false, item.Path, &handle.plan, false)
+					updatePkgProgress(delta, false, item.Path, filePlan.Load(), false)
 				},
 				OnTraffic: func(delta int64) {
 					if delta > 0 {
@@ -3234,12 +3255,56 @@ func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, l
 	}
 }
 
-// summaryBuildInput 封装汇总指标计算所需的无锁副本，避免函数签名传入 map
-type summaryBuildInput struct {
-	stateByID       map[string]UploadTaskState
-	taskStates      []UploadTaskState
-	activeIDs       map[string]struct{}
-	queueIDs        map[string]struct{}
+type summaryBaselineKey struct {
+	libVersion   uint64
+	tasksVersion uint64
+	summaryEpoch uint64
+	queueEpoch   uint64
+}
+
+type summaryActiveItem struct {
+	id     string
+	epSize int64
+}
+
+// summaryBaseline 保存不随单次字节进度 tick 变化的整库静态汇总基线，
+// 500ms progress 推送直接复用，仅按活跃任务 ID O(1) 叠加实时已传字节。
+type summaryBaseline struct {
+	totalCount              int
+	passCount               int
+	failCount               int
+	pendingCount            int
+	uploadedCount           int
+	retryingCount           int
+	passDurationSeconds     float64
+	uploadedDurationSeconds float64
+	pendingUploadDuration   float64
+	sizeRatio               float64
+	basePendingTotal        int64
+	basePendingTransferred  int64
+	baseInFlightTotal       int64
+	baseInFlightTransferred int64
+	activeItems             []summaryActiveItem
+}
+
+type summaryBaselineCache struct {
+	valid    bool
+	key      summaryBaselineKey
+	baseline summaryBaseline
+}
+
+// summaryBaselineBuildInput 封装整库基线构建所需的无锁副本，避免函数签名传入 map
+type summaryBaselineBuildInput struct {
+	stateByID  map[string]UploadTaskState
+	taskStates []UploadTaskState
+	activeIDs  map[string]struct{}
+	queueIDs   map[string]struct{}
+}
+
+// summaryDynamicInput 封装 500ms 实时叠加所需的轻量运行时参数
+type summaryDynamicInput struct {
+	activeCount     int
+	queuedCount     int
 	batchDoneBytes  int64
 	paused          bool
 	netNotice       string
@@ -3248,8 +3313,8 @@ type summaryBuildInput struct {
 	partPlans       []UploadPartPlan
 }
 
-func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn func(ep EpisodeRow))) UploadSummaryStats {
-	var sum UploadSummaryStats
+func buildSummaryBaseline(in summaryBaselineBuildInput, visit func(fn func(ep EpisodeRow))) summaryBaseline {
+	var base summaryBaseline
 	var sampleManifestBytes, sampleFinBytes int64
 	visit(func(ep EpisodeRow) {
 		if ep.Size <= 0 {
@@ -3267,24 +3332,31 @@ func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn 
 			sizeRatio = 2.5
 		}
 	}
+	base.sizeRatio = sizeRatio
 
-	activeCount := len(in.activeIDs)
-	queuedCount := len(in.queueIDs)
-	hasBatch := activeCount > 0 || queuedCount > 0
-	var inFlightTransferred, inFlightTotal int64
-	var pendingTransferred, pendingTotal int64
+	hasBatch := len(in.activeIDs) > 0 || len(in.queueIDs) > 0
+	if len(in.activeIDs) > 0 {
+		base.activeItems = make([]summaryActiveItem, 0, len(in.activeIDs))
+	}
 
 	visit(func(ep EpisodeRow) {
-		sum.TotalCount++
+		base.totalCount++
 		switch ep.Status {
 		case "pass":
-			sum.PassCount++
-			sum.PassDurationSeconds += ep.DurationSeconds
+			base.passCount++
+			base.passDurationSeconds += ep.DurationSeconds
 			if ep.Uploaded {
-				sum.UploadedCount++
-				sum.UploadedDurationSeconds += ep.DurationSeconds
+				base.uploadedCount++
+				base.uploadedDurationSeconds += ep.DurationSeconds
 			} else {
-				sum.PendingUploadDuration += ep.DurationSeconds
+				base.pendingUploadDuration += ep.DurationSeconds
+				if _, isAct := in.activeIDs[ep.ID]; isAct {
+					base.activeItems = append(base.activeItems, summaryActiveItem{
+						id:     ep.ID,
+						epSize: ep.Size,
+					})
+					return
+				}
 				var itemTotal, itemDone int64
 				if st, hasSt := in.stateByID[ep.ID]; hasSt && st.TotalBytes > 0 {
 					itemTotal = st.TotalBytes
@@ -3292,53 +3364,85 @@ func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn 
 				} else if ep.Size > 0 {
 					itemTotal = int64(float64(ep.Size) * sizeRatio)
 				}
-				pendingTotal += itemTotal
-				pendingTransferred += itemDone
-
+				base.basePendingTotal += itemTotal
+				base.basePendingTransferred += itemDone
 				if hasBatch {
-					_, isAct := in.activeIDs[ep.ID]
-					_, isQ := in.queueIDs[ep.ID]
-					if isAct || isQ {
-						inFlightTotal += itemTotal
-						inFlightTransferred += itemDone
+					if _, isQ := in.queueIDs[ep.ID]; isQ {
+						base.baseInFlightTotal += itemTotal
+						base.baseInFlightTransferred += itemDone
 					}
 				}
 			}
 		case "fail":
-			sum.FailCount++
+			base.failCount++
 		default:
-			sum.PendingCount++
+			base.pendingCount++
 		}
 	})
 
+	for _, st := range in.taskStates {
+		if st.Status == "error" || st.Status == "paused" {
+			base.retryingCount++
+		}
+	}
+	return base
+}
+
+func (m *Manager) finalizeSummaryFromBaseline(
+	base summaryBaseline,
+	dyn summaryDynamicInput,
+	lookupState func(id string) (UploadTaskState, bool),
+) UploadSummaryStats {
+	var activeTotal, activeTransferred int64
+	for _, item := range base.activeItems {
+		var itemTotal, itemDone int64
+		if st, hasSt := lookupState(item.id); hasSt && st.TotalBytes > 0 {
+			itemTotal = st.TotalBytes
+			itemDone = min(max(st.TransferredBytes, 0), itemTotal)
+		} else if item.epSize > 0 {
+			itemTotal = int64(float64(item.epSize) * base.sizeRatio)
+		}
+		activeTotal += itemTotal
+		activeTransferred += itemDone
+	}
+
+	hasBatch := dyn.activeCount > 0 || dyn.queuedCount > 0
 	var batchTransferred, batchTotal, remainingBytes int64
 	if hasBatch {
 		// 上传执行期间仅围绕当前批次（已完成 + 活跃 + 排队）汇总总进度与总剩余时间，
 		// 避免单条完成时进度回跳，也不把未入队或报错待修的条目混入剩余时间
-		batchTotal = in.batchDoneBytes + inFlightTotal
-		batchTransferred = in.batchDoneBytes + inFlightTransferred
+		inFlightTotal := base.baseInFlightTotal + activeTotal
+		inFlightTransferred := base.baseInFlightTransferred + activeTransferred
+		batchTotal = dyn.batchDoneBytes + inFlightTotal
+		batchTransferred = dyn.batchDoneBytes + inFlightTransferred
 		remainingBytes = max(inFlightTotal-inFlightTransferred, 0)
 	} else {
+		pendingTotal := base.basePendingTotal + activeTotal
+		pendingTransferred := base.basePendingTransferred + activeTransferred
 		batchTotal = pendingTotal
 		batchTransferred = pendingTransferred
 		remainingBytes = max(pendingTotal-pendingTransferred, 0)
 	}
 
-	retrying := 0
-	for _, st := range in.taskStates {
-		if st.Status == "error" || st.Status == "paused" {
-			retrying++
-		}
+	sum := UploadSummaryStats{
+		TotalCount:              base.totalCount,
+		PassCount:               base.passCount,
+		FailCount:               base.failCount,
+		PendingCount:            base.pendingCount,
+		UploadedCount:           base.uploadedCount,
+		PassDurationSeconds:     base.passDurationSeconds,
+		UploadedDurationSeconds: base.uploadedDurationSeconds,
+		PendingUploadDuration:   base.pendingUploadDuration,
+		ActiveCount:             dyn.activeCount,
+		QueuedCount:             dyn.queuedCount,
+		RetryingCount:           base.retryingCount,
+		ActiveFileSlots:         dyn.activeFileSlots,
+		FileSlotLimit:           dyn.fileSlotLimit,
+		TransferredBytes:        batchTransferred,
+		TotalBatchBytes:         batchTotal,
+		RemainingBytes:          remainingBytes,
+		NetworkWaitNotice:       dyn.netNotice,
 	}
-
-	sum.ActiveCount = activeCount
-	sum.QueuedCount = queuedCount
-	sum.RetryingCount = retrying
-	sum.ActiveFileSlots = in.activeFileSlots
-	sum.FileSlotLimit = in.fileSlotLimit
-	sum.TransferredBytes = batchTransferred
-	sum.TotalBatchBytes = batchTotal
-	sum.RemainingBytes = remainingBytes
 	if batchTotal > 0 {
 		p := float64(batchTransferred) / float64(batchTotal)
 		if p < 0 {
@@ -3354,7 +3458,7 @@ func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn 
 	spd := m.meter.SpeedWindow(5.0)
 	sum.SpeedBytesPerSecond = spd
 	sum.SpeedMbps = spd * 8 / 1e6
-	if hasBatch && !in.paused && in.netNotice == "" && remainingBytes > 0 {
+	if hasBatch && !dyn.paused && dyn.netNotice == "" && remainingBytes > 0 {
 		// 优先使用 30 秒平滑窗估算总剩余时间，吸收包间哈希与授权空隙；刚起步时回退 5 秒瞬时速率
 		etaSpd := m.meter.SpeedWindow(30.0)
 		if etaSpd <= 0 {
@@ -3366,47 +3470,101 @@ func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn 
 			sum.ETAFinishUnixMs = time.Now().Add(time.Duration(etaSec * float64(time.Second))).UnixMilli()
 		}
 	}
-	if len(in.partPlans) > 0 {
-		best := in.partPlans[0]
-		for _, p := range in.partPlans[1:] {
+	if len(dyn.partPlans) > 0 {
+		best := dyn.partPlans[0]
+		for _, p := range dyn.partPlans[1:] {
 			if p.PartCount > best.PartCount {
 				best = p
 			}
 		}
 		sum.PartSummary = fmt.Sprintf("分片 %s × %d 片（单文件并发 %d）", formatByteSize(best.PartSize), best.PartCount, best.Parallel)
 	}
-	sum.NetworkWaitNotice = in.netNotice
 	return sum
 }
 
-type runtimeSummarySnapshot struct {
-	summary     UploadSummaryStats
-	stateByID   map[string]UploadTaskState
-	activeIDs   map[string]struct{}
-	paused      bool
-	scanProg    *UploadScanProgress
-	active      bool
-}
+func (m *Manager) loadOrBuildSummaryBaseline(queueEpoch uint64) summaryBaseline {
+	key := summaryBaselineKey{
+		libVersion:   m.library.Version(),
+		tasksVersion: m.cloud.TasksVersion(),
+		summaryEpoch: m.summaryEpoch.Load(),
+		queueEpoch:   queueEpoch,
+	}
+	m.summaryCacheMu.Lock()
+	if m.summaryCache.valid && m.summaryCache.key == key {
+		base := m.summaryCache.baseline
+		m.summaryCacheMu.Unlock()
+		return base
+	}
+	m.summaryCacheMu.Unlock()
 
-// captureRuntimeSummary 统一采集当前汇总指标与活跃任务状态（供 progress 与 patch 两路轻量 SSE 复用）
-func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummarySnapshot {
-	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
+	// 缓存未命中时按当前队列与任务快照重建一次基线（仅在结构/队列/持久化任务状态变化时发生）
+	m.mu.Lock()
+	curQueueEpoch := m.queueEpoch
+	activeIDs := make(map[string]struct{}, len(m.active))
+	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	queueIDs := make(map[string]struct{}, len(m.queue))
+	for id := range m.queue {
+		queueIDs[id] = struct{}{}
+	}
+	m.mu.Unlock()
+
+	buildKey := summaryBaselineKey{
+		libVersion:   m.library.Version(),
+		tasksVersion: m.cloud.TasksVersion(),
+		summaryEpoch: m.summaryEpoch.Load(),
+		queueEpoch:   curQueueEpoch,
+	}
 	taskStates := m.cloud.UploadStateSnapshots()
 	stateByID := make(map[string]UploadTaskState, len(taskStates))
 	for _, st := range taskStates {
 		stateByID[st.ID] = st
 	}
+	base := buildSummaryBaseline(summaryBaselineBuildInput{
+		stateByID:  stateByID,
+		taskStates: taskStates,
+		activeIDs:  activeIDs,
+		queueIDs:   queueIDs,
+	}, m.library.VisitEpisodes)
+
+	// 仅当重建期间版本未漂移时写入缓存，避免旧快照覆盖新状态
+	if m.library.Version() == buildKey.libVersion &&
+		m.cloud.TasksVersion() == buildKey.tasksVersion &&
+		m.summaryEpoch.Load() == buildKey.summaryEpoch {
+		m.summaryCacheMu.Lock()
+		m.summaryCache = summaryBaselineCache{
+			valid:    true,
+			key:      buildKey,
+			baseline: base,
+		}
+		m.summaryCacheMu.Unlock()
+	}
+	return base
+}
+
+type runtimeSummarySnapshot struct {
+	summary   UploadSummaryStats
+	activeIDs []string
+	paused    bool
+	scanProg  *UploadScanProgress
+	active    bool
+}
+
+// captureRuntimeSummary 统一采集当前汇总指标与活跃任务 ID（命中基线缓存时零全量遍历，仅按活跃 ID O(1) 定位）
+func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummarySnapshot {
+	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
 
 	m.mu.Lock()
 	activeCount := len(m.active)
 	queuedCount := len(m.queue)
-	activeIDs := make(map[string]struct{}, activeCount)
-	for id := range m.active {
-		activeIDs[id] = struct{}{}
-	}
-	queueIDs := make(map[string]struct{}, queuedCount)
-	for id := range m.queue {
-		queueIDs[id] = struct{}{}
+	queueEpoch := m.queueEpoch
+	var activeIDs []string
+	if activeCount > 0 {
+		activeIDs = make([]string, 0, activeCount)
+		for id := range m.active {
+			activeIDs = append(activeIDs, id)
+		}
 	}
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
@@ -3428,22 +3586,20 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	}
 	m.mu.Unlock()
 
-	sum := m.computeSummaryFromVisitor(summaryBuildInput{
-		stateByID:       stateByID,
-		taskStates:      taskStates,
-		activeIDs:       activeIDs,
-		queueIDs:        queueIDs,
+	base := m.loadOrBuildSummaryBaseline(queueEpoch)
+	sum := m.finalizeSummaryFromBaseline(base, summaryDynamicInput{
+		activeCount:     activeCount,
+		queuedCount:     queuedCount,
 		batchDoneBytes:  batchDoneBytes,
 		paused:          paused,
 		netNotice:       netNotice,
 		activeFileSlots: activeFileSlots,
 		fileSlotLimit:   fileSlotLimit,
 		partPlans:       partPlans,
-	}, m.library.VisitEpisodes)
+	}, m.cloud.GetUploadState)
 
 	return runtimeSummarySnapshot{
 		summary:   sum,
-		stateByID: stateByID,
 		activeIDs: activeIDs,
 		paused:    paused,
 		scanProg:  scanProg,
@@ -3451,15 +3607,15 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	}
 }
 
-// captureProgressForSSE 构造高频轻量进度快照（不拷贝全量 episodes、不拉取云端与 OSS 凭据）
+// captureProgressForSSE 构造高频轻量进度快照（命中基线缓存时零全量遍历，仅按活跃任务 ID O(1) 查询实时进度）
 func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	rt := m.captureRuntimeSummary(true)
 
 	var activeTasks []ActiveTaskProgress
 	if len(rt.activeIDs) > 0 {
 		activeTasks = make([]ActiveTaskProgress, 0, len(rt.activeIDs))
-		for id := range rt.activeIDs {
-			st, ok := rt.stateByID[id]
+		for _, id := range rt.activeIDs {
+			st, ok := m.cloud.GetUploadState(id)
 			if !ok {
 				continue
 			}
@@ -3486,7 +3642,7 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	}, rt.active
 }
 
-// capturePatchForSSE 构造单条状态跃迁的轻量增量补丁（仅携带本轮脏 ID 的完整对象与最新汇总）
+// capturePatchForSSE 构造单条状态跃迁的轻量增量补丁（仅按脏 ID O(1) 定位完整对象与最新汇总）
 func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSnapshot, bool) {
 	rt := m.captureRuntimeSummary(false)
 
@@ -3503,7 +3659,7 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 	if len(taskIDs) > 0 {
 		tasks = make([]UploadTaskState, 0, len(taskIDs))
 		for _, id := range taskIDs {
-			if st, ok := rt.stateByID[id]; ok {
+			if st, ok := m.cloud.GetUploadState(id); ok {
 				tasks = append(tasks, st)
 			}
 		}
@@ -3564,21 +3720,28 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	}
 	m.mu.Unlock()
 
-	sum := m.computeSummaryFromVisitor(summaryBuildInput{
-		stateByID:       stateByID,
-		taskStates:      taskStates,
-		activeIDs:       activeIDs,
-		queueIDs:        queueIDs,
+	base := buildSummaryBaseline(summaryBaselineBuildInput{
+		stateByID:  stateByID,
+		taskStates: taskStates,
+		activeIDs:  activeIDs,
+		queueIDs:   queueIDs,
+	}, func(fn func(ep EpisodeRow)) {
+		for _, ep := range libSnap.Episodes {
+			fn(ep)
+		}
+	})
+	sum := m.finalizeSummaryFromBaseline(base, summaryDynamicInput{
+		activeCount:     activeCount,
+		queuedCount:     queuedCount,
 		batchDoneBytes:  batchDoneBytes,
 		paused:          paused,
 		netNotice:       netNotice,
 		activeFileSlots: activeFileSlots,
 		fileSlotLimit:   fileSlotLimit,
 		partPlans:       partPlans,
-	}, func(fn func(ep EpisodeRow)) {
-		for _, ep := range libSnap.Episodes {
-			fn(ep)
-		}
+	}, func(id string) (UploadTaskState, bool) {
+		st, ok := stateByID[id]
+		return st, ok
 	})
 
 	sort.Slice(taskStates, func(i, j int) bool {
