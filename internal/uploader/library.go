@@ -469,11 +469,23 @@ func (l *UploadLibrary) Snapshot() LibrarySnapshot {
 		failRoot = l.roots[0].failRoot
 	}
 	return LibrarySnapshot{
+		Version:     l.version,
 		Root:        root,
 		FailRoot:    failRoot,
 		Directories: append([]UploadDirectorySummary(nil), l.directories...),
 		Warnings:    append([]string(nil), l.warnings...),
 		Episodes:    eps,
+	}
+}
+
+// VisitEpisodes 在持锁状态下顺序遍历全部已扫描条目，供轻量进度汇总避免整表切片拷贝
+func (l *UploadLibrary) VisitEpisodes(fn func(ep EpisodeRow)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, id := range l.orderedIDs {
+		if ep, ok := l.episodes[id]; ok {
+			fn(ep)
+		}
 	}
 }
 

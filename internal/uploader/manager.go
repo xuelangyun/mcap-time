@@ -180,7 +180,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
-	m.sse = newSSEHub(m.captureSnapshotForSSE, m.logBuf)
+	m.sse = newSSEHub(m.captureSnapshotForSSE, m.captureProgressForSSE, m.logBuf)
 
 	cloudCli, err := NewCloudClient(CloudClientOptions{
 		Store:             opts.Store,
@@ -703,6 +703,10 @@ func (m *Manager) beginScan(parent context.Context) (context.Context, uint64, fu
 }
 
 func (m *Manager) setScanProgress(gen uint64, p *UploadScanProgress) {
+	m.setScanProgressWithMode(gen, p, p == nil)
+}
+
+func (m *Manager) setScanProgressWithMode(gen uint64, p *UploadScanProgress, notifyFullState bool) {
 	m.mu.Lock()
 	if m.scanGen != gen {
 		m.mu.Unlock()
@@ -718,7 +722,11 @@ func (m *Manager) setScanProgress(gen uint64, p *UploadScanProgress) {
 		m.scanProgress = &cp
 	}
 	m.mu.Unlock()
-	m.sse.Notify()
+	if notifyFullState {
+		m.sse.Notify()
+	} else {
+		m.sse.NotifyProgress()
+	}
 }
 
 func (m *Manager) makeScanProgressCallback(gen uint64, action, root string) ScanProgressFunc {
@@ -746,7 +754,7 @@ func (m *Manager) makeScanProgressCallback(gen uint64, action, root string) Scan
 		if prog.Root == "" {
 			prog.Root = root
 		}
-		m.setScanProgress(gen, &prog)
+		m.setScanProgressWithMode(gen, &prog, rootFinished)
 	}
 }
 
@@ -3210,6 +3218,234 @@ func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, l
 	}
 }
 
+// summaryBuildInput 封装汇总指标计算所需的无锁副本，避免函数签名传入 map
+type summaryBuildInput struct {
+	stateByID       map[string]UploadTaskState
+	taskStates      []UploadTaskState
+	activeIDs       map[string]struct{}
+	queueIDs        map[string]struct{}
+	batchDoneBytes  int64
+	paused          bool
+	netNotice       string
+	activeFileSlots int
+	fileSlotLimit   int
+	partPlans       []UploadPartPlan
+}
+
+func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn func(ep EpisodeRow))) UploadSummaryStats {
+	var sum UploadSummaryStats
+	var sampleManifestBytes, sampleFinBytes int64
+	visit(func(ep EpisodeRow) {
+		if ep.Size <= 0 {
+			return
+		}
+		if st, ok := in.stateByID[ep.ID]; ok && st.TotalBytes >= ep.Size {
+			sampleManifestBytes += st.TotalBytes
+			sampleFinBytes += ep.Size
+		}
+	})
+	sizeRatio := 1.0
+	if sampleFinBytes > 0 && sampleManifestBytes > sampleFinBytes {
+		sizeRatio = float64(sampleManifestBytes) / float64(sampleFinBytes)
+		if sizeRatio > 2.5 {
+			sizeRatio = 2.5
+		}
+	}
+
+	activeCount := len(in.activeIDs)
+	queuedCount := len(in.queueIDs)
+	hasBatch := activeCount > 0 || queuedCount > 0
+	var inFlightTransferred, inFlightTotal int64
+	var pendingTransferred, pendingTotal int64
+
+	visit(func(ep EpisodeRow) {
+		sum.TotalCount++
+		switch ep.Status {
+		case "pass":
+			sum.PassCount++
+			sum.PassDurationSeconds += ep.DurationSeconds
+			if ep.Uploaded {
+				sum.UploadedCount++
+				sum.UploadedDurationSeconds += ep.DurationSeconds
+			} else {
+				sum.PendingUploadDuration += ep.DurationSeconds
+				var itemTotal, itemDone int64
+				if st, hasSt := in.stateByID[ep.ID]; hasSt && st.TotalBytes > 0 {
+					itemTotal = st.TotalBytes
+					itemDone = min(max(st.TransferredBytes, 0), itemTotal)
+				} else if ep.Size > 0 {
+					itemTotal = int64(float64(ep.Size) * sizeRatio)
+				}
+				pendingTotal += itemTotal
+				pendingTransferred += itemDone
+
+				if hasBatch {
+					_, isAct := in.activeIDs[ep.ID]
+					_, isQ := in.queueIDs[ep.ID]
+					if isAct || isQ {
+						inFlightTotal += itemTotal
+						inFlightTransferred += itemDone
+					}
+				}
+			}
+		case "fail":
+			sum.FailCount++
+		default:
+			sum.PendingCount++
+		}
+	})
+
+	var batchTransferred, batchTotal, remainingBytes int64
+	if hasBatch {
+		// 上传执行期间仅围绕当前批次（已完成 + 活跃 + 排队）汇总总进度与总剩余时间，
+		// 避免单条完成时进度回跳，也不把未入队或报错待修的条目混入剩余时间
+		batchTotal = in.batchDoneBytes + inFlightTotal
+		batchTransferred = in.batchDoneBytes + inFlightTransferred
+		remainingBytes = max(inFlightTotal-inFlightTransferred, 0)
+	} else {
+		batchTotal = pendingTotal
+		batchTransferred = pendingTransferred
+		remainingBytes = max(pendingTotal-pendingTransferred, 0)
+	}
+
+	retrying := 0
+	for _, st := range in.taskStates {
+		if st.Status == "error" || st.Status == "paused" {
+			retrying++
+		}
+	}
+
+	sum.ActiveCount = activeCount
+	sum.QueuedCount = queuedCount
+	sum.RetryingCount = retrying
+	sum.ActiveFileSlots = in.activeFileSlots
+	sum.FileSlotLimit = in.fileSlotLimit
+	sum.TransferredBytes = batchTransferred
+	sum.TotalBatchBytes = batchTotal
+	sum.RemainingBytes = remainingBytes
+	if batchTotal > 0 {
+		p := float64(batchTransferred) / float64(batchTotal)
+		if p < 0 {
+			p = 0
+		} else if p > 1 {
+			p = 1
+		}
+		sum.LiveProgress = p
+	} else if sum.PassCount > 0 && sum.UploadedCount == sum.PassCount {
+		sum.LiveProgress = 1
+	}
+
+	spd := m.meter.SpeedWindow(5.0)
+	sum.SpeedBytesPerSecond = spd
+	sum.SpeedMbps = spd * 8 / 1e6
+	if hasBatch && !in.paused && in.netNotice == "" && remainingBytes > 0 {
+		// 优先使用 30 秒平滑窗估算总剩余时间，吸收包间哈希与授权空隙；刚起步时回退 5 秒瞬时速率
+		etaSpd := m.meter.SpeedWindow(30.0)
+		if etaSpd <= 0 {
+			etaSpd = spd
+		}
+		if etaSpd > 0 {
+			etaSec := float64(remainingBytes) / etaSpd
+			sum.ETASeconds = etaSec
+			sum.ETAFinishUnixMs = time.Now().Add(time.Duration(etaSec * float64(time.Second))).UnixMilli()
+		}
+	}
+	if len(in.partPlans) > 0 {
+		best := in.partPlans[0]
+		for _, p := range in.partPlans[1:] {
+			if p.PartCount > best.PartCount {
+				best = p
+			}
+		}
+		sum.PartSummary = fmt.Sprintf("分片 %s × %d 片（单文件并发 %d）", formatByteSize(best.PartSize), best.PartCount, best.Parallel)
+	}
+	sum.NetworkWaitNotice = in.netNotice
+	return sum
+}
+
+// captureProgressForSSE 构造高频轻量进度快照（不拷贝全量 episodes、不拉取云端与 OSS 凭据）
+func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
+	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
+	taskStates := m.cloud.UploadStateSnapshots()
+	stateByID := make(map[string]UploadTaskState, len(taskStates))
+	for _, st := range taskStates {
+		stateByID[st.ID] = st
+	}
+
+	m.mu.Lock()
+	activeCount := len(m.active)
+	queuedCount := len(m.queue)
+	activeIDs := make(map[string]struct{}, activeCount)
+	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	queueIDs := make(map[string]struct{}, queuedCount)
+	for id := range m.queue {
+		queueIDs[id] = struct{}{}
+	}
+	batchDoneBytes := m.batchDoneBytes
+	paused := m.paused
+	netNotice := m.netWaitNotice
+	var scanProg *UploadScanProgress
+	if m.scanProgress != nil {
+		cp := *m.scanProgress
+		if len(m.scanProgress.Disks) > 0 {
+			cp.Disks = append([]UploadDiskScanProgress(nil), m.scanProgress.Disks...)
+		}
+		scanProg = &cp
+	}
+	var partPlans []UploadPartPlan
+	for _, h := range m.active {
+		if h.plan.PartSize > 0 {
+			partPlans = append(partPlans, h.plan)
+		}
+	}
+	m.mu.Unlock()
+
+	sum := m.computeSummaryFromVisitor(summaryBuildInput{
+		stateByID:       stateByID,
+		taskStates:      taskStates,
+		activeIDs:       activeIDs,
+		queueIDs:        queueIDs,
+		batchDoneBytes:  batchDoneBytes,
+		paused:          paused,
+		netNotice:       netNotice,
+		activeFileSlots: activeFileSlots,
+		fileSlotLimit:   fileSlotLimit,
+		partPlans:       partPlans,
+	}, m.library.VisitEpisodes)
+
+	var activeTasks []ActiveTaskProgress
+	if activeCount > 0 {
+		activeTasks = make([]ActiveTaskProgress, 0, activeCount)
+		for id := range activeIDs {
+			st, ok := stateByID[id]
+			if !ok {
+				continue
+			}
+			activeTasks = append(activeTasks, ActiveTaskProgress{
+				ID:                  st.ID,
+				Status:              st.Status,
+				Progress:            st.Progress,
+				TransferredBytes:    st.TransferredBytes,
+				TotalBytes:          st.TotalBytes,
+				SpeedBytesPerSecond: st.SpeedBytesPerSecond,
+				CurrentFile:         st.CurrentFile,
+			})
+		}
+		sort.Slice(activeTasks, func(i, j int) bool {
+			return activeTasks[i].ID < activeTasks[j].ID
+		})
+	}
+
+	return LiveProgressSnapshot{
+		Summary:      sum,
+		ActiveTasks:  activeTasks,
+		Paused:       paused,
+		ScanProgress: scanProg,
+	}, activeCount > 0 || (scanProg != nil && scanProg.Active)
+}
+
 func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	cSnap := m.cloud.Snapshot()
 	libSnap := m.library.Snapshot()
@@ -3257,133 +3493,22 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	}
 	m.mu.Unlock()
 
-	var sum UploadSummaryStats
-	sum.TotalCount = len(libSnap.Episodes)
-
-	// 根据已获知精确包体积的任务推算 目录总大小/FIN.mcap 膨胀系数，使尚未授权的排队条目体积估算更准确
-	var sampleManifestBytes, sampleFinBytes int64
-	for _, ep := range libSnap.Episodes {
-		if ep.Size <= 0 {
-			continue
+	sum := m.computeSummaryFromVisitor(summaryBuildInput{
+		stateByID:       stateByID,
+		taskStates:      taskStates,
+		activeIDs:       activeIDs,
+		queueIDs:        queueIDs,
+		batchDoneBytes:  batchDoneBytes,
+		paused:          paused,
+		netNotice:       netNotice,
+		activeFileSlots: activeFileSlots,
+		fileSlotLimit:   fileSlotLimit,
+		partPlans:       partPlans,
+	}, func(fn func(ep EpisodeRow)) {
+		for _, ep := range libSnap.Episodes {
+			fn(ep)
 		}
-		if st, ok := stateByID[ep.ID]; ok && st.TotalBytes >= ep.Size {
-			sampleManifestBytes += st.TotalBytes
-			sampleFinBytes += ep.Size
-		}
-	}
-	sizeRatio := 1.0
-	if sampleFinBytes > 0 && sampleManifestBytes > sampleFinBytes {
-		sizeRatio = float64(sampleManifestBytes) / float64(sampleFinBytes)
-		if sizeRatio > 2.5 {
-			sizeRatio = 2.5
-		}
-	}
-
-	hasBatch := activeCount > 0 || queuedCount > 0
-	var inFlightTransferred, inFlightTotal int64
-	var pendingTransferred, pendingTotal int64
-
-	for _, ep := range libSnap.Episodes {
-		switch ep.Status {
-		case "pass":
-			sum.PassCount++
-			sum.PassDurationSeconds += ep.DurationSeconds
-			if ep.Uploaded {
-				sum.UploadedCount++
-				sum.UploadedDurationSeconds += ep.DurationSeconds
-			} else {
-				sum.PendingUploadDuration += ep.DurationSeconds
-				var itemTotal, itemDone int64
-				if st, hasSt := stateByID[ep.ID]; hasSt && st.TotalBytes > 0 {
-					itemTotal = st.TotalBytes
-					itemDone = min(max(st.TransferredBytes, 0), itemTotal)
-				} else if ep.Size > 0 {
-					itemTotal = int64(float64(ep.Size) * sizeRatio)
-				}
-				pendingTotal += itemTotal
-				pendingTransferred += itemDone
-
-				if hasBatch {
-					_, isAct := activeIDs[ep.ID]
-					_, isQ := queueIDs[ep.ID]
-					if isAct || isQ {
-						inFlightTotal += itemTotal
-						inFlightTransferred += itemDone
-					}
-				}
-			}
-		case "fail":
-			sum.FailCount++
-		default:
-			sum.PendingCount++
-		}
-	}
-
-	var batchTransferred, batchTotal, remainingBytes int64
-	if hasBatch {
-		// 上传执行期间仅围绕当前批次（已完成 + 活跃 + 排队）汇总总进度与总剩余时间，
-		// 避免单条完成时进度回跳，也不把未入队或报错待修的条目混入剩余时间
-		batchTotal = batchDoneBytes + inFlightTotal
-		batchTransferred = batchDoneBytes + inFlightTransferred
-		remainingBytes = max(inFlightTotal-inFlightTransferred, 0)
-	} else {
-		batchTotal = pendingTotal
-		batchTransferred = pendingTransferred
-		remainingBytes = max(pendingTotal-pendingTransferred, 0)
-	}
-
-	retrying := 0
-	for _, st := range taskStates {
-		if st.Status == "error" || st.Status == "paused" {
-			retrying++
-		}
-	}
-
-	sum.ActiveCount = activeCount
-	sum.QueuedCount = queuedCount
-	sum.RetryingCount = retrying
-	sum.ActiveFileSlots = activeFileSlots
-	sum.FileSlotLimit = fileSlotLimit
-	sum.TransferredBytes = batchTransferred
-	sum.TotalBatchBytes = batchTotal
-	sum.RemainingBytes = remainingBytes
-	if batchTotal > 0 {
-		p := float64(batchTransferred) / float64(batchTotal)
-		if p < 0 {
-			p = 0
-		} else if p > 1 {
-			p = 1
-		}
-		sum.LiveProgress = p
-	} else if sum.PassCount > 0 && sum.UploadedCount == sum.PassCount {
-		sum.LiveProgress = 1
-	}
-
-	spd := m.meter.SpeedWindow(5.0)
-	sum.SpeedBytesPerSecond = spd
-	sum.SpeedMbps = spd * 8 / 1e6
-	if hasBatch && !paused && netNotice == "" && remainingBytes > 0 {
-		// 优先使用 30 秒平滑窗估算总剩余时间，吸收包间哈希与授权空隙；刚起步时回退 5 秒瞬时速率
-		etaSpd := m.meter.SpeedWindow(30.0)
-		if etaSpd <= 0 {
-			etaSpd = spd
-		}
-		if etaSpd > 0 {
-			etaSec := float64(remainingBytes) / etaSpd
-			sum.ETASeconds = etaSec
-			sum.ETAFinishUnixMs = time.Now().Add(time.Duration(etaSec * float64(time.Second))).UnixMilli()
-		}
-	}
-	if len(partPlans) > 0 {
-		best := partPlans[0]
-		for _, p := range partPlans[1:] {
-			if p.PartCount > best.PartCount {
-				best = p
-			}
-		}
-		sum.PartSummary = fmt.Sprintf("分片 %s × %d 片（单文件并发 %d）", formatByteSize(best.PartSize), best.PartCount, best.Parallel)
-	}
-	sum.NetworkWaitNotice = netNotice
+	})
 
 	sort.Slice(taskStates, func(i, j int) bool {
 		return taskStates[i].ID < taskStates[j].ID

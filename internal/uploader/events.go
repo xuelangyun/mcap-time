@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	sseUpdateInterval    = 250 * time.Millisecond
+	sseUpdateInterval    = 500 * time.Millisecond
 	sseMinNotifyInterval = 250 * time.Millisecond
 	sseHeartbeatInterval = 15 * time.Second
 	sseClientBuffer      = 16
@@ -78,39 +78,60 @@ func (b *logBuffer) DeltaSince(prevSeq uint64, limit int) ([]string, uint64, boo
 }
 
 type sseClient struct {
-	events chan []byte
-	body   []byte
-	logSeq uint64
+	events       chan []byte
+	stateBody    []byte
+	libVersion   uint64
+	progressBody []byte
+	logSeq       uint64
 }
 
-// SSEHub 管理上传页的实时状态推送通道，状态与日志分事件推送，仅在存在活跃任务及客户端时启用高频推送
+// SSEHub 管理上传页的三通道实时推送：低频结构状态（event: state）、高频轻量进度（event: progress）与独立日志（event: log）
 type SSEHub struct {
-	mu        sync.Mutex
-	once      sync.Once
-	notify    chan struct{}
-	logNotify chan struct{}
-	clients   map[*sseClient]struct{}
-	snapshot  func() (LiveStateSnapshot, bool)
-	logBuf    *logBuffer
+	mu             sync.Mutex
+	once           sync.Once
+	notify         chan struct{}
+	progressNotify chan struct{}
+	logNotify      chan struct{}
+	clients        map[*sseClient]struct{}
+	snapshot       func() (LiveStateSnapshot, bool)
+	progressFn     func() (LiveProgressSnapshot, bool)
+	logBuf         *logBuffer
 }
 
-func newSSEHub(snapshotFn func() (LiveStateSnapshot, bool), logBuf *logBuffer) *SSEHub {
+func newSSEHub(
+	snapshotFn func() (LiveStateSnapshot, bool),
+	progressFn func() (LiveProgressSnapshot, bool),
+	logBuf *logBuffer,
+) *SSEHub {
 	return &SSEHub{
-		notify:    make(chan struct{}, 1),
-		logNotify: make(chan struct{}, 1),
-		clients:   make(map[*sseClient]struct{}),
-		snapshot:  snapshotFn,
-		logBuf:    logBuf,
+		notify:         make(chan struct{}, 1),
+		progressNotify: make(chan struct{}, 1),
+		logNotify:      make(chan struct{}, 1),
+		clients:        make(map[*sseClient]struct{}),
+		snapshot:       snapshotFn,
+		progressFn:     progressFn,
+		logBuf:         logBuf,
 	}
 }
 
-// Notify 触发一次非阻塞状态推送检查
+// Notify 触发一次非阻塞结构状态推送（目录/登录/配置/任务状态跃迁等低频变更）
 func (h *SSEHub) Notify() {
 	if h == nil || h.notify == nil {
 		return
 	}
 	select {
 	case h.notify <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyProgress 触发一次非阻塞轻量进度推送（扫描进度/上传进度，不序列化全量状态与 episodes）
+func (h *SSEHub) NotifyProgress() {
+	if h == nil || h.progressNotify == nil {
+		return
+	}
+	select {
+	case h.progressNotify <- struct{}{}:
 	default:
 	}
 }
@@ -170,6 +191,14 @@ func encodeStateFrame(bodyWithoutLogs []byte) []byte {
 	return frame
 }
 
+func encodeProgressFrame(body []byte) []byte {
+	frame := make([]byte, 0, len(body)+36)
+	frame = append(frame, "event: progress\ndata: "...)
+	frame = append(frame, body...)
+	frame = append(frame, '\n', '\n')
+	return frame
+}
+
 func encodeLogFrame(seq uint64, logs []string, reset bool) ([]byte, error) {
 	raw, err := json.Marshal(logEventPayload{
 		Seq:   seq,
@@ -196,6 +225,13 @@ func (h *SSEHub) subscribe(ctx context.Context) (<-chan []byte, func(), error) {
 		return nil, nil, err
 	}
 	initialStateFrame := encodeStateFrame(baseBody)
+	compactInit := snap
+	compactInit.Library.Episodes = nil
+	compactInit.Library.EpisodesOmitted = true
+	compactInitBody, err := json.Marshal(compactInit)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var initLogs []string
 	var initSeq uint64
@@ -207,9 +243,10 @@ func (h *SSEHub) subscribe(ctx context.Context) (<-chan []byte, func(), error) {
 		return nil, nil, err
 	}
 	cli := &sseClient{
-		events: make(chan []byte, sseClientBuffer),
-		body:   baseBody,
-		logSeq: initSeq,
+		events:     make(chan []byte, sseClientBuffer),
+		stateBody:  compactInitBody,
+		libVersion: snap.Library.Version,
+		logSeq:     initSeq,
 	}
 	cli.events <- initialStateFrame
 	cli.events <- initialLogFrame
@@ -236,12 +273,13 @@ func (h *SSEHub) flush() bool {
 	h.mu.Lock()
 	n := len(h.clients)
 	type cursor struct {
-		cli  *sseClient
-		body []byte
+		cli        *sseClient
+		stateBody  []byte
+		libVersion uint64
 	}
 	cursors := make([]cursor, 0, n)
 	for c := range h.clients {
-		cursors = append(cursors, cursor{cli: c, body: c.body})
+		cursors = append(cursors, cursor{cli: c, stateBody: c.stateBody, libVersion: c.libVersion})
 	}
 	h.mu.Unlock()
 
@@ -252,7 +290,99 @@ func (h *SSEHub) flush() bool {
 	snap.Logs = nil
 	snap.LogsReset = false
 	snap.LogSeq = 0
-	baseBody, err := json.Marshal(snap)
+	libVer := snap.Library.Version
+	compactSnap := snap
+	compactSnap.Library.Episodes = nil
+	compactSnap.Library.EpisodesOmitted = true
+	compactBody, err := json.Marshal(compactSnap)
+	if err != nil {
+		return active
+	}
+
+	var compactFrame []byte
+	var fullFrame []byte
+
+	ensureCompactFrame := func() []byte {
+		if compactFrame == nil {
+			compactFrame = encodeStateFrame(compactBody)
+		}
+		return compactFrame
+	}
+	ensureFullFrame := func() ([]byte, error) {
+		if fullFrame != nil {
+			return fullFrame, nil
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return nil, err
+		}
+		fullFrame = encodeStateFrame(raw)
+		return fullFrame, nil
+	}
+
+	type delivery struct {
+		cli        *sseClient
+		body       []byte
+		frame      []byte
+		libVersion uint64
+	}
+	var out []delivery
+	for _, cur := range cursors {
+		if cur.libVersion == libVer {
+			if bytes.Equal(cur.stateBody, compactBody) {
+				continue
+			}
+			out = append(out, delivery{cli: cur.cli, body: compactBody, frame: ensureCompactFrame(), libVersion: libVer})
+			continue
+		}
+		frame, err := ensureFullFrame()
+		if err != nil {
+			continue
+		}
+		out = append(out, delivery{cli: cur.cli, body: compactBody, frame: frame, libVersion: libVer})
+	}
+	if len(out) == 0 {
+		return active
+	}
+
+	h.mu.Lock()
+	for _, d := range out {
+		if _, exists := h.clients[d.cli]; !exists {
+			continue
+		}
+		select {
+		case d.cli.events <- d.frame:
+			d.cli.stateBody = d.body
+			d.cli.libVersion = d.libVersion
+		default:
+			delete(h.clients, d.cli)
+			close(d.cli.events)
+		}
+	}
+	h.mu.Unlock()
+	return active
+}
+
+func (h *SSEHub) flushProgress() bool {
+	if h.progressFn == nil {
+		return h.flush()
+	}
+	h.mu.Lock()
+	type cursor struct {
+		cli          *sseClient
+		progressBody []byte
+	}
+	cursors := make([]cursor, 0, len(h.clients))
+	for c := range h.clients {
+		cursors = append(cursors, cursor{cli: c, progressBody: c.progressBody})
+	}
+	h.mu.Unlock()
+
+	prog, active := h.progressFn()
+	if len(cursors) == 0 {
+		return active
+	}
+	raw, err := json.Marshal(prog)
 	if err != nil {
 		return active
 	}
@@ -260,11 +390,11 @@ func (h *SSEHub) flush() bool {
 	var sharedFrame []byte
 	var targets []*sseClient
 	for _, cur := range cursors {
-		if bytes.Equal(cur.body, baseBody) {
+		if bytes.Equal(cur.progressBody, raw) {
 			continue
 		}
 		if sharedFrame == nil {
-			sharedFrame = encodeStateFrame(baseBody)
+			sharedFrame = encodeProgressFrame(raw)
 		}
 		targets = append(targets, cur.cli)
 	}
@@ -279,7 +409,7 @@ func (h *SSEHub) flush() bool {
 		}
 		select {
 		case cli.events <- sharedFrame:
-			cli.body = baseBody
+			cli.progressBody = raw
 		default:
 			delete(h.clients, cli)
 			close(cli.events)
@@ -349,7 +479,10 @@ func (h *SSEHub) run(ctx context.Context) {
 	var tickCh <-chan time.Time
 	var coalesceTimer *time.Timer
 	var coalesceCh <-chan time.Time
+	var progCoalesceTimer *time.Timer
+	var progCoalesceCh <-chan time.Time
 	var lastPush time.Time
+	var lastProgPush time.Time
 
 	stopTicker := func() {
 		if activeTicker != nil {
@@ -371,7 +504,7 @@ func (h *SSEHub) run(ctx context.Context) {
 		stopTicker()
 	}
 
-	doFlush := func() {
+	doFlushState := func() {
 		if coalesceTimer != nil {
 			coalesceTimer.Stop()
 			coalesceCh = nil
@@ -381,14 +514,32 @@ func (h *SSEHub) run(ctx context.Context) {
 		syncTicker(active)
 	}
 
-	_, initActive := h.snapshot()
-	syncTicker(initActive)
+	doFlushProgress := func() {
+		if progCoalesceTimer != nil {
+			progCoalesceTimer.Stop()
+			progCoalesceCh = nil
+		}
+		lastProgPush = time.Now()
+		active := h.flushProgress()
+		syncTicker(active)
+	}
+
+	if h.progressFn != nil {
+		_, initActive := h.progressFn()
+		syncTicker(initActive)
+	} else {
+		_, initActive := h.snapshot()
+		syncTicker(initActive)
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			if coalesceTimer != nil {
 				coalesceTimer.Stop()
+			}
+			if progCoalesceTimer != nil {
+				progCoalesceTimer.Stop()
 			}
 			stopTicker()
 			h.mu.Lock()
@@ -399,15 +550,32 @@ func (h *SSEHub) run(ctx context.Context) {
 			h.mu.Unlock()
 			return
 		case <-tickCh:
-			doFlush()
+			doFlushProgress()
+		case <-progCoalesceCh:
+			doFlushProgress()
 		case <-coalesceCh:
-			doFlush()
+			doFlushState()
 		case <-h.logNotify:
 			h.flushLogs()
+		case <-h.progressNotify:
+			elapsed := time.Since(lastProgPush)
+			if elapsed >= sseMinNotifyInterval {
+				doFlushProgress()
+				continue
+			}
+			if progCoalesceCh == nil {
+				wait := sseMinNotifyInterval - elapsed
+				if progCoalesceTimer == nil {
+					progCoalesceTimer = time.NewTimer(wait)
+				} else {
+					progCoalesceTimer.Reset(wait)
+				}
+				progCoalesceCh = progCoalesceTimer.C
+			}
 		case <-h.notify:
 			elapsed := time.Since(lastPush)
 			if elapsed >= sseMinNotifyInterval {
-				doFlush()
+				doFlushState()
 				continue
 			}
 			if coalesceCh == nil {

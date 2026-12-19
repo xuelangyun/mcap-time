@@ -192,38 +192,38 @@ type RecordingTiming struct {
 	Source          string  `json:"source"`          // 时间来源（statistics/chunk-index/data-records/mcap）
 }
 
-// EpisodeRow 描述上传列表中的单条采集数据目录
+// EpisodeRow 描述上传列表中的单条采集数据目录（仅序列化前端展示与操作所需字段）
 type EpisodeRow struct {
-	ID                string  `json:"id"`                // 两级相对标识 task/uuid（正斜杠）
-	Root              string  `json:"root,omitempty"`    // 所属上传采集根目录绝对路径
-	Task              string  `json:"task"`              // 任务目录名
-	UUID              string  `json:"uuid"`              // 单条数据目录名
-	RelativeDirectory string  `json:"relativeDirectory"` // 相对扫描根目录路径
-	Directory         string  `json:"directory"`         // 数据目录绝对路径
-	FileName          string  `json:"fileName"`          // 主 FIN 文件名
-	RelativeFile      string  `json:"relativeFile"`      // 相对根目录的 FIN 路径
-	File              string  `json:"file"`              // 主 FIN 绝对路径
-	Size              int64   `json:"size"`              // 数据包待上传文件总字节数（含 FIN.mcap 等有效文件，排除 SYNC.mcap 等非 FIN 文件）
-	MtimeMs           float64 `json:"mtimeMs"`           // 主 FIN 修改时间毫秒值
-	Status            string  `json:"status"`            // 质检状态（pass/fail/pending）
-	Uploaded          bool    `json:"uploaded"`          // 是否已存在有效上传回执
-	DurationSeconds   float64 `json:"durationSeconds"`   // 采集时长（秒）
-	StartTimeUnix     string  `json:"startTimeUnix"`     // 开始时间字符串
-	EndTimeUnix       string  `json:"endTimeUnix"`       // 结束时间字符串
-	Error             string  `json:"error,omitempty"`   // 目录/文件错误提示
+	ID                string  `json:"id"`                        // 两级相对标识 task/uuid（正斜杠）
+	Root              string  `json:"root,omitempty"`            // 所属上传采集根目录绝对路径
+	Task              string  `json:"-"`                         // 任务目录名（后端内部使用）
+	UUID              string  `json:"-"`                         // 单条数据目录名（后端内部使用）
+	RelativeDirectory string  `json:"-"`                         // 相对扫描根目录路径（后端内部使用）
+	Directory         string  `json:"directory"`                 // 数据目录绝对路径
+	FileName          string  `json:"fileName"`                  // 主 FIN 文件名
+	RelativeFile      string  `json:"-"`                         // 相对根目录的 FIN 路径（后端内部使用）
+	File              string  `json:"-"`                         // 主 FIN 绝对路径（后端内部使用）
+	Size              int64   `json:"size"`                      // 数据包待上传文件总字节数（含 FIN.mcap 等有效文件，排除 SYNC.mcap 等非 FIN 文件）
+	MtimeMs           float64 `json:"-"`                         // 主 FIN 修改时间毫秒值（后端内部使用）
+	Status            string  `json:"status"`                    // 质检状态（pass/fail/pending）
+	Uploaded          bool    `json:"uploaded,omitempty"`        // 是否已存在有效上传回执
+	DurationSeconds   float64 `json:"durationSeconds,omitempty"` // 采集时长（秒）
+	StartTimeUnix     string  `json:"-"`                         // 开始时间字符串（后端内部使用）
+	EndTimeUnix       string  `json:"-"`                         // 结束时间字符串（后端内部使用）
+	Error             string  `json:"error,omitempty"`           // 目录/文件错误提示
 }
 
 // UploadTaskState 描述单条数据当前的上传任务状态
 type UploadTaskState struct {
 	ID                  string  `json:"id"`                            // 条目两级 ID（task/uuid）
-	UUID                string  `json:"uuid"`                          // 数据 UUID
+	UUID                string  `json:"uuid,omitempty"`                // 数据 UUID（兼容 cloud-state.json 迁移）
 	Status              string  `json:"status"`                        // queued|preparing|uploading|verifying|completed|paused|error|cancelled
 	UploadID            string  `json:"uploadId,omitempty"`            // 云端授权 ID
 	Prefix              string  `json:"prefix,omitempty"`              // OSS 目标前缀
-	Progress            float64 `json:"progress"`                      // 0..1 实时进度
-	TransferredBytes    int64   `json:"transferredBytes"`              // 已传输（含续传跳过）字节数
-	TotalBytes          int64   `json:"totalBytes"`                    // 数据包总字节数
-	SpeedBytesPerSecond float64 `json:"speedBytesPerSecond"`           // 单包滑窗速率（B/s）
+	Progress            float64 `json:"progress,omitempty"`            // 0..1 实时进度
+	TransferredBytes    int64   `json:"transferredBytes,omitempty"`    // 已传输（含续传跳过）字节数
+	TotalBytes          int64   `json:"totalBytes,omitempty"`          // 数据包总字节数
+	SpeedBytesPerSecond float64 `json:"speedBytesPerSecond,omitempty"` // 单包滑窗速率（B/s）
 	CurrentFile         string  `json:"currentFile,omitempty"`         // 当前正在传输的相对文件
 	PartSize            int64   `json:"partSize,omitempty"`            // 当前文件分片大小
 	PartCount           int     `json:"partCount,omitempty"`           // 当前文件分片数
@@ -235,6 +235,25 @@ type UploadTaskState struct {
 	ManualRetryOnly     bool    `json:"manualRetryOnly,omitempty"`     // 是否为需人工修正的确定性错误（禁止自动定时重试）
 	CompletedAt         string  `json:"completedAt,omitempty"`         // 完成时间
 	UpdatedAt           string  `json:"updatedAt,omitempty"`           // 最近状态更新时间
+}
+
+// ActiveTaskProgress 描述单条活跃上传任务的轻量实时进度（用于高频 SSE event: progress）
+type ActiveTaskProgress struct {
+	ID                  string  `json:"id"`                            // 条目两级 ID（task/uuid）
+	Status              string  `json:"status"`                        // preparing|uploading|verifying
+	Progress            float64 `json:"progress,omitempty"`            // 0..1 实时进度
+	TransferredBytes    int64   `json:"transferredBytes,omitempty"`    // 已传输字节数
+	TotalBytes          int64   `json:"totalBytes,omitempty"`          // 数据包总字节数
+	SpeedBytesPerSecond float64 `json:"speedBytesPerSecond,omitempty"` // 单包滑窗速率（B/s）
+	CurrentFile         string  `json:"currentFile,omitempty"`         // 当前正在传输的相对文件
+}
+
+// LiveProgressSnapshot 描述高频 SSE（event: progress）推送的轻量进度快照
+type LiveProgressSnapshot struct {
+	Summary      UploadSummaryStats   `json:"summary"`                // KPI 与总进度汇总
+	ActiveTasks  []ActiveTaskProgress `json:"activeTasks,omitempty"`  // 仅当前活跃任务进度
+	Paused       bool                 `json:"paused"`                 // 是否手动全局暂停
+	ScanProgress *UploadScanProgress  `json:"scanProgress,omitempty"` // 目录扫描实时进度
 }
 
 // UploadSummaryStats 描述上传面板顶部 KPI 汇总与总进度
@@ -278,11 +297,13 @@ type UploadDirectorySummary struct {
 
 // LibrarySnapshot 描述当前打开的上传根目录扫描结果（支持多目录挂载）
 type LibrarySnapshot struct {
-	Root        string                   `json:"root"`                  // 首个已挂载的采集根目录（兼容字段）
-	FailRoot    string                   `json:"failRoot"`              // 首个目录对应的同级 fail_data 目录
-	Directories []UploadDirectorySummary `json:"directories,omitempty"` // 已挂载的上传目录列表与状态汇总
-	Warnings    []string                 `json:"warnings"`              // 扫描警告列表
-	Episodes    []EpisodeRow             `json:"episodes"`              // 跨盘去重后的全量条目列表
+	Version         uint64                   `json:"version,omitempty"`         // 目录列表版本号（变更时才重新下发 episodes）
+	EpisodesOmitted bool                     `json:"episodesOmitted,omitempty"` // true 表示本次 SSE 省略未变更的 episodes，前端沿用缓存
+	Root            string                   `json:"root"`                      // 首个已挂载的采集根目录（兼容字段）
+	FailRoot        string                   `json:"failRoot,omitempty"`        // 首个目录对应的同级 fail_data 目录
+	Directories     []UploadDirectorySummary `json:"directories,omitempty"`     // 已挂载的上传目录列表与状态汇总
+	Warnings        []string                 `json:"warnings,omitempty"`        // 扫描警告列表
+	Episodes        []EpisodeRow             `json:"episodes,omitempty"`        // 跨盘去重后的全量条目列表
 }
 
 // OSSConfigSnapshot 描述向前端展示的已登录 OSS 上传配置与最近一次完整 STS 授权凭据
