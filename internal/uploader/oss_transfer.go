@@ -393,7 +393,7 @@ func (c *OSSTransferClient) runWithRetry(ctx context.Context, op func() error) e
 		if err == nil {
 			return nil
 		}
-		if isOSSNoSuchKey(err) || errors.Is(err, context.Canceled) {
+		if isOSSNoSuchKey(err) || ctx.Err() != nil {
 			return err
 		}
 		if isOSSTokenExpired(err) {

@@ -248,3 +248,38 @@ func TestCloudUpdateUploadStatePersistControlsOnChange(t *testing.T) {
 		t.Fatalf("expected persist=true to trigger OnChange once, got %d calls", got)
 	}
 }
+
+func TestOSSTransferRunWithRetryHandlesInternalCanceled(t *testing.T) {
+	cli := &OSSTransferClient{}
+
+	// 1. 外层 ctx 未取消时，SDK 内部并发分片连带返回的 context.Canceled 应允许文件内重试
+	attempts := 0
+	err := cli.runWithRetry(context.Background(), func() error {
+		attempts++
+		if attempts == 1 {
+			return context.Canceled
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected internal context.Canceled to retry and succeed, got %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+
+	// 2. 外层 ctx 已取消时，应立即中止且不再重试
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledAttempts := 0
+	err = cli.runWithRetry(canceledCtx, func() error {
+		canceledAttempts++
+		return context.Canceled
+	})
+	if err == nil {
+		t.Fatalf("expected canceled parent ctx to return error")
+	}
+	if canceledAttempts != 0 {
+		t.Fatalf("expected 0 attempts when parent ctx already canceled, got %d", canceledAttempts)
+	}
+}

@@ -218,6 +218,9 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 			m.cloud.UpdateUploadState(st.ID, func(cur *UploadTaskState) {
 				cur.Status = "paused"
 				cur.SpeedBytesPerSecond = 0
+				if strings.Contains(cur.Error, "context canceled") {
+					cur.Error = ""
+				}
 			}, false)
 		}
 	}
@@ -2081,7 +2084,12 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 			m.mu.Unlock()
 			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 				st.Status = "paused"
-				st.Error = err.Error()
+				// 暂停、退出或云端锁定主动取消在途传输时，不把底层 context canceled 写进错误字段误导界面
+				if errors.Is(err, context.Canceled) {
+					st.Error = ""
+				} else {
+					st.Error = err.Error()
+				}
 				st.RetryAtUnixMs = 0
 				st.ManualRetryOnly = false
 				st.SpeedBytesPerSecond = 0
