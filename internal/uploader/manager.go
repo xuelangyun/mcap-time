@@ -2257,6 +2257,8 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 						st.PartParallel = plan.Parallel
 					}
 				}, false)
+				// 高频上传进度仅走轻量 event: progress 通道，避免触发全量 event: state 重发 tasks
+				m.sse.NotifyProgress()
 			}
 		}
 	}

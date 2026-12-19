@@ -1433,6 +1433,7 @@ func (l *UploadLibrary) ConfirmUploaded(id string, conf UploadConfirmation) (*Up
 
 	l.mu.Lock()
 	if cur, ok := l.episodes[row.ID]; ok {
+		changed := !cur.Uploaded
 		cur.Uploaded = true
 		l.episodes[row.ID] = cur
 		if r := l.findRootLocked(cur.Root); r != nil {
@@ -1440,6 +1441,10 @@ func (l *UploadLibrary) ConfirmUploaded(id string, conf UploadConfirmation) (*Up
 				rep.Uploaded = true
 				r.episodes[row.ID] = rep
 			}
+		}
+		if changed {
+			// 递增目录版本号，确保 SSE 下发最新 episodes，前端立即由「已完成」切换为「已上传」
+			l.version++
 		}
 	}
 	l.mu.Unlock()
@@ -1460,6 +1465,7 @@ func (l *UploadLibrary) MarkAccepted(id string) error {
 	}
 	l.mu.Lock()
 	if cur, ok := l.episodes[row.ID]; ok {
+		changed := cur.Status != "pass"
 		cur.Status = "pass"
 		l.episodes[row.ID] = cur
 		if r := l.findRootLocked(cur.Root); r != nil {
@@ -1467,6 +1473,10 @@ func (l *UploadLibrary) MarkAccepted(id string) error {
 				rep.Status = "pass"
 				r.episodes[row.ID] = rep
 			}
+		}
+		if changed {
+			// 递增目录版本号，确保 SSE 下发最新质检状态
+			l.version++
 		}
 	}
 	l.mu.Unlock()
@@ -1480,19 +1490,24 @@ func (l *UploadLibrary) ApplyCloudStatus(id, status string) {
 	}
 	l.mu.Lock()
 	if cur, ok := l.episodes[id]; ok {
-		cur.Status = status
+		nextUploaded := cur.Uploaded
 		if status != "pass" {
-			cur.Uploaded = false
+			nextUploaded = false
 		}
+		changed := cur.Status != status || cur.Uploaded != nextUploaded
+		cur.Status = status
+		cur.Uploaded = nextUploaded
 		l.episodes[id] = cur
 		if r := l.findRootLocked(cur.Root); r != nil {
 			if rep, rok := r.episodes[id]; rok {
 				rep.Status = status
-				if status != "pass" {
-					rep.Uploaded = false
-				}
+				rep.Uploaded = nextUploaded
 				r.episodes[id] = rep
 			}
+		}
+		if changed {
+			// 递增目录版本号，确保云端同步后的状态变更立即通过 SSE 推送给前端
+			l.version++
 		}
 	}
 	l.mu.Unlock()

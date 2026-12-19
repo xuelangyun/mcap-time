@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -152,5 +154,97 @@ func TestSSEHubThreeChannelsAndEpisodesOmission(t *testing.T) {
 	}
 	if fullSnap.Library.EpisodesOmitted || len(fullSnap.Library.Episodes) != 1 {
 		t.Fatalf("expected full episodes after libVer bump, got len=%d omitted=%v", len(fullSnap.Library.Episodes), fullSnap.Library.EpisodesOmitted)
+	}
+}
+
+func TestUploadLibraryInPlaceMutationsBumpVersion(t *testing.T) {
+	root := t.TempDir()
+	epDir := filepath.Join(root, "taskA", "ep1")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatalf("mkdir epDir: %v", err)
+	}
+	finPath := filepath.Join(epDir, "demo.FIN.mcap")
+	if err := os.WriteFile(finPath, []byte("mcap-stub"), 0o644); err != nil {
+		t.Fatalf("write fin: %v", err)
+	}
+
+	lib := NewUploadLibrary()
+	if _, err := lib.Open(root); err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	v0 := lib.Version()
+
+	if err := lib.MarkAccepted("taskA/ep1"); err != nil {
+		t.Fatalf("MarkAccepted: %v", err)
+	}
+	v1 := lib.Version()
+	if v1 <= v0 {
+		t.Fatalf("expected MarkAccepted to bump version: v0=%d v1=%d", v0, v1)
+	}
+	// 幂等重复调用不应无故递增版本号
+	if err := lib.MarkAccepted("taskA/ep1"); err != nil {
+		t.Fatalf("MarkAccepted repeat: %v", err)
+	}
+	if lib.Version() != v1 {
+		t.Fatalf("expected repeat MarkAccepted to keep version %d, got %d", v1, lib.Version())
+	}
+
+	if _, err := lib.ConfirmUploaded("taskA/ep1", UploadConfirmation{
+		UploadID:    "u1",
+		Prefix:      "p/u1",
+		CompletedAt: "2026-12-19T00:00:00Z",
+	}); err != nil {
+		t.Fatalf("ConfirmUploaded: %v", err)
+	}
+	v2 := lib.Version()
+	if v2 <= v1 {
+		t.Fatalf("expected ConfirmUploaded to bump version: v1=%d v2=%d", v1, v2)
+	}
+
+	lib.ApplyCloudStatus("taskA/ep1", "pending")
+	v3 := lib.Version()
+	if v3 <= v2 {
+		t.Fatalf("expected ApplyCloudStatus to bump version: v2=%d v3=%d", v2, v3)
+	}
+	ep, err := lib.Locate("taskA/ep1")
+	if err != nil {
+		t.Fatalf("Locate: %v", err)
+	}
+	if ep.Status != "pending" || ep.Uploaded {
+		t.Fatalf("unexpected episode state after ApplyCloudStatus: %+v", ep)
+	}
+}
+
+func TestCloudUpdateUploadStatePersistControlsOnChange(t *testing.T) {
+	var calls atomic.Int32
+	cli, err := NewCloudClient(CloudClientOptions{
+		StateDir: t.TempDir(),
+		OnChange: func() {
+			calls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCloudClient: %v", err)
+	}
+	calls.Store(0)
+
+	// 高频内存进度更新（persist=false）不应触发 OnChange -> 全量 event: state
+	cli.UpdateUploadState("t1/u1", func(st *UploadTaskState) {
+		st.Status = "uploading"
+		st.TransferredBytes = 4096
+		st.TotalBytes = 8192
+		st.Progress = 0.5
+	}, false)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected persist=false not to trigger OnChange, got %d calls", got)
+	}
+
+	// 状态跃迁（persist=true）应触发 OnChange
+	cli.UpdateUploadState("t1/u1", func(st *UploadTaskState) {
+		st.Status = "completed"
+		st.Progress = 1
+	}, true)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected persist=true to trigger OnChange once, got %d calls", got)
 	}
 }

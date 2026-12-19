@@ -894,7 +894,7 @@ func (c *CloudClient) GetUploadState(id string) (UploadTaskState, bool) {
 	return st, ok
 }
 
-// UpdateUploadState 更新单条上传状态（persist=false 对齐 exe uploadProgress 仅写内存；persist=true 对齐 exe uploadState 单行写 upload_tasks）
+// UpdateUploadState 更新单条上传状态（persist=false 对齐 exe uploadProgress 仅写内存且不触发全量 state 推送；persist=true 对齐 exe uploadState 单行写 upload_tasks 并通知状态变更）
 func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskState), persist bool) UploadTaskState {
 	c.mu.Lock()
 	c.normalizeLocalMapsLocked()
@@ -906,8 +906,8 @@ func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskSt
 	c.mu.Unlock()
 	if persist {
 		_ = c.persistUploadTask(st)
+		c.emitChange()
 	}
-	c.emitChange()
 	c.reportUploadProgressAsync(st)
 	return st
 }

@@ -558,13 +558,14 @@ func (h *SSEHub) run(ctx context.Context) {
 		case <-h.logNotify:
 			h.flushLogs()
 		case <-h.progressNotify:
+			// 高频进度推送统一按 sseUpdateInterval（500ms）节流合并，控制长连接累计流量
 			elapsed := time.Since(lastProgPush)
-			if elapsed >= sseMinNotifyInterval {
+			if elapsed >= sseUpdateInterval {
 				doFlushProgress()
 				continue
 			}
 			if progCoalesceCh == nil {
-				wait := sseMinNotifyInterval - elapsed
+				wait := sseUpdateInterval - elapsed
 				if progCoalesceTimer == nil {
 					progCoalesceTimer = time.NewTimer(wait)
 				} else {
