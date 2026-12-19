@@ -400,6 +400,21 @@ export function createStatsController({
     return String(value).replace(/(\d{2}:\d{2}:\d{2})\.\d+/, "$1");
   }
 
+  function formatUploadCompletedTime(value) {
+    if (!value) return "-";
+    const raw = String(value).trim();
+    if (!raw) return "-";
+    // 兼容 ISO8601 UTC 时间戳，按本地时区统一格式化为 YYYY-MM-DD HH:MM:SS
+    if (/[T ]/.test(raw) && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+      const dt = new Date(raw);
+      if (!Number.isNaN(dt.getTime())) {
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+      }
+    }
+    return formatOperateTimeSeconds(raw);
+  }
+
   function renderEpisodesTable(items) {
     el.statsEpisodesContainer.replaceChildren();
     if (!items.length) {
@@ -420,7 +435,7 @@ export function createStatsController({
     table.className = "result-table episodes-table";
 
     // 明确分配十列宽度，总和为 100%，让各列按信息量而不是内容长度争抢宽度。
-    const columnWidths = ["16%", "10%", "13%", "12%", "10%", "13%", "7%", "7%", "6%", "6%"];
+    const columnWidths = ["15%", "9%", "12%", "11%", "10%", "12%", "12%", "7%", "6%", "6%"];
     const colgroup = document.createElement("colgroup");
     for (const width of columnWidths) {
       const col = document.createElement("col");
@@ -438,7 +453,7 @@ export function createStatsController({
       createPlainHeaderCell("采集人员", "ep-col-op"),
       createPlainHeaderCell("质检与上传", "ep-col-qc"),
       createPlainHeaderCell("主视频时长", "ep-col-dur"),
-      createPlainHeaderCell("帧数", "ep-col-frames"),
+      createPlainHeaderCell("上传时间", "ep-col-upload-time"),
       createPlainHeaderCell("质检员", "ep-col-inspector"),
       createPlainHeaderCell("文件大小", "ep-col-size"),
       createPlainHeaderCell("操作", "ep-col-actions")
@@ -504,7 +519,11 @@ export function createStatsController({
       createTableCell(tr, "主视频时长", "tabular mono ep-col-dur").textContent = item.primaryDurationNs > 0
         ? `${formatHMS(item.primaryDurationNs)} (${(item.primaryDurationNs / 1e9).toFixed(1)}s)`
         : "-";
-      createTableCell(tr, "帧数", "tabular ep-col-frames").textContent = item.primaryFrameCount > 0 ? Number(item.primaryFrameCount).toLocaleString() : "-";
+      const uploadTimeCell = createTableCell(tr, "上传时间", "tabular mono ep-col-upload-time");
+      uploadTimeCell.textContent = formatUploadCompletedTime(item.uploadCompletedAt);
+      if (item.uploadCompletedAt) {
+        uploadTimeCell.title = item.uploadCompletedAt;
+      }
 
       const inspectorCell = createTableCell(tr, "质检员", "mono ep-col-inspector");
       const inspectorSpan = document.createElement("span");

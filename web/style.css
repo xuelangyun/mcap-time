@@ -1221,7 +1221,7 @@ tbody td.tabular {
 /* 单条数据明细使用固定比例列宽，避免短列挤压、长列过度占用剩余空间。 */
 .episodes-table {
   width: 100%;
-  min-width: 1280px;
+  min-width: 1340px;
   table-layout: fixed;
 }
 
@@ -1253,13 +1253,13 @@ tbody td.tabular {
   text-overflow: ellipsis;
 }
 
-.episodes-table .ep-col-time {
+.episodes-table .ep-col-time,
+.episodes-table .ep-col-upload-time {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
 .episodes-table .ep-col-dur,
-.episodes-table .ep-col-frames,
 .episodes-table .ep-col-size {
   white-space: nowrap;
   text-align: right;

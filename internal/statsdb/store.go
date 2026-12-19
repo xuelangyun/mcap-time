@@ -533,6 +533,7 @@ type EpisodeListItem struct {
 	ScanStatus        string `json:"scanStatus"`        // MCAP 扫描状态
 	QCStatus          string `json:"qcStatus"`          // 质检状态
 	Uploaded          bool   `json:"uploaded"`          // 是否已上传
+	UploadCompletedAt string `json:"uploadCompletedAt"` // 上传完成时间（ISO8601）
 	PrimaryTopic      string `json:"primaryTopic"`      // 主视频 Topic
 	PrimaryDurationNS int64  `json:"primaryDurationNs"` // 主视频时长（纳秒）
 	PrimaryFrameCount int64  `json:"primaryFrameCount"` // 主视频帧数
@@ -626,7 +627,6 @@ type EpisodeDetailResponse struct {
 	UploadStatus           string                  `json:"uploadStatus"`           // 上传状态
 	UploadID               string                  `json:"uploadId"`               // uploadId
 	UploadPrefix           string                  `json:"uploadPrefix"`           // OSS 前缀
-	UploadCompletedAt      string                  `json:"uploadCompletedAt"`      // 上传完成时间
 	UploadFinalFile        string                  `json:"uploadFinalFile"`        // 回执 FIN 文件名
 	UploadFinalSize        int64                   `json:"uploadFinalSize"`        // 回执文件大小
 	UploadRecordSHA256     string                  `json:"uploadRecordSha256"`     // 回执记录 SHA256

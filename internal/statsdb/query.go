@@ -146,7 +146,7 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 	rows, err := s.db.Query(`
 		SELECT
 			episode_id, relative_path, source_bucket, task_dir, task_code, task_name,
-			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded,
+			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded, upload_completed_at,
 			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at
 		FROM episodes
 	`+whereClause+` ORDER BY `+orderExpr+` LIMIT ? OFFSET ?`, queryArgs...)
@@ -160,7 +160,7 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 		var uploadedInt int
 		if err := rows.Scan(
 			&item.EpisodeID, &item.RelativePath, &item.SourceBucket, &item.TaskDir, &item.TaskCode, &item.TaskName,
-			&item.OperateTime, &item.OperateDate, &item.OperatorCode, &item.OperatorSource, &item.ScanStatus, &item.QCStatus, &uploadedInt,
+			&item.OperateTime, &item.OperateDate, &item.OperatorCode, &item.OperatorSource, &item.ScanStatus, &item.QCStatus, &uploadedInt, &item.UploadCompletedAt,
 			&item.PrimaryTopic, &item.PrimaryDurationNS, &item.PrimaryFrameCount, &item.FinFileSize, &item.InspectorUsername, &item.ScheduleWarning, &item.LastSeenAt,
 		); err != nil {
 			return resp, err
