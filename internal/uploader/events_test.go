@@ -169,22 +169,33 @@ func TestSSEHubThreeChannelsAndEpisodesOmission(t *testing.T) {
 		t.Fatalf("expected tasks omitted when tasksVersion unchanged, got len=%d omitted=%v", len(compactSnap.Tasks), compactSnap.TasksOmitted)
 	}
 
-	// 4. 单条状态变更应走独立 event: patch，仅携带脏 ID 对应完整对象
+	// 4. 单条状态变更应走独立 event: patch，仅携带脏 ID 对应完整对象（不产生空 patch 帧）
 	hub.NotifyEpisodePatch("t1/u1")
 	hub.NotifyTaskPatch("t1/u1")
-	evPatch, dataPatch := readFrame()
-	if evPatch != "patch" {
-		t.Fatalf("expected patch event, got %q", evPatch)
-	}
-	var patchSnap LivePatchSnapshot
-	if err := json.Unmarshal(dataPatch, &patchSnap); err != nil {
-		t.Fatalf("unmarshal patch: %v", err)
-	}
-	if len(patchSnap.Episodes) != 1 || patchSnap.Episodes[0].ID != "t1/u1" || !patchSnap.Episodes[0].Uploaded {
-		t.Fatalf("unexpected patch episodes: %+v", patchSnap.Episodes)
-	}
-	if len(patchSnap.Tasks) != 1 || patchSnap.Tasks[0].ID != "t1/u1" || patchSnap.Tasks[0].Status != "completed" {
-		t.Fatalf("unexpected patch tasks: %+v", patchSnap.Tasks)
+	gotEpPatch := false
+	gotTaskPatch := false
+	for !gotEpPatch || !gotTaskPatch {
+		evPatch, dataPatch := readFrame()
+		if evPatch != "patch" {
+			t.Fatalf("expected patch event, got %q", evPatch)
+		}
+		var patchSnap LivePatchSnapshot
+		if err := json.Unmarshal(dataPatch, &patchSnap); err != nil {
+			t.Fatalf("unmarshal patch: %v", err)
+		}
+		if len(patchSnap.Episodes) == 0 && len(patchSnap.Tasks) == 0 {
+			t.Fatalf("unexpected empty patch frame: %s", string(dataPatch))
+		}
+		for _, ep := range patchSnap.Episodes {
+			if ep.ID == "t1/u1" && ep.Uploaded {
+				gotEpPatch = true
+			}
+		}
+		for _, task := range patchSnap.Tasks {
+			if task.ID == "t1/u1" && task.Status == "completed" {
+				gotTaskPatch = true
+			}
+		}
 	}
 
 	// 5. Library.Version 变更后，event: state 应重新携带完整 episodes（同时仍省略未变的 tasks）

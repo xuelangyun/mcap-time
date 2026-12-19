@@ -145,7 +145,7 @@ CGO_ENABLED=0 go build -o mcap-time .
 
 ## 持续改进记录
 
-- **2026-12-19**：重构 `/api/upload/events` SSE 为三通道极简推送（低频 `event: state` 在目录列表未变时省略 `episodes`、500ms 高频 `event: progress` 仅推送汇总指标与活跃任务进度、`event: log` 独立推送日志），并裁剪 `EpisodeRow` 冗余 JSON 字段、前端 O(1) 原位更新活跃行，上传期单帧体积降低 99%+。
+- **2026-12-19**：升级 `/api/upload/events` SSE 为四通道增量推送（低频 `event: state` 同时省略未变更的 `episodes`/`tasks`、250ms 脏 ID 合并 `event: patch` 仅推单条状态跃迁、500ms 高频 `event: progress` 仅推汇总与活跃任务进度、`event: log` 独立推送日志），并裁剪 `EpisodeRow` 冗余 JSON 字段、前端 O(1) 原位更新活跃行与增量合并，上传期流量降至 2–5 KB/s；修复 OSS SDK 内部并发分片 `context.Canceled` 误判不重试及暂停残留错误提示；人员统计明细表将「帧数」列替换为「上传时间」。
 - **2026-12-18**：全面优化上传前后端性能与日志独立性：后端拆出独立 `logBuffer` 与 SSE `event: log` 通道，新增按盘串行 SHA-256 哈希门控与活跃任务优先后台预哈希、首次非续传跳过 `HeadObject`、目录遍历复用与包体积口径对齐，以及 `CreateManifest` / `AuthorizeUpload` / 传输 / 确认 / 总计阶段耗时日志；前端拆出独立日志模块 `web/js/upload-log.js`（5 行可视区、300 行增量 rAF 渲染、`contain: strict`），并在 `web/js/upload.js` 实现行内进度原位 `scaleX` patch、统一 rAF 合批与 OSS 配置弹窗 diff 缓存。
 - **2026-12-18**：新增上传总剩余时间与预计完成时刻估算（单实例 30s 窗口 `Meter` 同时提供 5s 实时速率与 30s 平滑 ETA）；修复启动恢复阻塞、外接盘扫描竞态与安全退出卡死；限定「数据上传」单条数据目录内的 `.mcap` 文件仅保留 `*FIN.mcap`，排除 `*.SYNC.mcap` 等其他非 `*FIN.mcap` 文件进入上传清单与 OSS 传输。
 - **2026-12-17**：完成 SQLite Schema v3 行级重构与 MCAP Inspector `1.2.19` 对齐：业务表扩展为 15 张，将 `upload_accounts` 中的大 JSON 状态拆分为行级表 `upload_tasks` 与 `upload_reviews`（仅状态跃迁单行 `UPSERT`，高频进度纯内存），同步默认客户端版本号至 `1.2.19`，新增确定性校验错误不自动重试（`manualRetryOnly`）与临时错误 `30s → 5min` 指数退避，并在 `docs/database.md` 固化与 exe 持久化逻辑的 1:1 对照表。

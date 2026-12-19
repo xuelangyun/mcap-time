@@ -498,10 +498,13 @@ func (h *SSEHub) drainDirtyIDs() ([]string, []string) {
 	return epIDs, taskIDs
 }
 
-func (h *SSEHub) flushPatch() bool {
+func (h *SSEHub) flushPatch() (bool, bool) {
 	epIDs, taskIDs := h.drainDirtyIDs()
+	if len(epIDs) == 0 && len(taskIDs) == 0 {
+		return false, false
+	}
 	if h.patchFn == nil {
-		return h.flush()
+		return h.flush(), true
 	}
 	h.mu.Lock()
 	targets := make([]*sseClient, 0, len(h.clients))
@@ -512,11 +515,11 @@ func (h *SSEHub) flushPatch() bool {
 
 	patch, active := h.patchFn(epIDs, taskIDs)
 	if len(targets) == 0 {
-		return active
+		return active, true
 	}
 	raw, err := json.Marshal(patch)
 	if err != nil {
-		return active
+		return active, true
 	}
 	frame := encodePatchFrame(raw)
 
@@ -533,7 +536,7 @@ func (h *SSEHub) flushPatch() bool {
 		}
 	}
 	h.mu.Unlock()
-	return active
+	return active, true
 }
 
 func (h *SSEHub) flushProgress() bool {
@@ -695,9 +698,10 @@ func (h *SSEHub) run(ctx context.Context) {
 			patchCoalesceTimer.Stop()
 			patchCoalesceCh = nil
 		}
-		lastPatchPush = time.Now()
-		active := h.flushPatch()
-		syncTicker(active)
+		if active, sent := h.flushPatch(); sent {
+			lastPatchPush = time.Now()
+			syncTicker(active)
+		}
 	}
 
 	doFlushProgress := func() {

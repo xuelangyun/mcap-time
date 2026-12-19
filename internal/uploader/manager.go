@@ -3379,8 +3379,17 @@ func (m *Manager) computeSummaryFromVisitor(in summaryBuildInput, visit func(fn 
 	return sum
 }
 
-// captureProgressForSSE 构造高频轻量进度快照（不拷贝全量 episodes、不拉取云端与 OSS 凭据）
-func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
+type runtimeSummarySnapshot struct {
+	summary     UploadSummaryStats
+	stateByID   map[string]UploadTaskState
+	activeIDs   map[string]struct{}
+	paused      bool
+	scanProg    *UploadScanProgress
+	active      bool
+}
+
+// captureRuntimeSummary 统一采集当前汇总指标与活跃任务状态（供 progress 与 patch 两路轻量 SSE 复用）
+func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummarySnapshot {
 	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
 	taskStates := m.cloud.UploadStateSnapshots()
 	stateByID := make(map[string]UploadTaskState, len(taskStates))
@@ -3402,8 +3411,9 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
 	netNotice := m.netWaitNotice
+	scanActive := m.scanProgress != nil && m.scanProgress.Active
 	var scanProg *UploadScanProgress
-	if m.scanProgress != nil {
+	if includeScanProgress && m.scanProgress != nil {
 		cp := *m.scanProgress
 		if len(m.scanProgress.Disks) > 0 {
 			cp.Disks = append([]UploadDiskScanProgress(nil), m.scanProgress.Disks...)
@@ -3431,11 +3441,25 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 		partPlans:       partPlans,
 	}, m.library.VisitEpisodes)
 
+	return runtimeSummarySnapshot{
+		summary:   sum,
+		stateByID: stateByID,
+		activeIDs: activeIDs,
+		paused:    paused,
+		scanProg:  scanProg,
+		active:    activeCount > 0 || scanActive,
+	}
+}
+
+// captureProgressForSSE 构造高频轻量进度快照（不拷贝全量 episodes、不拉取云端与 OSS 凭据）
+func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
+	rt := m.captureRuntimeSummary(true)
+
 	var activeTasks []ActiveTaskProgress
-	if activeCount > 0 {
-		activeTasks = make([]ActiveTaskProgress, 0, activeCount)
-		for id := range activeIDs {
-			st, ok := stateByID[id]
+	if len(rt.activeIDs) > 0 {
+		activeTasks = make([]ActiveTaskProgress, 0, len(rt.activeIDs))
+		for id := range rt.activeIDs {
+			st, ok := rt.stateByID[id]
 			if !ok {
 				continue
 			}
@@ -3455,57 +3479,16 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	}
 
 	return LiveProgressSnapshot{
-		Summary:      sum,
+		Summary:      rt.summary,
 		ActiveTasks:  activeTasks,
-		Paused:       paused,
-		ScanProgress: scanProg,
-	}, activeCount > 0 || (scanProg != nil && scanProg.Active)
+		Paused:       rt.paused,
+		ScanProgress: rt.scanProg,
+	}, rt.active
 }
 
 // capturePatchForSSE 构造单条状态跃迁的轻量增量补丁（仅携带本轮脏 ID 的完整对象与最新汇总）
 func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSnapshot, bool) {
-	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
-	taskStates := m.cloud.UploadStateSnapshots()
-	stateByID := make(map[string]UploadTaskState, len(taskStates))
-	for _, st := range taskStates {
-		stateByID[st.ID] = st
-	}
-
-	m.mu.Lock()
-	activeCount := len(m.active)
-	queuedCount := len(m.queue)
-	activeIDs := make(map[string]struct{}, activeCount)
-	for id := range m.active {
-		activeIDs[id] = struct{}{}
-	}
-	queueIDs := make(map[string]struct{}, queuedCount)
-	for id := range m.queue {
-		queueIDs[id] = struct{}{}
-	}
-	batchDoneBytes := m.batchDoneBytes
-	paused := m.paused
-	netNotice := m.netWaitNotice
-	scanActive := m.scanProgress != nil && m.scanProgress.Active
-	var partPlans []UploadPartPlan
-	for _, h := range m.active {
-		if h.plan.PartSize > 0 {
-			partPlans = append(partPlans, h.plan)
-		}
-	}
-	m.mu.Unlock()
-
-	sum := m.computeSummaryFromVisitor(summaryBuildInput{
-		stateByID:       stateByID,
-		taskStates:      taskStates,
-		activeIDs:       activeIDs,
-		queueIDs:        queueIDs,
-		batchDoneBytes:  batchDoneBytes,
-		paused:          paused,
-		netNotice:       netNotice,
-		activeFileSlots: activeFileSlots,
-		fileSlotLimit:   fileSlotLimit,
-		partPlans:       partPlans,
-	}, m.library.VisitEpisodes)
+	rt := m.captureRuntimeSummary(false)
 
 	var episodes []EpisodeRow
 	if len(episodeIDs) > 0 {
@@ -3520,18 +3503,18 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 	if len(taskIDs) > 0 {
 		tasks = make([]UploadTaskState, 0, len(taskIDs))
 		for _, id := range taskIDs {
-			if st, ok := stateByID[id]; ok {
+			if st, ok := rt.stateByID[id]; ok {
 				tasks = append(tasks, st)
 			}
 		}
 	}
 
 	return LivePatchSnapshot{
-		Summary:  sum,
+		Summary:  rt.summary,
 		Episodes: episodes,
 		Tasks:    tasks,
-		Paused:   paused,
-	}, activeCount > 0 || scanActive
+		Paused:   rt.paused,
+	}, rt.active
 }
 
 func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
