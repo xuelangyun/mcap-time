@@ -1,63 +1,25 @@
 /**
- * 「数据上传」多条数据同时手动质检工作台控制器。
- * 支持同时播放 2/3/4 条独立数据的左眼视频与倍速切换，整批检完后自动切入下一批。
+ * 「数据上传」多条数据同时手动质检工作台总控入口。
+ * 负责批次队列调度、聚焦放大模式、质检与撤销接口提交、工具栏同步及快捷键绑定；
+ * 队列排序与单路媒体生命周期分别拆分在 ./qc/queue.js、./qc/slot-player.js、./qc/prefetch.js。
  */
 
-import { createQCPrefetcher } from "./qc-prefetch.js";
-
-const STORAGE_SLOTS_KEY = "mcap-time:qc-slots";
-const STORAGE_RATE_KEY = "mcap-time:qc-rate";
-const VALID_SLOTS = [2, 3, 4];
-const VALID_RATES = [1, 1.5, 2, 3, 4, 6, 8];
-const BATCH_ENTER_COOLDOWN_MS = 500;
-const RE_EPISODE_TS = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?(?:$|_)/;
-
-function extractTaskName(ep) {
-  const id = String(ep?.id || "");
-  const slash = id.indexOf("/");
-  return slash > 0 ? id.slice(0, slash) : "";
-}
-
-function extractFolderTimestampKey(ep) {
-  const id = String(ep?.id || "");
-  const folder = id.includes("/") ? id.slice(id.lastIndexOf("/") + 1) : id;
-  const m = RE_EPISODE_TS.exec(folder);
-  if (!m) return "";
-  return `${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}${m[6]}${m[7] || "000"}`;
-}
-
-function compareEpisodesByTimeAsc(a, b) {
-  const ta = extractFolderTimestampKey(a);
-  const tb = extractFolderTimestampKey(b);
-  if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
-  if (ta && !tb) return -1;
-  if (!ta && tb) return 1;
-  return String(a?.id || "").localeCompare(String(b?.id || ""));
-}
-
-function joinFilePath(dir, fileName) {
-  const cleanDir = String(dir || "").replace(/[\\/]+$/, "");
-  const sep = cleanDir.includes("\\") ? "\\" : "/";
-  return `${cleanDir}${sep}${fileName}`;
-}
-
-function readStoredNumber(key, validList, fallback) {
-  try {
-    const raw = Number(localStorage.getItem(key));
-    if (validList.includes(raw)) return raw;
-  } catch (_) {
-    // 忽略隐私模式存储限制
-  }
-  return fallback;
-}
-
-function writeStoredNumber(key, value) {
-  try {
-    localStorage.setItem(key, String(value));
-  } catch (_) {
-    // 忽略存储限制
-  }
-}
+import { createQCPrefetcher } from "./qc/prefetch.js";
+import {
+  STORAGE_SLOTS_KEY,
+  STORAGE_RATE_KEY,
+  VALID_SLOTS,
+  VALID_RATES,
+  BATCH_ENTER_COOLDOWN_MS,
+  extractTaskName,
+  readStoredNumber,
+  writeStoredNumber,
+  collectTaskCounts,
+  filterCandidates,
+  popNextEpisodeFromQueue,
+  peekNextBatchFilesFromQueue
+} from "./qc/queue.js";
+import { createSlotPlayerController } from "./qc/slot-player.js";
 
 export function createUploadQCController({
   el,
@@ -89,30 +51,21 @@ export function createUploadQCController({
   let skippedIds = new Set();
   let undoStack = [];
   let sessionStats = { pass: 0, fail: 0 };
-  let activeProbes = 0;
-  const maxConcurrentProbes = 4; // SSD 场景放开 4 路并行探测，命中预热缓存时零磁盘读取
-  const probeWaiters = [];
   const prefetcher = createQCPrefetcher();
   let noticeTimer = null;
 
-  function acquireProbeSlot() {
-    if (activeProbes < maxConcurrentProbes) {
-      activeProbes++;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      probeWaiters.push(resolve);
-    });
+  function effectiveRateForSlot(slot) {
+    return focusedSlotIndex === slot.index ? focusedRate : playbackRate;
   }
 
-  function releaseProbeSlot() {
-    activeProbes = Math.max(0, activeProbes - 1);
-    const next = probeWaiters.shift();
-    if (next) {
-      activeProbes++;
-      next();
-    }
-  }
+  const slotPlayer = createSlotPlayerController({
+    isDialogOpen: () => Boolean(el.uploadQcDialog?.open),
+    getEffectiveRate: effectiveRateForSlot,
+    shouldAutoPlaySlot: (slot) => !allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index),
+    formatSecHMS,
+    QC_LABELS,
+    onSlotMediaChanged: () => updateToolbarUI()
+  });
 
   function showError(msg) {
     if (!el.uploadQcError) return;
@@ -137,14 +90,7 @@ export function createUploadQCController({
 
   function syncTaskFilterOptions(episodes) {
     if (!el.uploadQcTaskSelect) return;
-    const taskCounts = new Map();
-    for (const ep of episodes || []) {
-      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
-      if (isEpisodeReserved?.(ep.id)) continue;
-      if (scopeMode === "pending" && ep.status !== "pending") continue;
-      const task = extractTaskName(ep);
-      if (task) taskCounts.set(task, (taskCounts.get(task) || 0) + 1);
-    }
+    const taskCounts = collectTaskCounts(episodes, { scopeMode, isEpisodeReserved });
     const tasks = Array.from(taskCounts.keys()).sort((a, b) => a.localeCompare(b));
     if (tasks.length <= 1) {
       taskFilter = "";
@@ -171,65 +117,6 @@ export function createUploadQCController({
     el.uploadQcTaskSelect.hidden = false;
   }
 
-  function filterCandidates(episodes) {
-    return (episodes || [])
-      .filter((ep) => {
-        if (!ep || ep.uploaded || ep.error || !ep.fileName) return false;
-        if (isEpisodeReserved?.(ep.id)) return false;
-        if (taskFilter && extractTaskName(ep) !== taskFilter) return false;
-        if (scopeMode === "pending") {
-          return ep.status === "pending";
-        }
-        return true;
-      })
-      .sort(compareEpisodesByTimeAsc);
-  }
-
-  function releaseSlotMedia(slot) {
-    if (!slot) return;
-    slot.token++;
-    slot.probeController?.abort();
-    slot.probeController = null;
-    slot.mediaReady = false;
-    slot.loopCompleted = false;
-    slot.lastVideoTime = 0;
-    slot.codecLabel = "";
-    slot.card?.classList.remove("is-looped");
-    if (slot.videoEl) {
-      slot.videoEl.onloadeddata = null;
-      slot.videoEl.onplaying = null;
-      slot.videoEl.ontimeupdate = null;
-      slot.videoEl.onerror = null;
-      slot.videoEl.pause();
-      slot.videoEl.removeAttribute("src");
-      slot.videoEl.load();
-      slot.videoEl.hidden = true;
-    }
-    if (slot.imgEl) {
-      slot.imgEl.onload = null;
-      slot.imgEl.onerror = null;
-      slot.imgEl.removeAttribute("src");
-      slot.imgEl.hidden = true;
-    }
-  }
-
-  function effectiveRateForSlot(slot) {
-    return focusedSlotIndex === slot.index ? focusedRate : playbackRate;
-  }
-
-  function formatPlayingStatus(slot, rateOverride = null) {
-    const rateNow = rateOverride ?? effectiveRateForSlot(slot);
-    const base = `左眼 · ${slot.codecLabel || "MP4"} · ${rateNow}x`;
-    return slot.loopCompleted ? `${base} · 已看1轮` : base;
-  }
-
-  function syncSlotRateLabel(slot, rate) {
-    if (!slot?.statusBar) return;
-    if (/^左眼 · /.test(slot.statusBar.textContent)) {
-      slot.statusBar.textContent = formatPlayingStatus(slot, rate);
-    }
-  }
-
   function exitFocusSlot({ resumeOthers = true } = {}) {
     if (focusedSlotIndex < 0) return;
     focusedSlotIndex = -1;
@@ -240,7 +127,7 @@ export function createUploadQCController({
       if (slot.videoEl && !slot.videoEl.hidden && !slot.decision) {
         slot.videoEl.defaultPlaybackRate = playbackRate;
         slot.videoEl.playbackRate = playbackRate;
-        syncSlotRateLabel(slot, playbackRate);
+        slotPlayer.syncSlotRateLabel(slot, playbackRate);
         if (resumeOthers && !allPaused) {
           slot.videoEl.play().catch(() => {});
         }
@@ -266,7 +153,7 @@ export function createUploadQCController({
       if (isTarget) {
         slot.videoEl.defaultPlaybackRate = focusedRate;
         slot.videoEl.playbackRate = focusedRate;
-        syncSlotRateLabel(slot, focusedRate);
+        slotPlayer.syncSlotRateLabel(slot, focusedRate);
         if (!allPaused) {
           slot.videoEl.play().catch(() => {});
         }
@@ -288,7 +175,7 @@ export function createUploadQCController({
     exitFocusSlot({ resumeOthers: false });
     cancelPrefetchOnce({ beacon });
     for (const slot of slots) {
-      releaseSlotMedia(slot);
+      slotPlayer.releaseSlotMedia(slot);
     }
     slots = [];
     activeIds.clear();
@@ -344,373 +231,25 @@ export function createUploadQCController({
     }
   }
 
-  function applyPlaybackRateToAll() {
-    for (const slot of slots) {
-      if (slot.videoEl && !slot.videoEl.hidden) {
-        slot.videoEl.defaultPlaybackRate = playbackRate;
-        slot.videoEl.playbackRate = playbackRate;
-      }
-    }
-  }
-
   function popNextEpisode() {
-    const latestMap = new Map((getEpisodes() || []).map((ep) => [ep.id, ep]));
-    while (queue.length > 0) {
-      const candidateId = queue.shift();
-      if (activeIds.has(candidateId) || skippedIds.has(candidateId)) continue;
-      const ep = latestMap.get(candidateId);
-      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
-      if (isEpisodeReserved?.(ep.id)) continue;
-      if (taskFilter && extractTaskName(ep) !== taskFilter) continue;
-      if (scopeMode === "pending" && ep.status !== "pending") continue;
-      return ep;
-    }
-    return null;
-  }
-
-  function createSlotCard(index) {
-    const card = document.createElement("article");
-    card.className = "qc-card";
-    card.dataset.slotIndex = String(index);
-
-    const head = document.createElement("div");
-    head.className = "qc-card-head";
-
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "qc-card-title-wrap";
-
-    const indexTag = document.createElement("span");
-    indexTag.className = "qc-slot-index mono";
-    indexTag.textContent = `#${index + 1}`;
-
-    const idEl = document.createElement("span");
-    idEl.className = "qc-card-id mono";
-    idEl.textContent = "等待分配…";
-
-    titleWrap.append(indexTag, idEl);
-
-    const metaWrap = document.createElement("div");
-    metaWrap.className = "qc-card-meta";
-
-    const durEl = document.createElement("span");
-    durEl.className = "qc-card-dur mono tabular";
-    durEl.textContent = "--:--";
-
-    const badgeEl = document.createElement("span");
-    badgeEl.className = "badge badge-warn";
-    badgeEl.textContent = "待检";
-
-    metaWrap.append(durEl, badgeEl);
-    head.append(titleWrap, metaWrap);
-
-    const stage = document.createElement("div");
-    stage.className = "qc-stage";
-
-    const videoEl = document.createElement("video");
-    videoEl.className = "qc-video";
-    videoEl.controls = true;
-    videoEl.muted = true;
-    videoEl.loop = true;
-    videoEl.playsInline = true;
-    videoEl.hidden = true;
-
-    const imgEl = document.createElement("img");
-    imgEl.className = "qc-image";
-    imgEl.alt = "左眼质检画面";
-    imgEl.hidden = true;
-
-    const placeholderEl = document.createElement("div");
-    placeholderEl.className = "qc-placeholder";
-    placeholderEl.textContent = "暂无更多待质检数据";
-
-    stage.append(videoEl, imgEl, placeholderEl);
-
-    const statusBar = document.createElement("div");
-    statusBar.className = "qc-card-status mono";
-    statusBar.textContent = "空闲";
-
-    const actions = document.createElement("div");
-    actions.className = "qc-card-actions";
-
-    const passBtn = document.createElement("button");
-    passBtn.type = "button";
-    passBtn.className = "btn qc-btn-pass";
-    passBtn.dataset.qcAction = "pass";
-    passBtn.dataset.slotIndex = String(index);
-    passBtn.textContent = "合格";
-    passBtn.disabled = true;
-
-    const failBtn = document.createElement("button");
-    failBtn.type = "button";
-    failBtn.className = "btn qc-btn-fail";
-    failBtn.dataset.qcAction = "fail";
-    failBtn.dataset.slotIndex = String(index);
-    failBtn.textContent = "不合格";
-    failBtn.disabled = true;
-
-    const skipBtn = document.createElement("button");
-    skipBtn.type = "button";
-    skipBtn.className = "btn btn-secondary btn-sm qc-btn-skip";
-    skipBtn.dataset.qcAction = "skip";
-    skipBtn.dataset.slotIndex = String(index);
-    skipBtn.textContent = "跳过";
-    skipBtn.disabled = true;
-
-    actions.append(passBtn, failBtn, skipBtn);
-    card.append(head, stage, statusBar, actions);
-
-    return {
-      index,
-      token: 0,
-      busy: false,
-      decision: "",
-      episode: null,
-      startedAt: "",
-      probeController: null,
-      mediaReady: false,
-      loopCompleted: false,
-      lastVideoTime: 0,
-      codecLabel: "",
-      card,
-      idEl,
-      durEl,
-      badgeEl,
-      videoEl,
-      imgEl,
-      placeholderEl,
-      statusBar,
-      passBtn,
-      failBtn,
-      skipBtn
-    };
-  }
-
-  function setSlotButtonsDisabled(slot, disabled) {
-    slot.passBtn.disabled = disabled;
-    slot.failBtn.disabled = disabled;
-    slot.skipBtn.disabled = disabled;
-  }
-
-  async function loadEpisodeIntoSlot(slot, ep) {
-    if (slot.episode) {
-      activeIds.delete(slot.episode.id);
-    }
-    releaseSlotMedia(slot);
-    slot.episode = ep;
-    slot.busy = false;
-    slot.decision = "";
-    slot.startedAt = ep ? new Date().toISOString() : "";
-    slot.card.classList.remove("is-decided", "is-decided-pass", "is-decided-fail", "is-decided-skip");
-
-    if (!ep) {
-      slot.card.classList.add("is-empty");
-      slot.idEl.textContent = "已完成";
-      slot.idEl.title = "";
-      slot.durEl.textContent = "--:--";
-      slot.badgeEl.className = "badge";
-      slot.badgeEl.textContent = "空闲";
-      slot.placeholderEl.textContent = "当前目录中没有其他待质检数据。";
-      slot.placeholderEl.hidden = false;
-      slot.statusBar.textContent = "空闲";
-      setSlotButtonsDisabled(slot, true);
-      updateToolbarUI();
-      return;
-    }
-
-    activeIds.add(ep.id);
-    slot.card.classList.remove("is-empty");
-    slot.idEl.textContent = ep.id;
-    slot.idEl.title = `${ep.id}\n${ep.directory}`;
-    slot.durEl.textContent = formatSecHMS(ep.durationSeconds);
-    slot.badgeEl.className = `badge ${ep.status === "pass" ? "badge-ok" : ep.status === "fail" ? "badge-err" : "badge-warn"}`;
-    slot.badgeEl.textContent = QC_LABELS[ep.status] || ep.status;
-    slot.placeholderEl.textContent = "正在探测左眼视频…";
-    slot.placeholderEl.hidden = false;
-    slot.statusBar.textContent = "正在探测左眼 Topic…";
-    setSlotButtonsDisabled(slot, false);
-    updateToolbarUI();
-
-    const token = ++slot.token;
-    const filePath = joinFilePath(ep.directory, ep.fileName);
-    const controller = new AbortController();
-    slot.probeController = controller;
-
-    await acquireProbeSlot();
-    let released = false;
-    const releaseOnce = () => {
-      if (!released) {
-        released = true;
-        releaseProbeSlot();
-      }
-    };
-
-    try {
-      if (token !== slot.token || !el.uploadQcDialog?.open) {
-        releaseOnce();
-        return;
-      }
-      const probeQuery = `file=${encodeURIComponent(filePath)}&topic=auto`;
-      const resp = await fetch(`/api/video/probe?${probeQuery}`, {
-        signal: controller.signal
-      });
-      const data = await resp.json().catch(() => ({}));
-      releaseOnce();
-      if (token !== slot.token || !el.uploadQcDialog?.open) return;
-      if (!resp.ok) {
-        slot.placeholderEl.textContent = data.error || `视频探测失败 (${resp.status})`;
-        slot.placeholderEl.hidden = false;
-        slot.statusBar.textContent = data.error || `探测失败 (${resp.status})`;
-        return;
-      }
-
-      const resolvedTopic = data.topic || "auto";
-      const playBaseQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(resolvedTopic)}`;
-
-      if (data.mode === "mp4") {
-        const canPlayH265 = Boolean(
-          slot.videoEl.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
-          slot.videoEl.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
-        );
-        let useTranscode = data.codec === "h265" && !canPlayH265 && Boolean(data.ffmpegAvailable);
-        let retriedTranscode = useTranscode;
-
-        const startMP4 = () => {
-          if (token !== slot.token) return;
-          const playUrl = useTranscode
-            ? `/api/video/play?${playBaseQuery}&transcode=h264`
-            : `/api/video/play?${playBaseQuery}`;
-          slot.imgEl.hidden = true;
-          slot.placeholderEl.hidden = true;
-          slot.videoEl.hidden = false;
-          const targetRate = effectiveRateForSlot(slot);
-          slot.videoEl.defaultPlaybackRate = targetRate;
-          slot.videoEl.playbackRate = targetRate;
-          slot.codecLabel = String(data.codec || "MP4").toUpperCase();
-          slot.mediaReady = false;
-          slot.loopCompleted = false;
-          slot.lastVideoTime = 0;
-          slot.card?.classList.remove("is-looped");
-          slot.statusBar.textContent = useTranscode
-            ? `左眼转码中 (${resolvedTopic})…`
-            : `加载左眼 (${slot.codecLabel})…`;
-          updateToolbarUI();
-
-          slot.videoEl.onloadeddata = () => {
-            if (token !== slot.token) return;
-            slot.mediaReady = true;
-            const rateNow = effectiveRateForSlot(slot);
-            slot.videoEl.defaultPlaybackRate = rateNow;
-            slot.videoEl.playbackRate = rateNow;
-            slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
-            updateToolbarUI();
-            if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
-              slot.videoEl.play().catch(() => {});
-            }
-          };
-          slot.videoEl.onplaying = () => {
-            if (token !== slot.token) return;
-            if (!slot.mediaReady) {
-              slot.mediaReady = true;
-              updateToolbarUI();
-            }
-            const rateNow = effectiveRateForSlot(slot);
-            slot.videoEl.playbackRate = rateNow;
-            slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
-          };
-          slot.videoEl.ontimeupdate = () => {
-            if (token !== slot.token || slot.loopCompleted) return;
-            const dur = slot.videoEl.duration;
-            const cur = slot.videoEl.currentTime || 0;
-            if (!Number.isFinite(dur) || dur <= 0) return;
-            const playing = !slot.videoEl.paused;
-            const wrapped = playing && slot.lastVideoTime >= dur * 0.7 && cur <= Math.min(1.5, dur * 0.25);
-            const nearEnd = playing && cur >= dur - Math.min(0.6, dur * 0.08);
-            slot.lastVideoTime = cur;
-            if (wrapped || nearEnd) {
-              slot.loopCompleted = true;
-              slot.videoEl.ontimeupdate = null;
-              slot.card?.classList.add("is-looped");
-              if (!slot.decision) {
-                slot.statusBar.textContent = formatPlayingStatus(slot);
-              }
-            }
-          };
-          slot.videoEl.onerror = () => {
-            if (token !== slot.token) return;
-            if (data.codec === "h265" && !retriedTranscode && data.ffmpegAvailable) {
-              retriedTranscode = true;
-              useTranscode = true;
-              startMP4();
-              return;
-            }
-            slot.videoEl.hidden = true;
-            slot.placeholderEl.hidden = false;
-            slot.placeholderEl.textContent = data.codec === "h265" && !data.ffmpegAvailable
-              ? "浏览器不支持 H.265 且未检测到 ffmpeg"
-              : `播放失败 (${data.codec || "未知"})`;
-            slot.statusBar.textContent = slot.placeholderEl.textContent;
-          };
-          slot.videoEl.src = playUrl;
-          if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
-            slot.videoEl.play().catch(() => {});
-          }
-        };
-
-        startMP4();
-        return;
-      }
-
-      // MJPEG 回退
-      slot.videoEl.hidden = true;
-      slot.placeholderEl.hidden = true;
-      slot.imgEl.hidden = false;
-      slot.statusBar.textContent = `加载图像流 (${String(data.codec || "MJPEG").toUpperCase()})…`;
-      slot.imgEl.onload = () => {
-        if (token !== slot.token) return;
-        slot.mediaReady = true;
-        slot.statusBar.textContent = `左眼 · ${String(data.codec || "MJPEG").toUpperCase()}（图像流不支持倍速）`;
-        updateToolbarUI();
-      };
-      slot.imgEl.onerror = () => {
-        if (token !== slot.token) return;
-        slot.imgEl.hidden = true;
-        slot.placeholderEl.hidden = false;
-        slot.placeholderEl.textContent = "图像流读取失败";
-        slot.statusBar.textContent = "图像流读取失败";
-      };
-      slot.imgEl.src = `/api/video/play?${playBaseQuery}`;
-    } catch (err) {
-      releaseOnce();
-      if (err?.name === "AbortError" || token !== slot.token) return;
-      slot.placeholderEl.textContent = err?.message || "视频探测失败";
-      slot.placeholderEl.hidden = false;
-      slot.statusBar.textContent = slot.placeholderEl.textContent;
-    } finally {
-      if (slot.probeController === controller) {
-        slot.probeController = null;
-      }
-    }
-  }
-
-  function peekNextBatchFiles(limit) {
-    const latestMap = new Map((getEpisodes() || []).map((ep) => [ep.id, ep]));
-    const files = [];
-    for (const candidateId of queue) {
-      if (files.length >= limit) break;
-      if (activeIds.has(candidateId) || skippedIds.has(candidateId)) continue;
-      const ep = latestMap.get(candidateId);
-      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
-      if (isEpisodeReserved?.(ep.id)) continue;
-      if (taskFilter && extractTaskName(ep) !== taskFilter) continue;
-      if (scopeMode === "pending" && ep.status !== "pending") continue;
-      files.push(joinFilePath(ep.directory, ep.fileName));
-    }
-    return files;
+    return popNextEpisodeFromQueue(queue, getEpisodes(), {
+      activeIds,
+      skippedIds,
+      scopeMode,
+      taskFilter,
+      isEpisodeReserved
+    });
   }
 
   function scheduleNextBatchPrefetch() {
     if (!el.uploadQcDialog?.open) return;
-    const nextFiles = peekNextBatchFiles(slotCount);
+    const nextFiles = peekNextBatchFilesFromQueue(queue, getEpisodes(), slotCount, {
+      activeIds,
+      skippedIds,
+      scopeMode,
+      taskFilter,
+      isEpisodeReserved
+    });
     if (nextFiles.length > 0) {
       prefetchActive = true;
       prefetcher.schedule(nextFiles);
@@ -724,7 +263,7 @@ export function createUploadQCController({
     for (const slot of slots) {
       const nextEp = popNextEpisode();
       if (nextEp) loaded++;
-      void loadEpisodeIntoSlot(slot, nextEp);
+      void slotPlayer.loadEpisodeIntoSlot(slot, nextEp, activeIds);
     }
     if (loaded === 0) {
       cancelPrefetchOnce();
@@ -741,7 +280,6 @@ export function createUploadQCController({
     const occupied = slots.filter((s) => s.episode);
     if (occupied.length === 0) return false;
     if (occupied.some((s) => s.busy || !s.decision)) return false;
-    // 本批全部条目已完成判定，自动加载下一批
     loadNextBatch();
     return true;
   }
@@ -754,29 +292,8 @@ export function createUploadQCController({
     if (slot.episode) {
       activeIds.delete(slot.episode.id);
     }
-    releaseSlotMedia(slot);
-    slot.busy = false;
-    slot.decision = decision;
-    setSlotButtonsDisabled(slot, true);
-    slot.card.classList.add("is-decided", `is-decided-${decision}`);
-
-    if (decision === "pass") {
-      slot.badgeEl.className = "badge badge-ok";
-      slot.badgeEl.textContent = "合格";
-      slot.placeholderEl.textContent = "已标记合格，等待本批其余条目完成…";
-      slot.statusBar.textContent = noticeDetail || "已标记合格";
-    } else if (decision === "fail") {
-      slot.badgeEl.className = "badge badge-err";
-      slot.badgeEl.textContent = "不合格";
-      slot.placeholderEl.textContent = "已标记不合格：整个 UUID 目录已移入 fail_data，不会上传。";
-      slot.statusBar.textContent = noticeDetail || "不合格 · 不上传（已移入 fail_data）";
-    } else {
-      slot.badgeEl.className = "badge";
-      slot.badgeEl.textContent = "已跳过";
-      slot.placeholderEl.textContent = "已跳过本条，等待本批其余条目完成…";
-      slot.statusBar.textContent = "已跳过";
-    }
-    slot.placeholderEl.hidden = false;
+    slotPlayer.releaseSlotMedia(slot);
+    slotPlayer.renderSlotDecided(slot, decision, noticeDetail);
     updateToolbarUI();
     checkBatchCompleteAndAdvance();
   }
@@ -798,7 +315,7 @@ export function createUploadQCController({
       }
     }
     syncTaskFilterOptions(allEpisodes);
-    const candidates = filterCandidates(allEpisodes);
+    const candidates = filterCandidates(allEpisodes, { scopeMode, taskFilter, isEpisodeReserved });
     queue = candidates.map((ep) => ep.id);
 
     if (startEpisodeId) {
@@ -814,7 +331,7 @@ export function createUploadQCController({
     const frag = document.createDocumentFragment();
     slots = [];
     for (let i = 0; i < slotCount; i++) {
-      const slot = createSlotCard(i);
+      const slot = slotPlayer.createSlotCard(i);
       slots.push(slot);
       frag.appendChild(slot.card);
     }
@@ -822,8 +339,7 @@ export function createUploadQCController({
     updateToolbarUI();
 
     for (const slot of slots) {
-      const nextEp = popNextEpisode();
-      void loadEpisodeIntoSlot(slot, nextEp);
+      void slotPlayer.loadEpisodeIntoSlot(slot, popNextEpisode(), activeIds);
     }
     scheduleNextBatchPrefetch();
   }
@@ -841,14 +357,14 @@ export function createUploadQCController({
       const frag = document.createDocumentFragment();
       const added = [];
       for (let i = slots.length; i < nextCount; i++) {
-        const slot = createSlotCard(i);
+        const slot = slotPlayer.createSlotCard(i);
         slots.push(slot);
         added.push(slot);
         frag.appendChild(slot.card);
       }
       el.uploadQcGrid.appendChild(frag);
       for (const slot of added) {
-        void loadEpisodeIntoSlot(slot, popNextEpisode());
+        void slotPlayer.loadEpisodeIntoSlot(slot, popNextEpisode(), activeIds);
       }
       scheduleNextBatchPrefetch();
     } else {
@@ -860,7 +376,7 @@ export function createUploadQCController({
           queue.unshift(removed.episode.id);
           returnedToQueue = true;
         }
-        releaseSlotMedia(removed);
+        slotPlayer.releaseSlotMedia(removed);
         removed.card.remove();
       }
       if (!checkBatchCompleteAndAdvance() && returnedToQueue) {
@@ -885,14 +401,14 @@ export function createUploadQCController({
     if (action !== "pass" && action !== "fail") return;
     const myEpoch = sessionEpoch;
     slot.busy = true;
-    setSlotButtonsDisabled(slot, true);
+    slotPlayer.setSlotButtonsDisabled(slot, true);
     slot.statusBar.textContent = action === "pass" ? "正在保存合格…" : "正在归档不合格…";
     updateToolbarUI();
 
     // 涉及目录迁入/迁出 fail_data 前先释放视频占用，避免 Windows 下文件句柄阻塞目录重命名
     const willMoveDir = action === "fail" || ep.status === "fail";
     if (willMoveDir) {
-      releaseSlotMedia(slot);
+      slotPlayer.releaseSlotMedia(slot);
     }
 
     try {
@@ -921,7 +437,6 @@ export function createUploadQCController({
         showNotice(`${ep.id} · ${action === "pass" ? "已标记合格" : "已标记不合格（已移入 fail_data）"}（${res.warning}）`);
       }
 
-      // 若提交期间被缩减路数移出当前 slots，仅释放 activeIds 并刷新工具栏，不操作已卸载卡片
       if (!slots.includes(slot)) {
         activeIds.delete(ep.id);
         updateToolbarUI();
@@ -940,13 +455,12 @@ export function createUploadQCController({
         return;
       }
       slot.busy = false;
-      setSlotButtonsDisabled(slot, false);
+      slotPlayer.setSlotButtonsDisabled(slot, false);
       showError(`${ep.id} 质检失败：${err?.message || "未知错误"}`);
       slot.statusBar.textContent = `提交失败：${err?.message || "请重试"}`;
       updateToolbarUI();
       if (willMoveDir) {
-        // 归档/移回失败后恢复视频加载
-        void loadEpisodeIntoSlot(slot, ep);
+        void slotPlayer.loadEpisodeIntoSlot(slot, ep, activeIds);
       }
     }
   }
@@ -982,9 +496,9 @@ export function createUploadQCController({
         const sameBatchSlot = slots.find((s) => s.episode?.id === last.id && s.decision);
         const emptySlot = slots.find((s) => !s.episode);
         if (sameBatchSlot && res.episode) {
-          void loadEpisodeIntoSlot(sameBatchSlot, res.episode);
+          void slotPlayer.loadEpisodeIntoSlot(sameBatchSlot, res.episode, activeIds);
         } else if (emptySlot && res.episode) {
-          void loadEpisodeIntoSlot(emptySlot, res.episode);
+          void slotPlayer.loadEpisodeIntoSlot(emptySlot, res.episode, activeIds);
         } else {
           queue.unshift(last.id);
           scheduleNextBatchPrefetch();
@@ -1088,20 +602,23 @@ export function createUploadQCController({
         if (target?.videoEl && !target.videoEl.hidden) {
           target.videoEl.defaultPlaybackRate = focusedRate;
           target.videoEl.playbackRate = focusedRate;
-          syncSlotRateLabel(target, focusedRate);
+          slotPlayer.syncSlotRateLabel(target, focusedRate);
         }
         updateToolbarUI();
         return;
       }
       playbackRate = rate;
       writeStoredNumber(STORAGE_RATE_KEY, playbackRate);
-      applyPlaybackRateToAll();
-      updateToolbarUI();
       for (const slot of slots) {
-        if (slot.episode && slot.videoEl && !slot.videoEl.hidden) {
-          syncSlotRateLabel(slot, playbackRate);
+        if (slot.videoEl && !slot.videoEl.hidden) {
+          slot.videoEl.defaultPlaybackRate = playbackRate;
+          slot.videoEl.playbackRate = playbackRate;
+          if (slot.episode) {
+            slotPlayer.syncSlotRateLabel(slot, playbackRate);
+          }
         }
       }
+      updateToolbarUI();
     });
 
     el.uploadQcScopeSelect?.addEventListener("change", () => {
@@ -1151,7 +668,6 @@ export function createUploadQCController({
       }
     });
 
-    // Chromium 下按 Esc 会触发 dialog 的 cancel 事件，放大态时先退出单路放大而非直接关闭弹窗
     el.uploadQcDialog?.addEventListener("cancel", (evt) => {
       if (focusedSlotIndex >= 0) {
         evt.preventDefault();
