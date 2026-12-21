@@ -53,6 +53,7 @@ export function createUploadQCController({
   let focusedRate = 1;
   let batchPassing = false;
   let undoing = false;
+  let prefetchActive = false;
   let sessionEpoch = 0;
   let slots = [];
   let queue = [];
@@ -197,10 +198,16 @@ export function createUploadQCController({
     updateToolbarUI();
   }
 
+  function cancelPrefetchOnce({ beacon = false } = {}) {
+    if (!prefetchActive) return;
+    prefetchActive = false;
+    prefetcher.cancel({ beacon });
+  }
+
   function destroyAllSlots({ beacon = false } = {}) {
     sessionEpoch++;
     exitFocusSlot({ resumeOthers: false });
-    prefetcher.cancel({ beacon });
+    cancelPrefetchOnce({ beacon });
     for (const slot of slots) {
       releaseSlotMedia(slot);
     }
@@ -585,6 +592,7 @@ export function createUploadQCController({
     if (!el.uploadQcDialog?.open) return;
     const nextFiles = peekNextBatchFiles(slotCount);
     if (nextFiles.length > 0) {
+      prefetchActive = true;
       prefetcher.schedule(nextFiles);
     }
   }
@@ -598,7 +606,7 @@ export function createUploadQCController({
       void loadEpisodeIntoSlot(slot, nextEp);
     }
     if (loaded === 0) {
-      prefetcher.cancel();
+      cancelPrefetchOnce();
       showNotice(skippedIds.size > 0
         ? `其余 ${skippedIds.size} 条已跳过（关闭重开或切换队列范围可复查）。`
         : "当前目录中没有其他待质检数据。");
@@ -740,8 +748,9 @@ export function createUploadQCController({
     setSlotButtonsDisabled(slot, true);
     slot.statusBar.textContent = action === "pass" ? "正在保存合格…" : "正在归档不合格…";
 
-    // 不合格移入 fail_data 前先释放文件占用，避免 Windows 下文件句柄阻塞目录重命名
-    if (action === "fail") {
+    // 涉及目录迁入/迁出 fail_data 前先释放视频占用，避免 Windows 下文件句柄阻塞目录重命名
+    const willMoveDir = action === "fail" || ep.status === "fail";
+    if (willMoveDir) {
       releaseSlotMedia(slot);
     }
 
@@ -778,8 +787,8 @@ export function createUploadQCController({
       setSlotButtonsDisabled(slot, false);
       showError(`${ep.id} 质检失败：${err?.message || "未知错误"}`);
       slot.statusBar.textContent = `提交失败：${err?.message || "请重试"}`;
-      if (action === "fail") {
-        // 归档失败后恢复视频加载
+      if (willMoveDir) {
+        // 归档/移回失败后恢复视频加载
         void loadEpisodeIntoSlot(slot, ep);
       }
     }
@@ -1025,7 +1034,7 @@ export function createUploadQCController({
       if (el.uploadQcDialog?.open) {
         close({ beacon: true });
       } else {
-        prefetcher.cancel({ beacon: true });
+        cancelPrefetchOnce({ beacon: true });
       }
     });
   }

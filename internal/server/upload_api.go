@@ -356,8 +356,8 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(req.Status), "fail") {
-			if epDir := mgr.EpisodeDirectory(req.ID); epDir != "" {
+		if epDir := mgr.EpisodeDirectory(req.ID); epDir != "" {
+			if strings.EqualFold(strings.TrimSpace(req.Status), "fail") || strings.Contains(strings.ToLower(epDir), "fail_data") {
 				globalQCMedia.EvictPath(r.Context(), epDir)
 			}
 		}
@@ -378,6 +378,9 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 		if err := decodeJSONBody(r, &req); err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
+		}
+		if epDir := mgr.EpisodeDirectory(req.ID); epDir != "" && strings.Contains(strings.ToLower(epDir), "fail_data") {
+			globalQCMedia.EvictPath(r.Context(), epDir)
 		}
 		res, err := mgr.UndoManualReview(r.Context(), req.ID)
 		if err != nil {
