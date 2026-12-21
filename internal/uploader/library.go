@@ -1623,6 +1623,10 @@ func (l *UploadLibrary) Review(id, status string) (EpisodeRow, error) {
 		newRelFile = filepath.ToSlash(rf)
 	}
 
+	if newFile != row.File {
+		l.migrateTimingCacheKey(row.File, newFile)
+	}
+
 	var updated EpisodeRow
 	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
 		cur.Status = status
@@ -1689,6 +1693,10 @@ func (l *UploadLibrary) ReopenToPending(id string) (EpisodeRow, error) {
 		newRelFile = filepath.ToSlash(rf)
 	}
 
+	if newFile != row.File {
+		l.migrateTimingCacheKey(row.File, newFile)
+	}
+
 	var updated EpisodeRow
 	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
 		cur.Status = "pending"
@@ -1708,6 +1716,18 @@ func (l *UploadLibrary) ReopenToPending(id string) (EpisodeRow, error) {
 		updated = row
 	}
 	return updated, nil
+}
+
+func (l *UploadLibrary) migrateTimingCacheKey(oldPath, newPath string) {
+	if oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cached, ok := l.timingCache[oldPath]; ok {
+		l.timingCache[newPath] = cached
+		delete(l.timingCache, oldPath)
+	}
 }
 
 func (l *UploadLibrary) rootsForRow(row EpisodeRow) (string, string, error) {

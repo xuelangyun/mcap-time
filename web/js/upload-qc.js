@@ -137,20 +137,22 @@ export function createUploadQCController({
 
   function syncTaskFilterOptions(episodes) {
     if (!el.uploadQcTaskSelect) return;
-    const taskSet = new Set();
+    const taskCounts = new Map();
     for (const ep of episodes || []) {
       if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
+      if (isEpisodeReserved?.(ep.id)) continue;
+      if (scopeMode === "pending" && ep.status !== "pending") continue;
       const task = extractTaskName(ep);
-      if (task) taskSet.add(task);
+      if (task) taskCounts.set(task, (taskCounts.get(task) || 0) + 1);
     }
-    const tasks = Array.from(taskSet).sort((a, b) => a.localeCompare(b));
+    const tasks = Array.from(taskCounts.keys()).sort((a, b) => a.localeCompare(b));
     if (tasks.length <= 1) {
       taskFilter = "";
       el.uploadQcTaskSelect.hidden = true;
       el.uploadQcTaskSelect.value = "";
       return;
     }
-    if (taskFilter && !taskSet.has(taskFilter)) {
+    if (taskFilter && !taskCounts.has(taskFilter)) {
       taskFilter = "";
     }
     const frag = document.createDocumentFragment();
@@ -161,7 +163,7 @@ export function createUploadQCController({
     for (const task of tasks) {
       const opt = document.createElement("option");
       opt.value = task;
-      opt.textContent = task;
+      opt.textContent = `${task} (${taskCounts.get(task)})`;
       frag.appendChild(opt);
     }
     el.uploadQcTaskSelect.replaceChildren(frag);
@@ -359,6 +361,7 @@ export function createUploadQCController({
       const ep = latestMap.get(candidateId);
       if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
       if (isEpisodeReserved?.(ep.id)) continue;
+      if (taskFilter && extractTaskName(ep) !== taskFilter) continue;
       if (scopeMode === "pending" && ep.status !== "pending") continue;
       return ep;
     }
@@ -583,12 +586,14 @@ export function createUploadQCController({
           slot.videoEl.defaultPlaybackRate = targetRate;
           slot.videoEl.playbackRate = targetRate;
           slot.codecLabel = String(data.codec || "MP4").toUpperCase();
+          slot.mediaReady = false;
           slot.loopCompleted = false;
           slot.lastVideoTime = 0;
           slot.card?.classList.remove("is-looped");
           slot.statusBar.textContent = useTranscode
             ? `左眼转码中 (${resolvedTopic})…`
             : `加载左眼 (${slot.codecLabel})…`;
+          updateToolbarUI();
 
           slot.videoEl.onloadeddata = () => {
             if (token !== slot.token) return;
@@ -617,8 +622,9 @@ export function createUploadQCController({
             const dur = slot.videoEl.duration;
             const cur = slot.videoEl.currentTime || 0;
             if (!Number.isFinite(dur) || dur <= 0) return;
-            const wrapped = slot.lastVideoTime > dur * 0.65 && cur < slot.lastVideoTime - Math.max(0.5, dur * 0.25);
-            const nearEnd = cur >= dur - Math.min(0.6, dur * 0.08);
+            const playing = !slot.videoEl.paused;
+            const wrapped = playing && slot.lastVideoTime >= dur * 0.7 && cur <= Math.min(1.5, dur * 0.25);
+            const nearEnd = playing && cur >= dur - Math.min(0.6, dur * 0.08);
             slot.lastVideoTime = cur;
             if (wrapped || nearEnd) {
               slot.loopCompleted = true;
@@ -695,6 +701,7 @@ export function createUploadQCController({
       const ep = latestMap.get(candidateId);
       if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
       if (isEpisodeReserved?.(ep.id)) continue;
+      if (taskFilter && extractTaskName(ep) !== taskFilter) continue;
       if (scopeMode === "pending" && ep.status !== "pending") continue;
       files.push(joinFilePath(ep.directory, ep.fileName));
     }
@@ -779,10 +786,15 @@ export function createUploadQCController({
     skippedIds.clear();
     batchLoadedAt = Date.now();
     const allEpisodes = getEpisodes();
-    if (startEpisodeId && taskFilter) {
+    if (startEpisodeId) {
       const targetEp = (allEpisodes || []).find((ep) => ep?.id === startEpisodeId);
-      if (targetEp && extractTaskName(targetEp) !== taskFilter) {
-        taskFilter = "";
+      if (targetEp) {
+        if (scopeMode === "pending" && targetEp.status !== "pending" && !targetEp.uploaded && !targetEp.error && targetEp.fileName) {
+          scopeMode = "unuploaded";
+        }
+        if (taskFilter && extractTaskName(targetEp) !== taskFilter) {
+          taskFilter = "";
+        }
       }
     }
     syncTaskFilterOptions(allEpisodes);
@@ -860,7 +872,7 @@ export function createUploadQCController({
 
   async function handleSlotAction(slotIndex, action) {
     const slot = slots[slotIndex];
-    if (!slot || slot.busy || !slot.episode || slot.decision) return;
+    if (!slot || slot.busy || undoing || !slot.episode || slot.decision) return;
     const ep = slot.episode;
     showError("");
 
@@ -959,17 +971,24 @@ export function createUploadQCController({
       undoStack.pop();
       if (last.status === "pass" && sessionStats.pass > 0) sessionStats.pass--;
       if (last.status === "fail" && sessionStats.fail > 0) sessionStats.fail--;
-      showNotice(`已撤销最近一次质检，目录已恢复：${last.id}`);
       skippedIds.delete(last.id);
-      const sameBatchSlot = slots.find((s) => s.episode?.id === last.id && s.decision);
-      const emptySlot = slots.find((s) => !s.episode);
-      if (sameBatchSlot && res.episode) {
-        void loadEpisodeIntoSlot(sameBatchSlot, res.episode);
-      } else if (emptySlot && res.episode) {
-        void loadEpisodeIntoSlot(emptySlot, res.episode);
+      const undoneEp = res.episode || { id: last.id };
+      const matchesTask = !taskFilter || extractTaskName(undoneEp) === taskFilter;
+      const warnSuffix = res.warning ? `（${res.warning}）` : "";
+      if (!matchesTask) {
+        showNotice(`已撤销最近一次质检（属于任务 ${extractTaskName(undoneEp) || "其他"}，已恢复为待检）：${last.id}${warnSuffix}`);
       } else {
-        queue.unshift(last.id);
-        scheduleNextBatchPrefetch();
+        showNotice(`已撤销最近一次质检，目录已恢复：${last.id}${warnSuffix}`);
+        const sameBatchSlot = slots.find((s) => s.episode?.id === last.id && s.decision);
+        const emptySlot = slots.find((s) => !s.episode);
+        if (sameBatchSlot && res.episode) {
+          void loadEpisodeIntoSlot(sameBatchSlot, res.episode);
+        } else if (emptySlot && res.episode) {
+          void loadEpisodeIntoSlot(emptySlot, res.episode);
+        } else {
+          queue.unshift(last.id);
+          scheduleNextBatchPrefetch();
+        }
       }
     } catch (err) {
       if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
@@ -1006,6 +1025,7 @@ export function createUploadQCController({
       if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
       if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
       try {
+        slot.lastVideoTime = 0;
         slot.videoEl.currentTime = 0;
         if (!allPaused) {
           slot.videoEl.playbackRate = effectiveRateForSlot(slot);
@@ -1039,6 +1059,7 @@ export function createUploadQCController({
       const dur = Number.isFinite(slot.videoEl.duration) ? slot.videoEl.duration : 0;
       const next = Math.max(0, Math.min(dur > 0 ? dur : Infinity, (slot.videoEl.currentTime || 0) + deltaSeconds));
       try {
+        slot.lastVideoTime = next;
         slot.videoEl.currentTime = next;
       } catch (_) {
         // 忽略尚未就绪的媒体 seek 异常
@@ -1153,7 +1174,7 @@ export function createUploadQCController({
         evt.preventDefault();
         if (focusedSlotIndex >= 0) {
           const target = slots[focusedSlotIndex];
-          if (target?.mediaReady) {
+          if (!batchPassing && !undoing && target?.mediaReady) {
             void handleSlotAction(focusedSlotIndex, "pass");
           }
         } else {
