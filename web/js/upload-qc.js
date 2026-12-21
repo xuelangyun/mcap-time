@@ -51,6 +51,7 @@ export function createUploadQCController({
   let allPaused = false;
   let focusedSlotIndex = -1;
   let batchPassing = false;
+  let undoing = false;
   let slots = [];
   let queue = [];
   let activeIds = new Set();
@@ -136,6 +137,17 @@ export function createUploadQCController({
     }
   }
 
+  function effectiveRateForSlot(slot) {
+    return focusedSlotIndex === slot.index ? 1 : playbackRate;
+  }
+
+  function syncSlotRateLabel(slot, rate) {
+    if (!slot?.statusBar) return;
+    if (/\d+(?:\.\d+)?x$/.test(slot.statusBar.textContent)) {
+      slot.statusBar.textContent = slot.statusBar.textContent.replace(/\d+(?:\.\d+)?x$/, `${rate}x`);
+    }
+  }
+
   function exitFocusSlot({ resumeOthers = true } = {}) {
     if (focusedSlotIndex < 0) return;
     focusedSlotIndex = -1;
@@ -145,6 +157,7 @@ export function createUploadQCController({
       if (slot.videoEl && !slot.videoEl.hidden && !slot.decision) {
         slot.videoEl.defaultPlaybackRate = playbackRate;
         slot.videoEl.playbackRate = playbackRate;
+        syncSlotRateLabel(slot, playbackRate);
         if (resumeOthers && !allPaused) {
           slot.videoEl.play().catch(() => {});
         }
@@ -168,6 +181,7 @@ export function createUploadQCController({
       if (isTarget) {
         slot.videoEl.defaultPlaybackRate = 1;
         slot.videoEl.playbackRate = 1;
+        syncSlotRateLabel(slot, 1);
         if (!allPaused) {
           slot.videoEl.play().catch(() => {});
         }
@@ -466,25 +480,28 @@ export function createUploadQCController({
           slot.imgEl.hidden = true;
           slot.placeholderEl.hidden = true;
           slot.videoEl.hidden = false;
-          slot.videoEl.defaultPlaybackRate = playbackRate;
-          slot.videoEl.playbackRate = playbackRate;
+          const targetRate = effectiveRateForSlot(slot);
+          slot.videoEl.defaultPlaybackRate = targetRate;
+          slot.videoEl.playbackRate = targetRate;
           slot.statusBar.textContent = useTranscode
             ? `左眼转码中 (${resolvedTopic})…`
             : `加载左眼 (${String(data.codec || "MP4").toUpperCase()})…`;
 
           slot.videoEl.onloadeddata = () => {
             if (token !== slot.token) return;
-            slot.videoEl.defaultPlaybackRate = playbackRate;
-            slot.videoEl.playbackRate = playbackRate;
-            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${playbackRate}x`;
-            if (!allPaused) {
+            const rateNow = effectiveRateForSlot(slot);
+            slot.videoEl.defaultPlaybackRate = rateNow;
+            slot.videoEl.playbackRate = rateNow;
+            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${rateNow}x`;
+            if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
               slot.videoEl.play().catch(() => {});
             }
           };
           slot.videoEl.onplaying = () => {
             if (token !== slot.token) return;
-            slot.videoEl.playbackRate = playbackRate;
-            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${playbackRate}x`;
+            const rateNow = effectiveRateForSlot(slot);
+            slot.videoEl.playbackRate = rateNow;
+            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${rateNow}x`;
           };
           slot.videoEl.onerror = () => {
             if (token !== slot.token) return;
@@ -502,7 +519,7 @@ export function createUploadQCController({
             slot.statusBar.textContent = slot.placeholderEl.textContent;
           };
           slot.videoEl.src = playUrl;
-          if (!allPaused) {
+          if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
             slot.videoEl.play().catch(() => {});
           }
         };
@@ -752,7 +769,8 @@ export function createUploadQCController({
   }
 
   async function handleUndo() {
-    if (undoStack.length === 0) return;
+    if (undoing || undoStack.length === 0) return;
+    undoing = true;
     const last = undoStack[undoStack.length - 1];
     showError("");
     el.uploadQcUndoBtn.disabled = true;
@@ -774,10 +792,12 @@ export function createUploadQCController({
         void loadEpisodeIntoSlot(emptySlot, res.episode);
       } else {
         queue.unshift(last.id);
+        scheduleNextBatchPrefetch();
       }
     } catch (err) {
       showError(`撤销失败：${err?.message || "未知错误"}`);
     } finally {
+      undoing = false;
       updateToolbarUI();
     }
   }
@@ -944,6 +964,9 @@ export function createUploadQCController({
       const digitMatch = /^Digit([1-4])$/.exec(evt.code || "");
       if (digitMatch) {
         const idx = Number(digitMatch[1]) - 1;
+        if (focusedSlotIndex >= 0 && idx !== focusedSlotIndex) {
+          return;
+        }
         if (idx >= 0 && idx < slots.length) {
           evt.preventDefault();
           void handleSlotAction(idx, evt.shiftKey ? "pass" : "fail");

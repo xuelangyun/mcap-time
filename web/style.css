@@ -2199,19 +2199,19 @@ th[aria-sort="descending"] .sort-indicator::after {
   gap: 0.6rem;
 }
 
-@container (max-width: 1120px) {
+@media (max-width: 1120px) {
   .stats-kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@container (max-width: 680px) {
+@media (max-width: 680px) {
   .stats-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@container (max-width: 440px) {
+@media (max-width: 440px) {
   .stats-kpi-grid {
     grid-template-columns: 1fr;
   }
@@ -2567,24 +2567,14 @@ th[aria-sort="descending"] .sort-indicator::after {
   border-top: 1px solid var(--border);
 }
 
-/* 防止模态框内的滚动链式传播到底层页面 */
-dialog:modal {
-  overscroll-behavior: contain;
-}
-
-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
 /* 独立数据上传页签样式 */
 .upload-panel {
   gap: 0.72rem;
 }
 
 #uploadPanel .toolbar-card {
-  padding: 0.72rem 0.95rem;
-  gap: 0.62rem;
+  padding: 0.54rem 0.9rem 0.58rem;
+  gap: 0.42rem;
   border-radius: 10px;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
 }
@@ -2660,6 +2650,7 @@ dialog::backdrop {
 #uploadPanel .kpi-sub {
   font-size: 0.68rem;
   line-height: 1.2;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2673,21 +2664,11 @@ dialog::backdrop {
   color: #4338ca;
 }
 
-#uploadPanel .kpi-sub {
-  font-size: 0.74rem;
-  color: var(--text-muted);
-}
-
 #uploadPanel .stats-section-card {
   padding: 0.78rem 0.95rem 0.9rem;
   gap: 0.62rem;
   border-radius: 10px;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-}
-
-#uploadPanel .upload-toolbar-card {
-  padding: 0.54rem 0.9rem 0.58rem;
-  gap: 0.42rem;
 }
 
 /* 云端账号与 OSS 概览条 */
@@ -3445,6 +3426,12 @@ dialog::backdrop {
   }
 }
 
+@media (max-width: 900px) {
+  #uploadPanel .stats-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 720px) {
   #uploadPanel .stats-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3694,15 +3681,23 @@ dialog.qc-dialog::backdrop {
 
 .qc-grid.is-focus-mode {
   grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
 }
 
 .qc-grid.is-focus-mode .qc-card:not(.is-focused) {
   display: none;
 }
 
+.qc-grid.is-focus-mode .qc-card.is-focused {
+  min-height: 0;
+}
+
 .qc-grid.is-focus-mode .qc-card.is-focused .qc-stage {
+  flex: 1 1 auto;
+  min-height: 200px;
   aspect-ratio: auto;
-  height: min(68vh, 660px);
+  height: auto;
 }
 
 .qc-grid[data-slots="2"] {
@@ -3715,6 +3710,20 @@ dialog.qc-dialog::backdrop {
 
 .qc-grid[data-slots="4"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  align-content: stretch;
+}
+
+.qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-card {
+  min-height: 0;
+  padding: 0.5rem 0.6rem;
+  gap: 0.35rem;
+}
+
+.qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-stage {
+  flex: 1 1 auto;
+  min-height: 140px;
+  aspect-ratio: auto;
 }
 
 .qc-card {
@@ -3860,6 +3869,13 @@ dialog.qc-dialog::backdrop {
   .qc-grid[data-slots="3"],
   .qc-grid[data-slots="4"] {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    align-content: start;
+  }
+
+  .qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-stage {
+    flex: none;
+    aspect-ratio: 16 / 9;
   }
 
   .qc-toolbar-actions {
