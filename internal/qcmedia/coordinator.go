@@ -3,18 +3,26 @@ package qcmedia
 import (
 	"container/list"
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	defaultMP4MaxEntries   = 12        // 足够同时容纳当前 4 路 + 下一批 4 路预热 + 历史撤销缓冲
-	defaultMP4MaxBytes     = 384 << 20 // 384 MiB 内存上限，避免当前批与预热批互相淘汰
-	defaultProbeMaxEntries = 256       // 轻量探测元数据缓存上限
-	defaultPrefetchWorkers = 2         // SSD 场景下 2 路后台预热兼顾吞吐与前台流畅度
+	defaultMP4MaxEntries   = 12        // 保底条目数，足够容纳当前 4 路 + 下一批 4 路预热 + 历史撤销缓冲
+	defaultMP4MaxBytes     = 384 << 20 // 无法识别物理内存或低内存机器的保底上限（384 MiB）
+	maxAutoMP4CacheBytes   = 4 << 30   // 自动缩放上限（4 GiB），避免在超大内存机器上无限占用
+	maxAutoMP4MaxEntries   = 128       // 动态条目数上限，避免海量碎片占用哈希表
+	minManualMP4CacheBytes = 64 << 20  // 环境变量手动覆写下限（64 MiB）
+	maxManualMP4CacheBytes = 16 << 30  // 环境变量手动覆写上限（16 GiB）
+	cacheBytesPerEntryHint = 32 << 20  // 估算单条左眼 MP4 平均 32 MiB，用于推导合理的条目上限
+	cacheBytesEnvName      = "MCAP_QC_CACHE_MB"
+	defaultProbeMaxEntries = 256 // 轻量探测元数据缓存上限
+	defaultPrefetchWorkers = 2   // SSD 场景下 2 路后台预热兼顾吞吐与前台流畅度
 	defaultSingleflightTTL = 3 * time.Minute
 )
 
@@ -26,11 +34,85 @@ type Config struct {
 	PrefetchWorkers int   // 后台预热最大并发数（SSD 默认 2）
 }
 
-// DefaultConfig 返回面向 SSD 多路同时质检的默认配置
+// computeMP4Budget 根据物理总内存计算 MP4 缓存预算（字节上限与条目上限）。
+// 仅在 16 GiB 级专职质检机（只开浏览器）等场景下智能放大，同时为系统、浏览器解码与 Go GC 预留充足余量。
+func computeMP4Budget(totalPhysBytes uint64) (int64, int) {
+	const gib = 1 << 30
+	var maxBytes int64
+	switch {
+	case totalPhysBytes == 0:
+		maxBytes = defaultMP4MaxBytes
+	case totalPhysBytes <= 8*gib:
+		// <= 8 GiB：保留 384 MiB ~ 768 MiB
+		maxBytes = int64(totalPhysBytes / 10)
+	case totalPhysBytes <= 12*gib:
+		// 8~12 GiB：取约 12.5%（12 GiB 约 1.5 GiB）
+		maxBytes = int64(totalPhysBytes / 8)
+	default:
+		// >= 16 GiB：专职质检机场景取 18.75%（16 GiB ≈ 3 GiB），硬上限 4 GiB
+		maxBytes = int64((totalPhysBytes * 3) / 16)
+	}
+	if maxBytes < defaultMP4MaxBytes {
+		maxBytes = defaultMP4MaxBytes
+	}
+	if maxBytes > maxAutoMP4CacheBytes {
+		maxBytes = maxAutoMP4CacheBytes
+	}
+	maxBytes = alignDownMiB(maxBytes)
+
+	entries := entriesForBudget(maxBytes)
+	return maxBytes, entries
+}
+
+func alignDownMiB(bytes int64) int64 {
+	const mib = 1 << 20
+	if bytes < mib {
+		return bytes
+	}
+	return (bytes / mib) * mib
+}
+
+func entriesForBudget(maxBytes int64) int {
+	entries := int(maxBytes / cacheBytesPerEntryHint)
+	if entries < defaultMP4MaxEntries {
+		entries = defaultMP4MaxEntries
+	}
+	if entries > maxAutoMP4MaxEntries {
+		entries = maxAutoMP4MaxEntries
+	}
+	return entries
+}
+
+func parseEnvCacheBytes(raw string) (int64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	mb, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || mb <= 0 {
+		return 0, false
+	}
+	bytes := mb << 20
+	if bytes < minManualMP4CacheBytes {
+		bytes = minManualMP4CacheBytes
+	}
+	if bytes > maxManualMP4CacheBytes {
+		bytes = maxManualMP4CacheBytes
+	}
+	return bytes, true
+}
+
+// DefaultConfig 返回面向 SSD 多路同时质检的默认配置，按物理总内存智能调整缓存上限，
+// 并支持通过环境变量 MCAP_QC_CACHE_MB 手动覆写（单位 MiB）。
 func DefaultConfig() Config {
+	maxBytes, maxEntries := computeMP4Budget(detectSystemMemoryBytes())
+	if override, ok := parseEnvCacheBytes(os.Getenv(cacheBytesEnvName)); ok {
+		maxBytes = override
+		maxEntries = entriesForBudget(maxBytes)
+	}
 	return Config{
-		MP4MaxEntries:   defaultMP4MaxEntries,
-		MP4MaxBytes:     defaultMP4MaxBytes,
+		MP4MaxEntries:   maxEntries,
+		MP4MaxBytes:     maxBytes,
 		ProbeMaxEntries: defaultProbeMaxEntries,
 		PrefetchWorkers: defaultPrefetchWorkers,
 	}
@@ -140,6 +222,11 @@ func NewCoordinator(cfg Config) *Coordinator {
 	}
 }
 
+// Config 返回当前协调器生效的只读配置（便于日志输出或状态展示）
+func (c *Coordinator) Config() Config {
+	return c.cfg
+}
+
 // GetProbe 从内存查询探测元数据缓存（命中后零磁盘 I/O）
 func (c *Coordinator) GetProbe(key ProbeKey) (ProbeMeta, bool) {
 	c.probeMu.Lock()
@@ -210,8 +297,9 @@ func (c *Coordinator) PutMP4(key MP4Key, data []byte, modTime time.Time) {
 		}
 		c.mp4List.Remove(tail)
 		entry := tail.Value.(*mp4Entry)
-		delete(c.mp4Items, entry.key)
 		c.mp4Bytes -= int64(len(entry.data))
+		entry.data = nil
+		delete(c.mp4Items, entry.key)
 	}
 }
 
@@ -476,9 +564,10 @@ func (c *Coordinator) EvictPath(ctx context.Context, targetPath string) {
 	for key, elem := range c.mp4Items {
 		if pathMatchesTarget(key.FilePath, target) {
 			entry := elem.Value.(*mp4Entry)
+			c.mp4Bytes -= int64(len(entry.data))
+			entry.data = nil
 			c.mp4List.Remove(elem)
 			delete(c.mp4Items, key)
-			c.mp4Bytes -= int64(len(entry.data))
 		}
 	}
 	if c.mp4Bytes < 0 {

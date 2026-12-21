@@ -253,3 +253,69 @@ func TestCoordinatorCancelPrefetchStopsPrefetchOnlyAndKeepsForeground(t *testing
 		t.Fatalf("timeout waiting for promoted foreground DoMP4")
 	}
 }
+
+func TestComputeMP4BudgetAndEnvOverride(t *testing.T) {
+	const mib = int64(1 << 20)
+	const gib = uint64(1 << 30)
+
+	cases := []struct {
+		name        string
+		totalPhys   uint64
+		wantBytes   int64
+		wantEntries int
+	}{
+		{"unknown", 0, 384 * mib, 12},
+		{"4GiB", 4 * gib, 409 * mib, 12},
+		{"8GiB", 8 * gib, 819 * mib, 25},
+		{"12GiB", 12 * gib, 1536 * mib, 48},
+		{"16GiB", 16 * gib, 3072 * mib, 96},
+		{"32GiB", 32 * gib, 4096 * mib, 128},
+	}
+	for _, tc := range cases {
+		gotBytes, gotEntries := computeMP4Budget(tc.totalPhys)
+		if gotBytes != tc.wantBytes || gotEntries != tc.wantEntries {
+			t.Fatalf("%s: got (%d MiB, %d), want (%d MiB, %d)",
+				tc.name, gotBytes/mib, gotEntries, tc.wantBytes/mib, tc.wantEntries)
+		}
+	}
+
+	if b, ok := parseEnvCacheBytes("2048"); !ok || b != 2048*mib {
+		t.Fatalf("expected 2048 MiB, got (%d, %v)", b/mib, ok)
+	}
+	if b, ok := parseEnvCacheBytes("16"); !ok || b != minManualMP4CacheBytes {
+		t.Fatalf("expected clamped min %d MiB, got (%d, %v)", minManualMP4CacheBytes/mib, b/mib, ok)
+	}
+	if b, ok := parseEnvCacheBytes("99999"); !ok || b != maxManualMP4CacheBytes {
+		t.Fatalf("expected clamped max %d MiB, got (%d, %v)", maxManualMP4CacheBytes/mib, b/mib, ok)
+	}
+	if _, ok := parseEnvCacheBytes("invalid"); ok {
+		t.Fatalf("expected invalid env value to be ignored")
+	}
+}
+
+func TestPutMP4EvictionByteAccounting(t *testing.T) {
+	coord := NewCoordinator(Config{MP4MaxEntries: 4, MP4MaxBytes: 10})
+	k1 := MP4Key{FilePath: "1.mcap", ModNano: 1, FileSize: 1, Topic: "t"}
+	k2 := MP4Key{FilePath: "2.mcap", ModNano: 1, FileSize: 1, Topic: "t"}
+	k3 := MP4Key{FilePath: "3.mcap", ModNano: 1, FileSize: 1, Topic: "t"}
+
+	coord.PutMP4(k1, []byte("12345"), time.Unix(1, 0))
+	coord.PutMP4(k2, []byte("67890"), time.Unix(2, 0))
+	coord.PutMP4(k3, []byte("abcd"), time.Unix(3, 0))
+
+	if _, _, ok := coord.GetMP4(k1); ok {
+		t.Fatalf("expected oldest key k1 to be evicted")
+	}
+	if _, _, ok := coord.GetMP4(k2); !ok {
+		t.Fatalf("expected k2 to remain cached")
+	}
+	if _, _, ok := coord.GetMP4(k3); !ok {
+		t.Fatalf("expected k3 to remain cached")
+	}
+	coord.mp4Mu.Lock()
+	gotBytes := coord.mp4Bytes
+	coord.mp4Mu.Unlock()
+	if gotBytes != 9 {
+		t.Fatalf("expected mp4Bytes=9 after eviction, got %d", gotBytes)
+	}
+}

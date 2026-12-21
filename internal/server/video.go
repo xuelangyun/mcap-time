@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,6 +66,9 @@ type qcPrefetchRequest struct {
 
 // registerVideoPlayback 注册 MCAP 视频探测、播放与独立的同时质检预热路由
 func registerVideoPlayback(mux *http.ServeMux) {
+	cfg := globalQCMedia.Config()
+	log.Printf("[qcmedia] 视频预热缓存上限: %d MiB（最多 %d 条，并发预热 %d 路）",
+		cfg.MP4MaxBytes>>20, cfg.MP4MaxEntries, cfg.PrefetchWorkers)
 	mux.HandleFunc("GET /api/video/probe", probeMCAPVideo)
 	mux.HandleFunc("GET /api/video/play", playMCAPVideo)
 	mux.HandleFunc("POST /api/qc/prefetch", prefetchQCMedia)
