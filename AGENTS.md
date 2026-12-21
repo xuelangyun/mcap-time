@@ -25,8 +25,9 @@
 - `internal/statsdb/`：SQLite v3 持久化与统计查询导出（`store.go`、`upload_store.go`、`ingest.go`、`query.go`、`export.go`），含全量 15 张表 DDL 中文注释、旧版库自动 `.bak.<timestamp>` 备份重建、上传域 8 张表 CRUD（含行级 `upload_tasks` / `upload_reviews`）、上传直入库合并、MCAP 缓存查询、看板聚合与多 Sheet Excel（`.xlsx`）报表导出（含每日柱状图 Sheet）。
 - `internal/fsbrowse/`：跨平台目录浏览、打开文件夹及带严格边界校验的目录删除。
 - `internal/uploader/`：独立「数据上传」业务引擎与高效纯 Go OSS 传输器，业务逻辑对齐 MCAP Inspector `1.2.19`（可配置客户端版本号、云端账号登录/注册/租约、多目录并发挂载与防重叠/跨盘去重、按盘串行 SHA-256 哈希门控与活跃任务优先后台预哈希、两级目录与清单 SHA-256 校验、`/api/uploads/status` 对账、`/api/uploads/authorize` 授权与 `RESUME_METADATA_MISMATCH` / `PASS_REQUIRED` / `REVIEW_NOT_FOUND` 自动恢复、`.qc_upload.json` 原子回执、自动验收与错误分级重试、定时 `/api/packages` 按盘清单同步与进度上报、阶段耗时日志与独立 `logBuffer` / SSE `event: log` 通道、OSS 内网端点 60s 自动探测与 10m 失败回退公网；配置、多目录列表、账号、行级任务/质检同步状态、STS/AK 凭据、全量上传 JSON 记录与元数据防损备份全部写入 SQLite，磁盘仅留 `checkpoints/`；添加目录后仅核对状态、由用户手动触发上传，已登录状态可查看完整 OSS 配置与授权凭据，支持未开传前按需获取并复制；实际上传完成经 `/complete` 后直接计入人员时长统计），传输层采用共享 Keep-Alive 连接池、自适应分片（4~64 MiB）与分片并发阶梯分配（1~12 路）、`.ucp` 断点续传、首次非续传跳过 `HeadObject` 与续传完整校验秒跳、`DynamicLimiter` 并发控制、断网等待恢复及无进展看门狗。
-- `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`upload_api.go`、`video.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理、独立数据上传及视频流/MP4 播放。
-- `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染，明细表分批构建并采用行级事件委托；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/upload.js` 按需加载独立「数据上传」页签与 SSE 实时看板（支持行内进度原位 `scaleX` patch 与 OSS 弹窗 diff 缓存）；`js/upload-log.js` 独立管理实时日志面板（监听 SSE `event: log`、300 行上限增量 rAF 渲染与 `contain: strict`）；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
+- `internal/qcmedia/`：独立的同时质检媒体协调器（`coordinator.go`、`memory_windows.go`、`memory_other.go`、`buffered_reader.go`），按物理总内存动态计算 MP4 缓存上限（1/16，钳制 `[384 MiB, 1.5 GiB]`，支持 `MCAP_QC_CACHE_MB` 覆写，最多 16 条）、Singleflight 单飞去重、前台优先让路、SSD 2 路后台预热与 Windows `EvictPath` 句柄安全释放。
+- `internal/server/`：HTTP 路由与接口处理（`server.go`、`stats_api.go`、`upload_api.go`、`update_api.go`、`video.go`、`qc_prefetch.go`、`mp4mux.go`），支持扫描入库、统计筛选、排班管理、独立数据上传、批量质检预热及视频流/MP4 播放。
+- `web/`：`index.html`、`style.css` 与原生 ES Modules；`app.js` 负责应用启动、扫描请求和控制器编排；`js/app/context.js` 集中共享状态、配置及 DOM 引用，`js/app/directory-browser.js` 管理目录浏览、请求取消与目录列表事件委托；`js/scan.js` 负责扫描结果计算、分组汇总、明细筛选和渲染，明细表分批构建并采用行级事件委托；`js/video.js` 负责视频探测、播放、H.265 回退及资源释放；`js/stats.js` 按需加载人员统计页；`js/upload.js` 按需加载独立「数据上传」页签与 SSE 实时看板（支持行内进度原位 `scaleX` patch 与 OSS 弹窗 diff 缓存）；`js/upload-log.js` 独立管理实时日志面板（监听 SSE `event: log`、300 行上限增量 rAF 渲染与 `contain: strict`）；`js/upload-qc.js` 与 `js/qc/`（`queue.js`、`slot-player.js`、`prefetch.js`）实现独立 2/3/4 路同时手动质检工作台（按目录名时间从早到晚排序、任务筛选、倍速与单路放大、循环一轮提示、Enter 防连按保护及下一批 SSD 预热）；`js/core/format.js`、`js/core/dom.js` 提供共享格式化与安全 DOM 构建函数。页面资源由 Go embed 内嵌，无需前端构建步骤。
 - `docs/`：按模块拆分为 5 份独立技术文档——[scan.md](docs/scan.md)（目录扫描与视频播放）、[stats.md](docs/stats.md)（质检排班与统计导出）、[upload.md](docs/upload.md)（独立上传引擎与云端/OSS 协议）、[database.md](docs/database.md)（SQLite Schema v3 架构与 exe 对照迁移）及 [data-fixtures.md](docs/data-fixtures.md)（脱敏样本格式规范与离线构造基准）。
 
 ## 3. 核心业务规则与防回归红线
@@ -71,15 +72,7 @@
   - 聚焦 Core Web Vitals（LCP / CLS / INP）：长表格行使用 `content-visibility: auto` + `contain-intrinsic-size`，卡片容器使用 `contain: layout style`，高频 SSE/输入更新通过 `requestAnimationFrame` 合并并复用表格骨架与滚动位置，避免 layout thrashing 与折叠区域的无效 DOM 写入；大数据列表采用事件委托与 `scheduler.yield()` 分批构建。
 - **常用验证命令**：
   ```powershell
-  Get-Content -Raw web/app.js | node --check --input-type=module
-  Get-Content -Raw web/js/app/context.js | node --check --input-type=module
-  Get-Content -Raw web/js/core/format.js | node --check --input-type=module
-  Get-Content -Raw web/js/core/dom.js | node --check --input-type=module
-  Get-Content -Raw web/js/scan.js | node --check --input-type=module
-  Get-Content -Raw web/js/video.js | node --check --input-type=module
-  Get-Content -Raw web/js/stats.js | node --check --input-type=module
-  Get-Content -Raw web/js/upload.js | node --check --input-type=module
-  Get-Content -Raw web/js/upload-log.js | node --check --input-type=module
+  Get-ChildItem -Path web -Recurse -Filter *.js | ForEach-Object { Get-Content -Raw -Encoding UTF8 $_.FullName | node --check --input-type=module; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
   go test -count=1 ./...
   $env:CGO_ENABLED="0"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time.exe .
   $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"; go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o mcap-time .
@@ -87,6 +80,7 @@
 
 ## 5. 持续改进记录
 
+- **2026-12-21**（`338269d`、`5cc32fa`、`d256be3`、`257f9fa`、`23c548f`、`f1d769a`）：完善并模块化拆分「数据上传」2/3/4 路同时手动质检工作台与 SSD 媒体缓存（[internal/qcmedia/](internal/qcmedia/)、[qc_prefetch.go](internal/server/qc_prefetch.go)、[library.go](internal/uploader/library.go)、[manager.go](internal/uploader/manager.go)、[upload-qc.js](web/js/upload-qc.js)、[web/js/qc/](web/js/qc/)）：MP4 缓存改为紧凑工作集（最多 16 条，字节上限按物理总内存 1/16 钳制于 `[384 MiB, 1.5 GiB]` 并支持 `MCAP_QC_CACHE_MB` 覆写）；质检队列按目录名时间戳从早到晚零 I/O 排序，新增多任务下拉筛选（含剩余条数）、`Enter` 防连按保护（`mediaReady` + `500ms` 冷却）、`· 已看1轮` 播放提示、`R` 同步重播、`Z` 撤销（含跨任务隔离与并发互斥）以及轻量 `LivePatchSnapshot` 质检回包与 `timingCache` 复用/迁移；前端拆分为 `web/js/qc/{queue,slot-player,prefetch}.js` 与总控 `web/js/upload-qc.js`，后端将预热端点抽离至 `internal/server/qc_prefetch.go`。
 - **2026-12-19**（`ddc4924`、`8326c2a`、`15988fc`、`b8bdf6b`）：升级 `/api/upload/events` 为四通道极简推送（[events.go](internal/uploader/events.go)、[types.go](internal/uploader/types.go)、[library.go](internal/uploader/library.go)、[cloud.go](internal/uploader/cloud.go)、[manager.go](internal/uploader/manager.go)、[web/js/upload.js](web/js/upload.js)、[events_test.go](internal/uploader/events_test.go)）：拆分为低频结构状态（`event: state`，`Library.Version`/`TasksVersion` 未变时分别省略 `episodes`/`tasks`）、单条状态增量补丁（`event: patch`，250ms 合并脏 ID，由 `UploadLibrary.mutateEpisode` 与 `CloudClient.OnTaskChange` 统一收口触发）、500ms 高频轻量进度（`event: progress`）与独立日志（`event: log`），上传期流量压降至 2–5 KB/s；同步修复 OSS SDK 内部并发分片连带 `context.Canceled` 误判跳过文件内重试及暂停残留错误串问题（[oss_transfer.go](internal/uploader/oss_transfer.go)、[manager.go](internal/uploader/manager.go)），并将人员统计明细表「帧数」列替换为「上传时间」（[store.go](internal/statsdb/store.go)、[query.go](internal/statsdb/query.go)、[stats.js](web/js/stats.js)）。
 - **2026-12-18**（`c50eaaa`）：优化前端高频状态渲染与弹窗重绘（[web/js/upload.js](web/js/upload.js)、[web/style.css](web/style.css)）：任务行区分结构签名（`structSig`）与实时签名（`liveSig`），仅进度/阶段变化时通过 `patchEpisodeRowLive` 原位更新文本与 GPU 合成 `scaleX` 进度条，避免整行重建；统一 rAF 合批与 `setText` 写前去重，并为 OSS 配置弹窗新增 `ossConfigDialogKeyCache` diff 缓存。
 - **2026-12-18**（`e6d98e5`）：解耦实时日志流与前端增量渲染（[events.go](internal/uploader/events.go)、[manager.go](internal/uploader/manager.go)、[web/js/upload-log.js](web/js/upload-log.js)、[web/js/upload.js](web/js/upload.js)、[web/style.css](web/style.css)）：后端拆出独立 `logBuffer` 与 SSE `event: log` 通道（`event: state` 不再携带日志数组）；前端拆出独立 `upload-log.js`，采用 `<div role="log">`、`300` 行上限、`DocumentFragment` 增量 rAF 批量追加与 `contain: strict` 隔离重排，并移除旧折叠态死代码。
