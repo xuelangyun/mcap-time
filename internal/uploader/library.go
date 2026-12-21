@@ -1522,3 +1522,190 @@ func (l *UploadLibrary) ApplyCloudStatus(id, status string) {
 		return true
 	})
 }
+
+// Review 执行手动质检标记（pass / fail），不合格时对齐 exe 原子归档至同级 fail_data，从 fail_data 改为合格时自动移回原目录
+func (l *UploadLibrary) Review(id, status string) (EpisodeRow, error) {
+	if status != "pass" && status != "fail" {
+		return EpisodeRow{}, fmt.Errorf("无效的质检结果：%s", status)
+	}
+	row, err := l.Locate(id)
+	if err != nil {
+		return EpisodeRow{}, err
+	}
+	root, failRoot, err := l.rootsForRow(row)
+	if err != nil {
+		return EpisodeRow{}, err
+	}
+	inFail := failRoot != "" && isDirInside(failRoot, row.Directory)
+	prevStatus := row.Status
+	targetDir := row.Directory
+	targetBase := root
+	if inFail {
+		targetBase = failRoot
+	}
+
+	if status == "fail" {
+		if !inFail {
+			dest := filepath.Join(failRoot, filepath.FromSlash(row.RelativeDirectory))
+			if !isDirInside(failRoot, dest) {
+				return EpisodeRow{}, fmt.Errorf("归档目标目录不合法")
+			}
+			if _, statErr := os.Lstat(dest); statErr == nil {
+				return EpisodeRow{}, fmt.Errorf("归档目标已存在，未覆盖任何数据：%s", dest)
+			}
+			if mkErr := os.MkdirAll(filepath.Dir(dest), 0o755); mkErr != nil {
+				return EpisodeRow{}, fmt.Errorf("创建不合格归档目录失败：%w", mkErr)
+			}
+			lockPath := dest + ".qc-moving"
+			lockFile, lockErr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if lockErr != nil {
+				return EpisodeRow{}, fmt.Errorf("目标目录正在被操作或存在中断锁：%s", lockPath)
+			}
+			_ = lockFile.Close()
+			defer os.Remove(lockPath)
+
+			if err := WriteEpisodeStatus(row.Directory, "fail"); err != nil {
+				return EpisodeRow{}, err
+			}
+			if renErr := os.Rename(row.Directory, dest); renErr != nil {
+				_ = RestoreEpisodeStatus(row.Directory, prevStatus)
+				return EpisodeRow{}, fmt.Errorf("移动至 fail_data 失败，数据仍保留在原处：%w", renErr)
+			}
+			targetDir = dest
+			targetBase = failRoot
+		} else {
+			if err := WriteEpisodeStatus(row.Directory, "fail"); err != nil {
+				return EpisodeRow{}, err
+			}
+		}
+	} else {
+		if inFail {
+			dest := filepath.Join(root, filepath.FromSlash(row.RelativeDirectory))
+			if !isDirInside(root, dest) {
+				return EpisodeRow{}, fmt.Errorf("原目录路径不合法")
+			}
+			if _, statErr := os.Lstat(dest); statErr == nil {
+				return EpisodeRow{}, fmt.Errorf("原目录已存在同名数据，未覆盖：%s", dest)
+			}
+			if mkErr := os.MkdirAll(filepath.Dir(dest), 0o755); mkErr != nil {
+				return EpisodeRow{}, fmt.Errorf("创建原任务目录失败：%w", mkErr)
+			}
+			if renErr := os.Rename(row.Directory, dest); renErr != nil {
+				return EpisodeRow{}, fmt.Errorf("从 fail_data 移回原目录失败：%w", renErr)
+			}
+			targetDir = dest
+			targetBase = root
+		}
+		if err := WriteEpisodeStatus(targetDir, "pass"); err != nil {
+			return EpisodeRow{}, err
+		}
+	}
+
+	relInEp, relErr := filepath.Rel(row.Directory, row.File)
+	if relErr != nil || relInEp == "" || strings.HasPrefix(relInEp, "..") {
+		relInEp = row.FileName
+	}
+	newFile := filepath.Join(targetDir, relInEp)
+	newRelFile := row.RelativeFile
+	if rf, err := filepath.Rel(targetBase, newFile); err == nil {
+		newRelFile = filepath.ToSlash(rf)
+	}
+
+	var updated EpisodeRow
+	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
+		cur.Status = status
+		cur.Directory = targetDir
+		cur.File = newFile
+		cur.RelativeFile = newRelFile
+		if status != "pass" {
+			cur.Uploaded = false
+		}
+		updated = *cur
+		return true
+	})
+	if updated.ID == "" {
+		row.Status = status
+		row.Directory = targetDir
+		row.File = newFile
+		row.RelativeFile = newRelFile
+		if status != "pass" {
+			row.Uploaded = false
+		}
+		updated = row
+	}
+	return updated, nil
+}
+
+// ReopenToPending 将未上传条目的质检状态重置为 pending（若位于 fail_data 则移回原目录）
+func (l *UploadLibrary) ReopenToPending(id string) (EpisodeRow, error) {
+	row, err := l.Locate(id)
+	if err != nil {
+		return EpisodeRow{}, err
+	}
+	root, failRoot, err := l.rootsForRow(row)
+	if err != nil {
+		return EpisodeRow{}, err
+	}
+	targetDir := row.Directory
+	if failRoot != "" && isDirInside(failRoot, row.Directory) {
+		dest := filepath.Join(root, filepath.FromSlash(row.RelativeDirectory))
+		if !isDirInside(root, dest) {
+			return EpisodeRow{}, fmt.Errorf("原目录路径不合法")
+		}
+		if _, statErr := os.Lstat(dest); statErr == nil {
+			return EpisodeRow{}, fmt.Errorf("原目录已存在同名数据，已保留两份数据，请先核对：%s", dest)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o755); mkErr != nil {
+			return EpisodeRow{}, fmt.Errorf("创建原任务目录失败：%w", mkErr)
+		}
+		if renErr := os.Rename(row.Directory, dest); renErr != nil {
+			return EpisodeRow{}, fmt.Errorf("从 fail_data 移回原目录失败：%w", renErr)
+		}
+		targetDir = dest
+	}
+	if err := RestoreEpisodeStatus(targetDir, "pending"); err != nil {
+		return EpisodeRow{}, err
+	}
+
+	relInEp, relErr := filepath.Rel(row.Directory, row.File)
+	if relErr != nil || relInEp == "" || strings.HasPrefix(relInEp, "..") {
+		relInEp = row.FileName
+	}
+	newFile := filepath.Join(targetDir, relInEp)
+	newRelFile := row.RelativeFile
+	if rf, err := filepath.Rel(root, newFile); err == nil {
+		newRelFile = filepath.ToSlash(rf)
+	}
+
+	var updated EpisodeRow
+	l.mutateEpisode(row.ID, func(cur *EpisodeRow) bool {
+		cur.Status = "pending"
+		cur.Uploaded = false
+		cur.Directory = targetDir
+		cur.File = newFile
+		cur.RelativeFile = newRelFile
+		updated = *cur
+		return true
+	})
+	if updated.ID == "" {
+		row.Status = "pending"
+		row.Uploaded = false
+		row.Directory = targetDir
+		row.File = newFile
+		row.RelativeFile = newRelFile
+		updated = row
+	}
+	return updated, nil
+}
+
+func (l *UploadLibrary) rootsForRow(row EpisodeRow) (string, string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r := l.findRootLocked(row.Root); r != nil {
+		return r.path, r.failRoot, nil
+	}
+	if len(l.roots) > 0 {
+		return l.roots[0].path, l.roots[0].failRoot, nil
+	}
+	return "", "", fmt.Errorf("尚未挂载采集根目录")
+}

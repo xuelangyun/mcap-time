@@ -350,6 +350,7 @@
           <div class="stats-actions-left">
             <button type="button" id="uploadChooseRootBtn" class="btn btn-secondary btn-sm">添加上传目录</button>
             <button type="button" id="uploadRefreshLibBtn" class="btn btn-secondary btn-sm" disabled>刷新目录</button>
+            <button type="button" id="uploadOpenQcBtn" class="btn btn-secondary btn-sm" disabled>手动质检 <span id="uploadQcPendingBadge" class="qc-btn-badge tabular" hidden>0</span></button>
             <span class="upload-btn-divider" aria-hidden="true"></span>
             <button type="button" id="uploadCheckOnlyBtn" class="btn btn-secondary btn-sm" disabled>核对云端状态</button>
             <button type="button" id="uploadReconcileBtn" class="btn btn-primary btn-sm" disabled>开始上传全部合格数据</button>
@@ -692,7 +693,73 @@
         <video id="videoPlayer" controls autoplay playsinline hidden></video>
         <img id="videoImage" alt="MCAP 视频画面" hidden>
       </div>
-      <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
+      <div class="video-footer">
+        <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
+        <div id="videoSpeedGroup" class="video-speed-group" role="group" aria-label="播放倍速">
+          <span class="video-speed-label">倍速</span>
+          <button type="button" class="chip-btn is-active" data-video-rate="1" aria-pressed="true">1x</button>
+          <button type="button" class="chip-btn" data-video-rate="1.5" aria-pressed="false">1.5x</button>
+          <button type="button" class="chip-btn" data-video-rate="2" aria-pressed="false">2x</button>
+          <button type="button" class="chip-btn" data-video-rate="3" aria-pressed="false">3x</button>
+          <button type="button" class="chip-btn" data-video-rate="4" aria-pressed="false">4x</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="uploadQcDialog" class="qc-dialog" aria-labelledby="uploadQcTitle">
+    <div class="qc-dialog-shell">
+      <div class="qc-dialog-header">
+        <div class="qc-title-group">
+          <h2 id="uploadQcTitle">手动质检（多条数据同时质检）</h2>
+          <span id="uploadQcStats" class="qc-stats tabular" aria-live="polite">本轮已检 0（合格 0 / 不合格 0）· 队列剩余 0</span>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭手动质检工作台">关闭</button>
+        </form>
+      </div>
+
+      <div class="qc-toolbar">
+        <div class="qc-control-group">
+          <span class="qc-control-label">同时质检</span>
+          <div id="uploadQcSlotGroup" class="qc-segmented" role="group" aria-label="同时质检数据条数">
+            <button type="button" class="chip-btn is-active" data-qc-slots="2" aria-pressed="true">2 条</button>
+            <button type="button" class="chip-btn" data-qc-slots="3" aria-pressed="false">3 条</button>
+            <button type="button" class="chip-btn" data-qc-slots="4" aria-pressed="false">4 条</button>
+          </div>
+        </div>
+
+        <div class="qc-control-group">
+          <span class="qc-control-label">倍速</span>
+          <div id="uploadQcSpeedGroup" class="qc-segmented" role="group" aria-label="质检播放倍速">
+            <button type="button" class="chip-btn" data-qc-rate="1" aria-pressed="false">1x</button>
+            <button type="button" class="chip-btn" data-qc-rate="1.5" aria-pressed="false">1.5x</button>
+            <button type="button" class="chip-btn is-active" data-qc-rate="2" aria-pressed="true">2x</button>
+            <button type="button" class="chip-btn" data-qc-rate="3" aria-pressed="false">3x</button>
+            <button type="button" class="chip-btn" data-qc-rate="4" aria-pressed="false">4x</button>
+            <button type="button" class="chip-btn" data-qc-rate="6" aria-pressed="false">6x</button>
+            <button type="button" class="chip-btn" data-qc-rate="8" aria-pressed="false">8x</button>
+          </div>
+        </div>
+
+        <div class="qc-control-group">
+          <label class="qc-control-label" for="uploadQcScopeSelect">队列</label>
+          <select id="uploadQcScopeSelect" class="qc-scope-select" aria-label="质检数据范围">
+            <option value="pending">仅待质检</option>
+            <option value="unuploaded">全部未上传（含复检）</option>
+          </select>
+        </div>
+
+        <div class="qc-toolbar-actions">
+          <button type="button" id="uploadQcTogglePlayBtn" class="btn btn-secondary btn-sm">全部暂停</button>
+          <button type="button" id="uploadQcUndoBtn" class="btn btn-secondary btn-sm" disabled>撤销上一条</button>
+        </div>
+      </div>
+
+      <p class="error-banner qc-banner" id="uploadQcError" role="alert" hidden></p>
+      <p class="status-notice qc-banner" id="uploadQcNotice" aria-live="polite" hidden></p>
+
+      <div id="uploadQcGrid" class="qc-grid" data-slots="2" role="region" aria-label="多条数据左眼质检播放列表"></div>
     </div>
   </dialog>
 

@@ -345,4 +345,40 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 		mgr.ClearLogs()
 		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "日志已清空"})
 	})
+
+	mux.HandleFunc("POST /api/upload/review", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploader.ManualReviewRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		res, err := mgr.ManualReview(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/review/undo", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadIDRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		res, err := mgr.UndoManualReview(r.Context(), req.ID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
 }

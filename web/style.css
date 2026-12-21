@@ -3464,3 +3464,366 @@ dialog::backdrop {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- 单路视频倍速条 ---------- */
+.video-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.video-footer .video-status {
+  margin: 0;
+  flex: 1 1 240px;
+}
+
+.video-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+.video-speed-label {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-right: 0.15rem;
+}
+
+/* ---------- 列表行内质检按钮与角标 ---------- */
+.qc-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  height: 1.15rem;
+  padding: 0 0.32rem;
+  margin-left: 0.25rem;
+  border-radius: 999px;
+  background: var(--warn-bg, rgba(217, 119, 6, 0.16));
+  color: var(--warn-text, #b45309);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.action-btn-pass {
+  border-color: rgba(22, 163, 74, 0.42);
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.action-btn-pass:hover:not(:disabled) {
+  background: rgba(22, 163, 74, 0.16);
+  border-color: rgba(22, 163, 74, 0.65);
+}
+
+.action-btn-fail {
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.action-btn-fail:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.16);
+  border-color: rgba(220, 38, 38, 0.65);
+}
+
+/* ---------- 多路并行手动质检工作台 ---------- */
+dialog.qc-dialog {
+  width: min(1480px, 96vw);
+  max-width: 96vw;
+  height: min(92vh, 960px);
+  max-height: 94vh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.28);
+  overflow: hidden;
+}
+
+dialog.qc-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.qc-dialog {
+    transition: opacity 0.16s ease, transform 0.16s ease, display 0.16s allow-discrete, overlay 0.16s allow-discrete;
+  }
+
+  dialog.qc-dialog[open] {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    dialog.qc-dialog[open] {
+      opacity: 0;
+      transform: translateY(8px) scale(0.99);
+    }
+  }
+}
+
+.qc-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.qc-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt, var(--surface));
+}
+
+.qc-title-group {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.9rem;
+  min-width: 0;
+}
+
+.qc-title-group h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.qc-stats {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.qc-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+  padding: 0.6rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.qc-control-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.qc-control-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.qc-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+}
+
+.qc-scope-select {
+  height: 1.9rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.82rem;
+}
+
+.qc-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-left: auto;
+}
+
+.qc-banner {
+  margin: 0.5rem 1rem 0;
+}
+
+.qc-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.85rem 1rem 1rem;
+  display: grid;
+  gap: 0.85rem;
+  align-content: start;
+}
+
+.qc-grid[data-slots="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.qc-grid[data-slots="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.qc-grid[data-slots="4"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.qc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt, var(--surface));
+  contain: layout style;
+}
+
+.qc-card.is-decided {
+  opacity: 0.72;
+}
+
+.qc-card.is-decided-pass {
+  border-color: rgba(22, 163, 74, 0.55);
+}
+
+.qc-card.is-decided-fail {
+  border-color: rgba(220, 38, 38, 0.55);
+}
+
+.qc-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.qc-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.qc-slot-index {
+  flex: 0 0 auto;
+  padding: 0.1rem 0.38rem;
+  border-radius: 5px;
+  background: var(--border);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.qc-card-id {
+  font-size: 0.8rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qc-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 0 0 auto;
+}
+
+.qc-card-dur {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.qc-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  background: #0b1120;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qc-video,
+.qc-image {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+
+.qc-placeholder {
+  padding: 1rem;
+  text-align: center;
+  font-size: 0.85rem;
+  color: #94a3b8;
+}
+
+.qc-card-status {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qc-card-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 0.5rem;
+}
+
+.qc-btn-pass {
+  background: #16a34a;
+  border-color: #15803d;
+  color: #fff;
+  font-weight: 600;
+}
+
+.qc-btn-pass:hover:not(:disabled) {
+  background: #15803d;
+}
+
+.qc-btn-fail {
+  background: #dc2626;
+  border-color: #b91c1c;
+  color: #fff;
+  font-weight: 600;
+}
+
+.qc-btn-fail:hover:not(:disabled) {
+  background: #b91c1c;
+}
+
+@media (max-width: 1120px) {
+  .qc-grid[data-slots="3"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .qc-grid[data-slots="2"],
+  .qc-grid[data-slots="3"],
+  .qc-grid[data-slots="4"] {
+    grid-template-columns: 1fr;
+  }
+
+  .qc-toolbar-actions {
+    margin-left: 0;
+  }
+}

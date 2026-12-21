@@ -815,6 +815,254 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 	return result, err
 }
 
+// RestoreEpisodeStatus 更新 qc_record.json 中的 status 字段（若存在）并同步 .qc_pass/.qc_fail 标记文件
+func RestoreEpisodeStatus(directory, status string) error {
+	recPath := filepath.Join(directory, qcRecordFile)
+	if info, err := RegularFileInfo(recPath); err == nil && info != nil {
+		if raw, rerr := os.ReadFile(recPath); rerr == nil {
+			obj := make(map[string]any)
+			if json.Unmarshal(raw, &obj) == nil {
+				obj["status"] = status
+				obj["inspection_updated_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+				if status == "pending" {
+					obj["inspection_ended_at"] = nil
+				}
+				if b, merr := jsonMarshalNoEscapeIndent(obj); merr == nil {
+					b = append(b, '\n')
+					_ = AtomicWriteFile(recPath, b, 0o600)
+				}
+			}
+		}
+	}
+	return WriteEpisodeStatus(directory, status)
+}
+
+// SaveManualReviewMetadataRequest 描述手动质检写入本地 meta.json 与 qc_record.json 的参数（对齐 exe metadata.cjs）
+type SaveManualReviewMetadataRequest struct {
+	Store        *statsdb.Store
+	RecoveryRoot string
+	Row          EpisodeRow
+	Decision     string           // pass 或 fail
+	Task         *CloudTask       // 可选：匹配到的云端任务（fail 时允许为 nil）
+	EnvID        string           // 可选：场景编号（fail 时允许为空）
+	OperatorID   string           // 采集员编号
+	User         CloudUser        // 当前质检员账号
+	Timing       *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
+	Defaults     json.RawMessage  // 可选：云端固定元数据默认值
+	StartedAt    string           // 可选：前端开始质检时间 ISO8601
+}
+
+// SaveManualReviewMetadata 在手动质检流程中备份并原子写入 meta.json 与 qc_record.json
+func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetadataBundle, error) {
+	var result EpisodeMetadataBundle
+	if req.Decision != "pass" && req.Decision != "fail" {
+		return result, fmt.Errorf("无效的质检结果：%s", req.Decision)
+	}
+	err := exclusiveEpisodeMeta(req.Row.Directory, func() error {
+		if err := restoreMetadataJournal(req.Store, req.RecoveryRoot, req.Row.Directory); err != nil {
+			return err
+		}
+		prevMetaRaw, err := readJSONObjectBytes(filepath.Join(req.Row.Directory, metaJSONFile))
+		if err != nil {
+			return err
+		}
+		prevRecRaw, err := readJSONObjectBytes(filepath.Join(req.Row.Directory, qcRecordFile))
+		if err != nil {
+			return err
+		}
+
+		metaObj := make(map[string]any)
+		if len(prevMetaRaw) > 0 {
+			_ = json.Unmarshal(prevMetaRaw, &metaObj)
+		}
+		if len(req.Defaults) > 0 {
+			defaultsObj := make(map[string]any)
+			if err := json.Unmarshal(req.Defaults, &defaultsObj); err == nil {
+				for k, v := range defaultsObj {
+					if _, exists := metaObj[k]; !exists {
+						metaObj[k] = v
+					}
+				}
+			}
+		}
+
+		var tID, scene, lbl, instr string
+		if req.Task != nil {
+			tID = taskIdent(*req.Task)
+			scene = req.Task.SceneName
+			if scene == "" {
+				scene = req.Task.SceneNameAlt
+			}
+			lbl = taskLabel(*req.Task)
+			instr = req.Task.Instruction
+		}
+		metaObj["episode-uuid"] = filepath.Base(filepath.ToSlash(req.Row.Directory))
+		if srcRec := strings.TrimSpace(req.Row.RelativeFile); srcRec != "" {
+			if _, ok := metaObj["source_recording_id"]; !ok {
+				metaObj["source_recording_id"] = filepath.ToSlash(srcRec)
+			}
+		}
+		if tID != "" {
+			metaObj["task-id"] = tID
+		}
+		if req.EnvID != "" {
+			metaObj["environment-id"] = req.EnvID
+		}
+		if scene != "" {
+			metaObj["scene_name"] = scene
+		}
+		opID := strings.TrimSpace(req.OperatorID)
+		if opID == "" {
+			opID = strings.TrimSpace(req.User.Username)
+		}
+		if _, exists := metaObj["operator-id"]; !exists || strings.TrimSpace(fmt.Sprint(metaObj["operator-id"])) == "" {
+			if opID != "" {
+				metaObj["operator-id"] = opID
+			}
+		}
+		if req.Timing != nil {
+			metaObj["start_time_unix"] = req.Timing.StartTimeUnix
+			metaObj["end_time_unix"] = req.Timing.EndTimeUnix
+			metaObj["collection_duration_seconds"] = req.Timing.DurationSeconds
+		}
+		if _, exists := metaObj["task_variation"]; !exists {
+			metaObj["task_variation"] = ""
+		}
+		if lbl != "" {
+			metaObj["task_name"] = lbl
+		}
+		if instr != "" {
+			metaObj["task_instruction"] = instr
+		}
+		if _, exists := metaObj["collector"]; !exists && (opID != "" || req.User.Supplier != "") {
+			metaObj["collector"] = map[string]any{
+				"username": opID,
+				"supplier": req.User.Supplier,
+			}
+		}
+		if _, exists := metaObj["collection_items"]; !exists {
+			metaObj["collection_items"] = []any{}
+		}
+
+		nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+		recObj := make(map[string]any)
+		if len(prevRecRaw) > 0 {
+			_ = json.Unmarshal(prevRecRaw, &recObj)
+		}
+		startedAt := strings.TrimSpace(req.StartedAt)
+		if startedAt == "" {
+			if v, ok := recObj["inspection_started_at"].(string); ok && strings.TrimSpace(v) != "" {
+				startedAt = v
+			}
+		}
+		if startedAt == "" {
+			startedAt = nowISO
+		}
+		delete(recObj, "acceptance_method")
+		recObj["schema_version"] = "1.0.0"
+		recObj["episode_uuid"] = metaObj["episode-uuid"]
+		recObj["status"] = req.Decision
+		recObj["inspection_started_at"] = startedAt
+		recObj["inspection_updated_at"] = nowISO
+		recObj["inspection_ended_at"] = nowISO
+		if req.Timing != nil {
+			recObj["start_time_unix"] = req.Timing.StartTimeUnix
+			recObj["end_time_unix"] = req.Timing.EndTimeUnix
+			recObj["start_time_ns"] = req.Timing.StartTimeNs
+			recObj["end_time_ns"] = req.Timing.EndTimeNs
+			recObj["collection_duration_seconds"] = req.Timing.DurationSeconds
+			recObj["timing_source"] = req.Timing.Source
+		} else {
+			recObj["start_time_unix"] = nil
+			recObj["end_time_unix"] = nil
+			recObj["start_time_ns"] = nil
+			recObj["end_time_ns"] = nil
+			recObj["collection_duration_seconds"] = nil
+			recObj["timing_source"] = nil
+		}
+		incomplete := make([]string, 0, 3)
+		if req.Timing == nil {
+			incomplete = append(incomplete, "collection_timing")
+		}
+		if req.Task == nil {
+			incomplete = append(incomplete, "task")
+		}
+		if strings.TrimSpace(fmt.Sprint(metaObj["environment-id"])) == "" || metaObj["environment-id"] == nil {
+			incomplete = append(incomplete, "environment-id")
+		}
+		recObj["incomplete_fields"] = incomplete
+		if req.User.Username != "" {
+			insp := map[string]any{
+				"username": req.User.Username,
+				"supplier": req.User.Supplier,
+			}
+			if req.User.ID != "" {
+				insp["id"] = req.User.ID
+			}
+			recObj["inspector"] = insp
+		}
+		if col, ok := metaObj["collector"]; ok {
+			recObj["collector"] = col
+		}
+		if tID != "" {
+			recObj["task_id"] = tID
+		} else if existingTID, ok := metaObj["task-id"].(string); ok && existingTID != "" {
+			recObj["task_id"] = existingTID
+		}
+		recObj["selected_items"] = metaObj["collection_items"]
+		recObj["source_recording_id"] = metaObj["source_recording_id"]
+
+		metaBytes, err := jsonMarshalNoEscapeIndent(metaObj)
+		if err != nil {
+			return err
+		}
+		metaBytes = append(metaBytes, '\n')
+		recBytes, err := jsonMarshalNoEscapeIndent(recObj)
+		if err != nil {
+			return err
+		}
+		recBytes = append(recBytes, '\n')
+
+		if len(prevMetaRaw) > 0 {
+			if err := ensureMetadataBackup(req.Store, req.RecoveryRoot, req.Row.Directory); err != nil {
+				return err
+			}
+		}
+
+		var summary QCRecordSummary
+		_ = json.Unmarshal(recBytes, &summary)
+		summary.Raw = recBytes
+		var timingCopy *RecordingTiming
+		if req.Timing != nil {
+			tc := *req.Timing
+			timingCopy = &tc
+		}
+		finalTaskID := tID
+		if finalTaskID == "" {
+			if existingTID, ok := metaObj["task-id"].(string); ok {
+				finalTaskID = existingTID
+			}
+		}
+		finalEnvID := req.EnvID
+		if finalEnvID == "" {
+			if existingEnv, ok := metaObj["environment-id"].(string); ok {
+				finalEnvID = existingEnv
+			}
+		}
+		result = EpisodeMetadataBundle{
+			Meta:       bytes.TrimSpace(metaBytes),
+			Inspection: &summary,
+			Timing:     timingCopy,
+			TaskID:     finalTaskID,
+			EnvID:      finalEnvID,
+			OperatorID: opID,
+			EpisodeID:  fmt.Sprint(metaObj["episode-uuid"]),
+		}
+		return saveMetadataPair(req.Store, req.RecoveryRoot, req.Row.Directory, metaBytes, recBytes)
+	})
+	return result, err
+}
+
 // RestoreMetadataRequest 描述 RESUME_METADATA_MISMATCH 时按云端原始元数据修复的参数
 type RestoreMetadataRequest struct {
 	Store     *statsdb.Store

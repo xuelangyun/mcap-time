@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +26,8 @@ import (
 const (
 	maxVideoFrameBytes    = 32 << 20  // 单帧图像最大允许字节数（32 MiB）
 	maxProtobufRecurseDep = 4         // Protobuf 嵌套消息最大递归深度
-	mp4CacheMaxEntries    = 4         // 内存中最多缓存的 MP4 条目数
-	mp4CacheMaxTotalBytes = 128 << 20 // 内存 MP4 缓存总字节上限（128 MiB）
+	mp4CacheMaxEntries    = 8         // 内存中最多缓存的 MP4 条目数（支持 4 路并行质检缓存）
+	mp4CacheMaxTotalBytes = 256 << 20 // 内存 MP4 缓存总字节上限（256 MiB）
 )
 
 var (
@@ -45,6 +46,7 @@ type mediaFrame struct {
 // videoProbeResponse 描述 /api/video/probe 的探测结果
 type videoProbeResponse struct {
 	Mode            string `json:"mode"`            // 前端播放模式（mp4 / mjpeg）
+	Topic           string `json:"topic,omitempty"` // 实际选中的视频 Topic（auto 模式下返回）
 	Schema          string `json:"schema"`          // 通道 Schema 名称
 	Encoding        string `json:"encoding"`        // 通道消息编码（protobuf / cdr / ros1msg 等）
 	Codec           string `json:"codec"`           // 识别出的视频或图像编码（h264 / h265 / jpeg / png / webp）
@@ -137,28 +139,102 @@ func registerVideoPlayback(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/video/play", playMCAPVideo)
 }
 
-// openValidatedMCAPReader 校验并打开本地 .mcap 文件及对应 Reader
-func openValidatedMCAPReader(filePath string, topic string) (*os.File, os.FileInfo, *mcap.Reader, error) {
-	if filePath == "" || topic == "" {
-		return nil, nil, nil, errors.New("缺少 MCAP 文件或视频 Topic")
+// openValidatedMCAPReader 校验并打开本地 .mcap 文件及对应 Reader（topic 为空或 auto/left_eye 时自动选左眼）
+func openValidatedMCAPReader(filePath string, topic string) (*os.File, os.FileInfo, *mcap.Reader, string, error) {
+	if filePath == "" {
+		return nil, nil, nil, "", errors.New("缺少 MCAP 文件路径")
 	}
 	if !strings.EqualFold(filepath.Ext(filePath), ".mcap") {
-		return nil, nil, nil, errors.New("仅支持播放 .mcap 文件")
+		return nil, nil, nil, "", errors.New("仅支持播放 .mcap 文件")
 	}
 	info, err := os.Stat(filePath)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, nil, nil, os.ErrNotExist
+		return nil, nil, nil, "", os.ErrNotExist
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("打开 MCAP 文件失败: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("打开 MCAP 文件失败: %w", err)
 	}
 	reader, err := mcap.NewReader(f)
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, nil, fmt.Errorf("读取 MCAP 失败: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("读取 MCAP 失败: %w", err)
 	}
-	return f, info, reader, nil
+	resolvedTopic := strings.TrimSpace(topic)
+	lowerTopic := strings.ToLower(resolvedTopic)
+	if resolvedTopic == "" || lowerTopic == "auto" || lowerTopic == "left_eye" {
+		resolvedTopic, err = resolveLeftEyeTopic(reader)
+		if err != nil {
+			reader.Close()
+			_ = f.Close()
+			return nil, nil, nil, "", err
+		}
+	}
+	return f, info, reader, resolvedTopic, nil
+}
+
+// resolveLeftEyeTopic 仅通过 MCAP Summary Channels 快速定位左眼视频 Topic（零数据块遍历）
+func resolveLeftEyeTopic(reader *mcap.Reader) (string, error) {
+	info, err := reader.Info()
+	if err != nil || info == nil || len(info.Channels) == 0 {
+		return "", errors.New("无法读取 MCAP 通道索引，未找到可播放视频 Topic")
+	}
+	seen := make(map[string]struct{}, len(info.Channels))
+	topics := make([]string, 0, len(info.Channels))
+	for _, ch := range info.Channels {
+		if ch == nil || ch.Topic == "" {
+			continue
+		}
+		lower := strings.ToLower(ch.Topic)
+		if strings.Contains(lower, "image_rect_raw") {
+			continue
+		}
+		isVideoTopic := strings.Contains(lower, "/video") ||
+			strings.Contains(lower, "compressed") ||
+			strings.Contains(lower, "color") ||
+			strings.Contains(lower, "image") ||
+			strings.Contains(lower, "cam_")
+		if !isVideoTopic {
+			continue
+		}
+		if _, ok := seen[ch.Topic]; ok {
+			continue
+		}
+		seen[ch.Topic] = struct{}{}
+		topics = append(topics, ch.Topic)
+	}
+	if len(topics) == 0 {
+		return "", errors.New("MCAP 中未找到可播放的视频 Topic")
+	}
+	sort.Strings(topics)
+
+	// 1. 精确匹配标准头部左眼视频 Topic
+	for _, t := range topics {
+		if strings.EqualFold(t, "/cam_head_f/stereo_color_l/video") {
+			return t, nil
+		}
+	}
+	// 2. 匹配左眼关键词
+	for _, t := range topics {
+		lower := strings.ToLower(t)
+		if strings.Contains(lower, "stereo_color_l") || strings.Contains(lower, "left_color") || strings.Contains(lower, "left_eye") {
+			return t, nil
+		}
+	}
+	// 3. 匹配头部主视频 Topic
+	for _, t := range topics {
+		lower := strings.ToLower(t)
+		if strings.Contains(lower, "/cam_head_f/") && strings.Contains(lower, "/video") {
+			return t, nil
+		}
+	}
+	// 4. 回退任意包含 /video 的 Topic，最后取字典序第一个
+	for _, t := range topics {
+		if strings.Contains(strings.ToLower(t), "/video") {
+			return t, nil
+		}
+	}
+	return topics[0], nil
 }
 
 // probeFirstTopicFrame 读取指定 Topic 的首条可解码视频/图像消息以确定播放方式
@@ -303,7 +379,7 @@ func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	filePath := strings.TrimSpace(r.URL.Query().Get("file"))
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
 
-	f, _, reader, err := openValidatedMCAPReader(filePath, topic)
+	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
 	if err != nil {
 		status := http.StatusBadRequest
 		msg := err.Error()
@@ -317,11 +393,12 @@ func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	defer reader.Close()
 
-	probe, _, err := probeFirstTopicFrame(reader, topic)
+	probe, _, err := probeFirstTopicFrame(reader, resolvedTopic)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, errorResponse{Error: err.Error()})
 		return
 	}
+	probe.Topic = resolvedTopic
 	writeJSON(w, http.StatusOK, probe)
 }
 
@@ -331,7 +408,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	transcode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("transcode")))
 
-	f, info, reader, err := openValidatedMCAPReader(filePath, topic)
+	f, info, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
 	if err != nil {
 		status := http.StatusBadRequest
 		msg := err.Error()
@@ -347,7 +424,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := mp4CacheKey{
 		filePath: filePath, modNano: info.ModTime().UnixNano(),
-		fileSize: info.Size(), topic: topic, transcode: transcode,
+		fileSize: info.Size(), topic: resolvedTopic, transcode: transcode,
 	}
 	if cached, modTime, ok := globalMP4Cache.get(cacheKey); ok {
 		w.Header().Set("Content-Type", "video/mp4")
@@ -356,7 +433,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	probe, samples, err := probeAndCollectVideoSamples(r.Context(), reader, topic)
+	probe, samples, err := probeAndCollectVideoSamples(r.Context(), reader, resolvedTopic)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -366,7 +443,7 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if probe.Mode == "mp4" {
-		serveMCAPAsMP4(w, r, f, info, filePath, topic, probe.Codec, transcode, samples)
+		serveMCAPAsMP4(w, r, f, info, filePath, resolvedTopic, probe.Codec, transcode, samples)
 		return
 	}
 

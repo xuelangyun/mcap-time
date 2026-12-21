@@ -1,24 +1,25 @@
 import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
 import { createUploadLogPanel } from "./upload-log.js";
+import { createUploadQCController } from "./upload-qc.js";
 
 const PUBLIC_ENDPOINT = "oss-cn-beijing.aliyuncs.com";
 const INTERNAL_ENDPOINT = "oss-cn-beijing-internal.aliyuncs.com";
 
 const UPLOAD_STATUS_LABELS = {
-  queued: "排队中",
-  preparing: "校验/授权中",
-  uploading: "上传中",
-  verifying: "云端确认中",
-  completed: "已完成",
+  queued: "等待上传",
+  preparing: "准备上传",
+  uploading: "正在上传",
+  verifying: "正在校验",
+  completed: "已上传",
   paused: "已暂停",
-  error: "失败/重试",
-  cancelled: "已撤销"
+  error: "上传失败",
+  cancelled: "已取消"
 };
 
 /**
  * 创建独立「数据上传」页签控制器（按需延迟加载）。
  */
-export function createUploadController({ state, el, loadDirectory, formatHMS, formatBytes, QC_LABELS }) {
+export function createUploadController({ state, el, loadDirectory, formatHMS, formatBytes, QC_LABELS, playFileLeftEye }) {
   let bound = false;
   let registerMode = false;
   let liveState = null;
@@ -60,6 +61,27 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     maxLines: 300
   });
   let fetchingOssCred = false;
+
+  function isEpisodeReserved(id) {
+    const task = liveTaskMap.get(id);
+    return Boolean(task && ["queued", "preparing", "uploading", "verifying"].includes(task.status));
+  }
+
+  function joinFilePath(dir, fileName) {
+    const cleanDir = String(dir || "").replace(/[\\/]+$/, "");
+    const sep = cleanDir.includes("\\") ? "\\" : "/";
+    return `${cleanDir}${sep}${fileName}`;
+  }
+
+  const qcController = createUploadQCController({
+    el,
+    apiJSON,
+    formatSecHMS,
+    QC_LABELS,
+    getEpisodes: () => liveState?.library?.episodes || [],
+    isEpisodeReserved,
+    onStateUpdated: (snap) => applySnapshot(snap)
+  });
 
   function setOssDialogStatus(msg, isError = false) {
     if (!el.uploadOssConfigStatus) return;
@@ -392,15 +414,51 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       scheduleRender();
     });
 
+    el.uploadOpenQcBtn?.addEventListener("click", () => {
+      qcController.open();
+    });
+
     el.uploadTableContainer.addEventListener("click", async (evt) => {
       const actionBtn = evt.target.closest("[data-up-action]");
       if (!actionBtn) return;
       const action = actionBtn.dataset.upAction;
       const rowID = actionBtn.dataset.upId || "";
       const rowPath = actionBtn.dataset.upPath || "";
+      const rowFile = actionBtn.dataset.upFile || "";
       showError("");
       try {
-        if (action === "enqueue" || action === "retry") {
+        if (action === "play-left") {
+          if (typeof playFileLeftEye === "function") {
+            const fullPath = rowFile ? joinFilePath(rowPath, rowFile) : "";
+            await playFileLeftEye(fullPath, rowID);
+          }
+        } else if (action === "qc-pass" || action === "qc-fail") {
+          const status = action === "qc-pass" ? "pass" : "fail";
+          actionBtn.disabled = true;
+          try {
+            const res = await apiJSON("/api/upload/review", "POST", { id: rowID, status });
+            if (res.state) {
+              applySnapshot(res.state);
+            }
+            const label = status === "pass"
+              ? "已标记合格"
+              : "已标记不合格：整个 UUID 目录已移入 fail_data，不会上传。";
+            showNotice(res.warning ? `${rowID} ${label}（${res.warning}）` : `${rowID} · ${label}`);
+          } finally {
+            actionBtn.disabled = false;
+          }
+        } else if (action === "qc-undo") {
+          actionBtn.disabled = true;
+          try {
+            const res = await apiJSON("/api/upload/review/undo", "POST", { id: rowID });
+            if (res.state) {
+              applySnapshot(res.state);
+            }
+            showNotice(`${rowID} · 已撤销为待质检，目录已恢复。`);
+          } finally {
+            actionBtn.disabled = false;
+          }
+        } else if (action === "enqueue" || action === "retry") {
           const url = action === "retry" ? "/api/upload/retry" : "/api/upload/enqueue";
           const payload = action === "retry" ? { id: rowID } : { ids: [rowID] };
           const res = await apiJSON(url, "POST", payload);
@@ -480,6 +538,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     });
 
     window.addEventListener("beforeunload", () => {
+      qcController.close();
       logPanel.destroy();
       closeEvents();
     });
@@ -1073,8 +1132,23 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     const scanProg = snap.scanProgress;
     const isScanning = Boolean(scanProg?.active);
+    const episodes = Array.isArray(lib.episodes) ? lib.episodes : [];
+    let pendingQcCount = 0;
+    let qcInspectableCount = 0;
+    for (const ep of episodes) {
+      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
+      qcInspectableCount++;
+      if (ep.status === "pending") pendingQcCount++;
+    }
     el.uploadChooseRootBtn.disabled = scanningRoots || isScanning;
     el.uploadRefreshLibBtn.disabled = !hasRoots || scanningRoots || isScanning;
+    if (el.uploadOpenQcBtn) {
+      el.uploadOpenQcBtn.disabled = !hasRoots || isScanning || qcInspectableCount === 0;
+    }
+    if (el.uploadQcPendingBadge) {
+      el.uploadQcPendingBadge.hidden = pendingQcCount <= 0;
+      setText(el.uploadQcPendingBadge, pendingQcCount);
+    }
     el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
     el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
     el.uploadPauseResumeBtn.disabled = !hasRoots && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
@@ -1378,13 +1452,66 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     } else {
       const span = document.createElement("span");
       span.className = "upload-row-sub";
-      span.textContent = ep.status === "pass" ? "待上传" : "-";
+      const automatic = Boolean(liveState?.cloud?.policy?.automaticAcceptance);
+      if (ep.status === "fail") {
+        span.textContent = "不合格 · 不上传";
+      } else if (ep.status === "pass") {
+        span.textContent = "等待上传";
+      } else {
+        span.textContent = automatic ? "等待校验" : "待质检";
+      }
       cStatus.appendChild(span);
     }
 
     const cAct = createTableCell(tr, "操作", "actions-cell upload-col-actions");
     const actGroup = document.createElement("div");
     actGroup.className = "upload-actions-group";
+    const isReserved = Boolean(task && ["queued", "preparing", "uploading", "verifying"].includes(task.status));
+
+    if (!ep.error && ep.fileName) {
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "action-btn";
+      playBtn.dataset.upAction = "play-left";
+      playBtn.dataset.upId = ep.id;
+      playBtn.dataset.upPath = ep.directory;
+      playBtn.dataset.upFile = ep.fileName;
+      playBtn.title = "播放左眼视频";
+      playBtn.textContent = "左眼";
+      actGroup.appendChild(playBtn);
+    }
+
+    if (!ep.uploaded && !ep.error && !isReserved) {
+      if (ep.status !== "pass") {
+        const passBtn = document.createElement("button");
+        passBtn.type = "button";
+        passBtn.className = "action-btn action-btn-pass";
+        passBtn.dataset.upAction = "qc-pass";
+        passBtn.dataset.upId = ep.id;
+        passBtn.textContent = "合格";
+        actGroup.appendChild(passBtn);
+      }
+      if (ep.status !== "fail") {
+        const failBtn = document.createElement("button");
+        failBtn.type = "button";
+        failBtn.className = "action-btn action-btn-fail";
+        failBtn.dataset.upAction = "qc-fail";
+        failBtn.dataset.upId = ep.id;
+        failBtn.textContent = "不合格";
+        actGroup.appendChild(failBtn);
+      }
+      if (ep.status === "pass" || ep.status === "fail") {
+        const undoBtn = document.createElement("button");
+        undoBtn.type = "button";
+        undoBtn.className = "action-btn";
+        undoBtn.dataset.upAction = "qc-undo";
+        undoBtn.dataset.upId = ep.id;
+        undoBtn.title = "撤销此条并重新质检（不合格归档将移回原目录）";
+        undoBtn.textContent = "重新质检";
+        actGroup.appendChild(undoBtn);
+      }
+    }
+
     if (!ep.uploaded && !ep.error && ep.status === "pass") {
       if (task && ["queued", "preparing", "uploading"].includes(task.status)) {
         const cancelBtn = document.createElement("button");
@@ -1580,6 +1707,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   return {
     init,
     openRoot,
-    closeEvents
+    closeEvents,
+    closeQcDialog: () => qcController.close()
   };
 }

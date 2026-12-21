@@ -1969,6 +1969,190 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 	return m.library.MarkAccepted(row.ID)
 }
 
+// ManualReviewRequest 描述单条数据手动质检的请求参数
+type ManualReviewRequest struct {
+	ID        string `json:"id"`                  // 条目两级 ID（task/uuid）
+	Status    string `json:"status"`              // 质检结论：pass 或 fail
+	StartedAt string `json:"startedAt,omitempty"` // 可选：前端开始播放质检时间（ISO8601）
+}
+
+// ManualReviewResult 描述手动质检完成后的响应
+type ManualReviewResult struct {
+	Episode EpisodeRow        `json:"episode"`           // 更新后的条目快照
+	Warning string            `json:"warning,omitempty"` // 可选告警（例如云端同步待重试或未登录仅本地保存）
+	State   LiveStateSnapshot `json:"state"`             // 最新上传域全局快照
+}
+
+// ManualReview 执行单条数据的手动质检（合格/不合格），对齐 exe 本地落盘与云端上报，且在自动验收策略下仍可使用
+func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (ManualReviewResult, error) {
+	id := strings.ReplaceAll(strings.TrimSpace(req.ID), "\\", "/")
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if id == "" {
+		return ManualReviewResult{}, fmt.Errorf("缺少数据条目 ID")
+	}
+	if status != "pass" && status != "fail" {
+		return ManualReviewResult{}, fmt.Errorf("无效的质检结果：%s（仅支持 pass / fail）", req.Status)
+	}
+	if m.isReserved(id) {
+		return ManualReviewResult{}, fmt.Errorf("该条数据已在上传队列中，请先撤销上传后再修改质检结果")
+	}
+	row, err := m.library.Locate(id)
+	if err != nil {
+		return ManualReviewResult{}, err
+	}
+	if row.Uploaded {
+		return ManualReviewResult{}, fmt.Errorf("该条数据已完成上传，不能修改质检结果")
+	}
+
+	recRoot := m.legacyRecoveryRoot()
+	existing, _ := LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
+	session, hasSession := m.cloud.CurrentSessionCopy()
+	tasks, _, defaults := m.cloud.TasksAndDefaults()
+	inferred := InferCollection(row.Task, tasks)
+
+	var matchedTask *CloudTask
+	for i := range tasks {
+		if taskIdent(tasks[i]) == inferred.TaskID && inferred.TaskID != "" {
+			matchedTask = &tasks[i]
+			break
+		}
+	}
+	if matchedTask == nil && !strings.HasPrefix(strings.ToUpper(inferred.TaskQuery), "PRT-") && existing.TaskID != "" {
+		for i := range tasks {
+			if taskIdent(tasks[i]) == existing.TaskID {
+				matchedTask = &tasks[i]
+				break
+			}
+		}
+	}
+
+	envID := existing.EnvID
+	if envID == "" {
+		envID = inferred.EnvironmentID
+	}
+	opID := existing.OperatorID
+	if opID == "" && existing.Collector != nil {
+		opID = existing.Collector.Username
+	}
+	if opID == "" {
+		opID = inferred.OperatorID
+	}
+
+	var timingPtr *RecordingTiming
+	if timing, terr := ReadRecordingTiming(row.File); terr == nil && timing.DurationSeconds > 0 {
+		tc := timing
+		timingPtr = &tc
+	}
+
+	var warning string
+	var savedBundle EpisodeMetadataBundle
+	canWriteFullMeta := hasSession && (status == "fail" || (matchedTask != nil && envID != "" && opID != "" && timingPtr != nil))
+	if canWriteFullMeta {
+		bundle, serr := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+			Store:        m.store,
+			RecoveryRoot: recRoot,
+			Row:          row,
+			Decision:     status,
+			Task:         matchedTask,
+			EnvID:        envID,
+			OperatorID:   opID,
+			User:         session.User,
+			Timing:       timingPtr,
+			Defaults:     defaults,
+			StartedAt:    req.StartedAt,
+		})
+		if serr != nil {
+			return ManualReviewResult{}, serr
+		}
+		savedBundle = bundle
+	} else {
+		// 未登录或元信息不完整时仍允许先完成本地质检落盘，避免阻塞人工审片
+		_ = RestoreEpisodeStatus(row.Directory, status)
+		if !hasSession {
+			warning = "未登录云端账号，已保存本机质检标记；登录后可继续同步与上传。"
+		} else if status == "pass" {
+			warning = "任务或场景元信息不完整，已保存本机合格标记，暂未同步云端质检记录。"
+		}
+	}
+
+	updatedRow, err := m.library.Review(id, status)
+	if err != nil {
+		return ManualReviewResult{}, err
+	}
+
+	// 清除旧的上传失败/暂停提示，避免误导界面
+	if status == "fail" {
+		m.cloud.UpdateUploadState(id, func(st *UploadTaskState) {
+			st.Status = "cancelled"
+			st.Error = ""
+		}, true)
+	}
+
+	if canWriteFullMeta && m.cloud.AssertAllowed() == nil {
+		sub := buildReviewSubmission(updatedRow, savedBundle, status)
+		if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
+			warnMsg := fmt.Sprintf("本机质检已保存，云端记录待重试：%v", syncErr)
+			if warning != "" {
+				warning = warning + "；" + warnMsg
+			} else {
+				warning = warnMsg
+			}
+		}
+	}
+
+	label := "合格"
+	if status == "fail" {
+		label = "不合格（已移入 fail_data）"
+	}
+	m.appendLog(fmt.Sprintf("手动质检：%s -> %s", id, label))
+	m.sse.Notify()
+	return ManualReviewResult{
+		Episode: updatedRow,
+		Warning: warning,
+		State:   m.State(),
+	}, nil
+}
+
+// UndoManualReview 将未上传的条目恢复为待质检状态（若已移入 fail_data 则移回原目录）
+func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReviewResult, error) {
+	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
+	if normID == "" {
+		return ManualReviewResult{}, fmt.Errorf("缺少数据条目 ID")
+	}
+	if m.isReserved(normID) {
+		return ManualReviewResult{}, fmt.Errorf("该条数据已在上传队列中，请先撤销上传后再重置质检")
+	}
+	row, err := m.library.Locate(normID)
+	if err != nil {
+		return ManualReviewResult{}, err
+	}
+	if row.Uploaded {
+		return ManualReviewResult{}, fmt.Errorf("该条数据已完成上传，不能重置质检状态")
+	}
+	updatedRow, err := m.library.ReopenToPending(normID)
+	if err != nil {
+		return ManualReviewResult{}, err
+	}
+	var warning string
+	if m.cloud.AssertAllowed() == nil {
+		sub := ReviewSubmission{
+			EpisodeID: updatedRow.UUID,
+			SourceID:  strings.ReplaceAll(updatedRow.ID, "\\", "/"),
+			Status:    "pending",
+		}
+		if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
+			warning = fmt.Sprintf("本机已重置为待质检，云端同步待重试：%v", syncErr)
+		}
+	}
+	m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
+	m.sse.Notify()
+	return ManualReviewResult{
+		Episode: updatedRow,
+		Warning: warning,
+		State:   m.State(),
+	}, nil
+}
+
 func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (EpisodeMetadataBundle, error) {
 	if err := m.cloud.AssertAllowed(); err != nil {
 		return EpisodeMetadataBundle{}, err

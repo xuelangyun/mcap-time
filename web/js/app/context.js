@@ -225,6 +225,8 @@ export const el = {
   uploadWarnBanner: document.getElementById("uploadWarnBanner"),
   uploadChooseRootBtn: document.getElementById("uploadChooseRootBtn"),
   uploadRefreshLibBtn: document.getElementById("uploadRefreshLibBtn"),
+  uploadOpenQcBtn: document.getElementById("uploadOpenQcBtn"),
+  uploadQcPendingBadge: document.getElementById("uploadQcPendingBadge"),
   uploadCheckOnlyBtn: document.getElementById("uploadCheckOnlyBtn"),
   uploadReconcileBtn: document.getElementById("uploadReconcileBtn"),
   uploadOssConfigDialog: document.getElementById("uploadOssConfigDialog"),
@@ -275,5 +277,16 @@ export const el = {
   upSetConcurrency: document.getElementById("upSetConcurrency"),
   upSetNetWaitMinutes: document.getElementById("upSetNetWaitMinutes"),
   upSetError: document.getElementById("upSetError"),
-  upSetSaveBtn: document.getElementById("upSetSaveBtn")
+  upSetSaveBtn: document.getElementById("upSetSaveBtn"),
+  videoSpeedGroup: document.getElementById("videoSpeedGroup"),
+  uploadQcDialog: document.getElementById("uploadQcDialog"),
+  uploadQcSlotGroup: document.getElementById("uploadQcSlotGroup"),
+  uploadQcSpeedGroup: document.getElementById("uploadQcSpeedGroup"),
+  uploadQcScopeSelect: document.getElementById("uploadQcScopeSelect"),
+  uploadQcTogglePlayBtn: document.getElementById("uploadQcTogglePlayBtn"),
+  uploadQcUndoBtn: document.getElementById("uploadQcUndoBtn"),
+  uploadQcStats: document.getElementById("uploadQcStats"),
+  uploadQcError: document.getElementById("uploadQcError"),
+  uploadQcNotice: document.getElementById("uploadQcNotice"),
+  uploadQcGrid: document.getElementById("uploadQcGrid")
 };

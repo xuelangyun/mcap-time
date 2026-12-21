@@ -5,6 +5,36 @@
 export function createVideoController({ el, showError }) {
   let videoPlayToken = 0;
   let probeRequestController = null;
+  let playbackRate = 1;
+  let speedBound = false;
+
+  function applyPlaybackRate() {
+    if (el.videoPlayer) {
+      el.videoPlayer.defaultPlaybackRate = playbackRate;
+      el.videoPlayer.playbackRate = playbackRate;
+    }
+    if (el.videoSpeedGroup) {
+      for (const btn of el.videoSpeedGroup.querySelectorAll("[data-video-rate]")) {
+        const active = Number(btn.dataset.videoRate) === playbackRate;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      }
+    }
+  }
+
+  function bindSpeedControls() {
+    if (speedBound || !el.videoSpeedGroup) return;
+    speedBound = true;
+    el.videoSpeedGroup.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-video-rate]");
+      if (!btn) return;
+      const rate = Number(btn.dataset.videoRate);
+      if (!Number.isFinite(rate) || rate <= 0) return;
+      playbackRate = rate;
+      applyPlaybackRate();
+    });
+    applyPlaybackRate();
+  }
 
   function isPlayableTopic(topic) {
     return !String(topic || "").toLowerCase().includes("image_rect_raw");
@@ -35,23 +65,18 @@ export function createVideoController({ el, showError }) {
     el.videoPlayer.hidden = true;
   }
 
-  async function playItemTopic(item, topic) {
+  async function playFileTopic(filePath, topic, displayTitle) {
+    bindSpeedControls();
     const token = ++videoPlayToken;
     probeRequestController?.abort();
     probeRequestController = null;
     stopVideoElements();
 
-    const finFiles = Array.isArray(item.finFiles) ? item.finFiles : [];
-    if (finFiles.length === 0) {
-      showError("该目录没有可播放的 FIN.mcap 文件。");
-      return;
-    }
-    const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
-    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName;
     const baseQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
     const controller = new AbortController();
     probeRequestController = controller;
-    el.videoTitle.textContent = `${shortTopicName(topic)} · ${item.name}`;
+    const topicLabel = topic === "auto" || topic === "left_eye" ? "左眼" : shortTopicName(topic);
+    el.videoTitle.textContent = `${topicLabel} · ${displayTitle}`;
     el.videoStatus.textContent = "正在探测 MCAP 视频格式…";
     if (!el.videoDialog.open) {
       el.videoDialog.showModal();
@@ -68,6 +93,12 @@ export function createVideoController({ el, showError }) {
         return;
       }
 
+      const resolvedTopic = data.topic || topic;
+      if (resolvedTopic && resolvedTopic !== topic) {
+        el.videoTitle.textContent = `${shortTopicName(resolvedTopic)} · ${displayTitle}`;
+      }
+      const playQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(resolvedTopic)}`;
+
       if (data.mode === "mp4") {
         const canPlayH265 = Boolean(
           el.videoPlayer.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
@@ -78,8 +109,8 @@ export function createVideoController({ el, showError }) {
 
         const startMP4 = () => {
           const playUrl = useTranscode
-            ? `/api/video/play?${baseQuery}&transcode=h264`
-            : `/api/video/play?${baseQuery}`;
+            ? `/api/video/play?${playQuery}&transcode=h264`
+            : `/api/video/play?${playQuery}`;
           el.videoImage.hidden = true;
           el.videoPlayer.hidden = false;
           el.videoStatus.textContent = useTranscode
@@ -87,11 +118,13 @@ export function createVideoController({ el, showError }) {
             : `正在加载 ${String(data.codec || "MP4").toUpperCase()} 视频…`;
           el.videoPlayer.onloadeddata = () => {
             if (token !== videoPlayToken) return;
-            el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "mp4").toUpperCase()})`;
+            applyPlaybackRate();
+            el.videoStatus.textContent = `正在播放：${resolvedTopic} (${String(data.codec || "mp4").toUpperCase()})`;
           };
           el.videoPlayer.onplaying = () => {
             if (token !== videoPlayToken) return;
-            el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "mp4").toUpperCase()})`;
+            applyPlaybackRate();
+            el.videoStatus.textContent = `正在播放：${resolvedTopic} (${String(data.codec || "mp4").toUpperCase()})`;
           };
           el.videoPlayer.onerror = () => {
             if (token !== videoPlayToken) return;
@@ -106,6 +139,7 @@ export function createVideoController({ el, showError }) {
               : `视频播放失败（schema: ${data.schema || "未知"}, codec: ${data.codec || "未知"}）。`;
           };
           el.videoPlayer.src = playUrl;
+          applyPlaybackRate();
           el.videoPlayer.play().catch(() => {});
         };
 
@@ -118,13 +152,13 @@ export function createVideoController({ el, showError }) {
       el.videoStatus.textContent = "正在读取 MCAP 图像流…";
       el.videoImage.onload = () => {
         if (token !== videoPlayToken) return;
-        el.videoStatus.textContent = `正在播放：${topic} (${String(data.codec || "image").toUpperCase()})`;
+        el.videoStatus.textContent = `正在播放：${resolvedTopic} (${String(data.codec || "image").toUpperCase()})`;
       };
       el.videoImage.onerror = () => {
         if (token !== videoPlayToken) return;
         el.videoStatus.textContent = `图像流读取失败（schema: ${data.schema || "未知"}, encoding: ${data.encoding || "未知"}）。`;
       };
-      el.videoImage.src = `/api/video/play?${baseQuery}`;
+      el.videoImage.src = `/api/video/play?${playQuery}`;
     } catch (err) {
       if (err.name === "AbortError" || token !== videoPlayToken) return;
       el.videoStatus.textContent = err.message || "视频探测请求失败";
@@ -133,6 +167,26 @@ export function createVideoController({ el, showError }) {
         probeRequestController = null;
       }
     }
+  }
+
+  async function playItemTopic(item, topic) {
+    const finFiles = Array.isArray(item.finFiles) ? item.finFiles : [];
+    if (finFiles.length === 0) {
+      showError("该目录没有可播放的 FIN.mcap 文件。");
+      return;
+    }
+    const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
+    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName;
+    await playFileTopic(filePath, topic, item.name);
+  }
+
+  // 直接按完整 MCAP 文件路径自动识别并播放左眼视频（供「数据上传」列表复用）。
+  async function playFileLeftEye(filePath, title) {
+    if (!filePath) {
+      showError("该条数据缺少可播放的 FIN.mcap 文件路径。");
+      return;
+    }
+    await playFileTopic(filePath, "auto", title || filePath);
   }
 
   // 关闭弹窗或安全退出时，使尚未完成的探测/播放回调失效并释放媒体连接。
@@ -147,6 +201,7 @@ export function createVideoController({ el, showError }) {
     isPlayableTopic,
     shortTopicName,
     playItemTopic,
+    playFileLeftEye,
     stopVideoElements,
     cancel
   };

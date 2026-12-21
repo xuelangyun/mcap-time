@@ -399,6 +399,7 @@ async function requestSafeShutdown() {
   } else {
     videoController.cancel();
   }
+  uploadController?.closeQcDialog?.();
   uploadController?.closeEvents?.();
 
   try {
@@ -592,7 +593,8 @@ async function ensureUploadController() {
           loadDirectory,
           formatHMS,
           formatBytes,
-          QC_LABELS
+          QC_LABELS,
+          playFileLeftEye: videoController.playFileLeftEye
         });
         await uploadController.init();
         return uploadController;
