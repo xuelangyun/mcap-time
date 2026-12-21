@@ -16,6 +16,7 @@ import (
 	"mcap-time/internal/fsbrowse"
 	"mcap-time/internal/scanner"
 	"mcap-time/internal/schedule"
+	"mcap-time/internal/selfupdate"
 	"mcap-time/internal/statsdb"
 	"mcap-time/internal/uploader"
 )
@@ -29,8 +30,9 @@ type Config struct {
 	WebFS           fs.FS             // 嵌入的静态资源文件系统
 	Store           *statsdb.Store    // SQLite 统计存储（可为 nil）
 	DBPath          string            // 数据库文件路径展示文本
-	Uploader        *uploader.Manager // 独立数据上传管理器（可为 nil）
-	RequestShutdown func()            // 收到本机安全退出请求时触发
+	Uploader        *uploader.Manager   // 独立数据上传管理器（可为 nil）
+	Updater         *selfupdate.Manager // 独立程序自我更新管理器（可为 nil）
+	RequestShutdown func()              // 收到本机安全退出请求时触发
 }
 
 // configResponse 描述 /api/config 接口返回结构体
@@ -367,6 +369,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	registerVideoPlayback(mux)
 	registerStatsRoutes(mux, cfg.Store)
 	registerUploadRoutes(mux, cfg.Uploader)
+	registerUpdateRoutes(mux, cfg.Updater)
 
 	fileServer := http.FileServer(http.FS(subWeb))
 	mux.Handle("GET /", fileServer)

@@ -3,6 +3,7 @@ import { createScanResultsController } from "./js/scan.js";
 import { createVideoController } from "./js/video.js";
 import { STATUS_LABELS, LEVEL_LABELS, QC_LABELS, OP_SOURCE_LABELS, state, el } from "./js/app/context.js";
 import { createDirectoryBrowser } from "./js/app/directory-browser.js";
+import { createUpdaterController } from "./js/updater.js";
 
 let noticeTimer = null;
 let statsController = null;
@@ -32,6 +33,25 @@ const scanResults = createScanResultsController({
 const directoryBrowser = createDirectoryBrowser({ state, el });
 const loadDirectory = directoryBrowser.loadDirectory;
 
+const updaterController = createUpdaterController({
+  el,
+  formatBytes,
+  getPageBusyReason: () => {
+    if (el.scanBtn?.disabled) return "正在执行目录统计扫描";
+    if (el.uploadQcDialog?.open) return "正在进行手动质检";
+    return "";
+  },
+  onBeforeRestart: () => {
+    if (el.videoDialog?.open) {
+      el.videoDialog.close();
+    } else {
+      videoController.cancel();
+    }
+    uploadController?.closeQcDialog?.();
+    uploadController?.closeEvents?.();
+  }
+});
+
 // 初始化事件与默认配置
 async function init() {
   bindEvents();
@@ -40,6 +60,8 @@ async function init() {
   setupDialogLightDismissFallback(el.scheduleDialog);
   setupDialogLightDismissFallback(el.uploadSettingsDialog);
   setupDialogLightDismissFallback(el.uploadOssConfigDialog);
+  setupDialogLightDismissFallback(el.updateDialog);
+  void updaterController.init();
 
   let shouldRunDefaultScan = false;
   try {

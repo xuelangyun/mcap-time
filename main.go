@@ -17,15 +17,21 @@ import (
 	"time"
 
 	"mcap-time/internal/schedule"
+	"mcap-time/internal/selfupdate"
 	"mcap-time/internal/server"
 	"mcap-time/internal/statsdb"
 	"mcap-time/internal/uploader"
 )
 
+// appVersion 由构建阶段通过 -ldflags "-X main.appVersion=vX.Y.Z" 注入
+var appVersion = "dev"
+
 //go:embed web/*
 var webFS embed.FS
 
 func main() {
+	// 启动时清理上一次 Windows 自我更新遗留的 .old 备份文件
+	selfupdate.CleanupOldBinary()
 	// Linux 图形文件管理器双击启动时，将程序重新启动到独立终端窗口。
 	// 已在终端运行或由终端重新启动的进程不会重复打开终端。
 	if launched, err := launchInTerminalIfNeeded(); err != nil {
@@ -38,6 +44,7 @@ func main() {
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
 	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
+	updateProxy := flag.String("update-proxy", os.Getenv("MCAP_TIME_UPDATE_PROXY"), "GitHub 自我更新优先使用的加速地址前缀（留空使用内置加速列表）")
 	flag.Parse()
 
 	dbPath := resolveDefaultDBPath(*dbFlag)
@@ -126,6 +133,27 @@ func main() {
 	defer uploadMgr.Close()
 
 	shutdownRequested := make(chan struct{}, 1)
+	restartRequested := make(chan struct{}, 1)
+	updateMgr := selfupdate.NewManager(selfupdate.Config{
+		CurrentVersion: appVersion,
+		DefaultProxy:   *updateProxy,
+		IsBusy: func() (bool, string) {
+			st := uploadMgr.State()
+			if st.Summary.ActiveCount > 0 {
+				return true, fmt.Sprintf("当前有 %d 条数据正在上传", st.Summary.ActiveCount)
+			}
+			if st.ScanProgress != nil && st.ScanProgress.Active {
+				return true, "正在扫描上传目录"
+			}
+			return false, ""
+		},
+		OnRestart: func() {
+			select {
+			case restartRequested <- struct{}{}:
+			default:
+			}
+		},
+	})
 	handler, err := server.NewHandler(server.Config{
 		DefaultRoot:    *defaultRoot,
 		DefaultWorkers: *workers,
@@ -133,6 +161,7 @@ func main() {
 		Store:          store,
 		DBPath:         dbPath,
 		Uploader:       uploadMgr,
+		Updater:        updateMgr,
 		RequestShutdown: func() {
 			select {
 			case shutdownRequested <- struct{}{}:
@@ -198,6 +227,21 @@ func main() {
 			_ = srv.Close()
 		}
 		log.Print("MCAP Time 已安全退出")
+	case <-restartRequested:
+		log.Print("自我更新已完成，正在关闭旧服务并启动新版本...")
+		uploadMgr.Cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("重启前关闭 HTTP 服务失败: %v", err)
+			_ = srv.Close()
+		}
+		// 显式释放数据库与上传模块句柄，避免新进程争抢 SQLite 锁
+		uploadMgr.Close()
+		_ = store.Close()
+		if err := selfupdate.RestartExecutable(updateMgr.ExecutablePath(), os.Args[1:]); err != nil {
+			log.Printf("自动拉起新版本失败，请手动重新打开程序: %v", err)
+		}
 	}
 }
 
