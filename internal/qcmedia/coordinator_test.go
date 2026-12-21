@@ -186,3 +186,70 @@ func TestCoordinatorEvictPathCancelsInflightAndClearsCache(t *testing.T) {
 		t.Fatalf("expected unrelated cached MP4 to remain")
 	}
 }
+
+func TestCoordinatorCancelPrefetchStopsPrefetchOnlyAndKeepsForeground(t *testing.T) {
+	coord := NewCoordinator(DefaultConfig())
+
+	// 1. 纯后台预热在途任务，调用 CancelPrefetch 应立即中止
+	prefKey := MP4Key{FilePath: "/data/pref_only.mcap", ModNano: 1, FileSize: 10, Topic: "/cam/video"}
+	prefStarted := make(chan struct{})
+	prefCanceled := make(chan struct{})
+	go func() {
+		_, _, _ = coord.DoMP4Prefetch(context.Background(), prefKey, func(ctx context.Context) ([]byte, time.Time, error) {
+			close(prefStarted)
+			<-ctx.Done()
+			close(prefCanceled)
+			return nil, time.Time{}, ctx.Err()
+		})
+	}()
+	<-prefStarted
+	coord.CancelPrefetch()
+	select {
+	case <-prefCanceled:
+	case <-time.After(time.Second):
+		t.Fatalf("expected prefetch-only DoMP4Prefetch to be canceled by CancelPrefetch")
+	}
+
+	// 2. 预热在途被前台 DoMP4 接入后自动提升，CancelPrefetch 不应中止该任务
+	sharedKey := MP4Key{FilePath: "/data/shared.mcap", ModNano: 2, FileSize: 20, Topic: "/cam/video"}
+	sharedStarted := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	fgRes := make(chan string, 1)
+
+	go func() {
+		_, _, _ = coord.DoMP4Prefetch(context.Background(), sharedKey, func(ctx context.Context) ([]byte, time.Time, error) {
+			close(sharedStarted)
+			select {
+			case <-ctx.Done():
+				return nil, time.Time{}, ctx.Err()
+			case <-releaseBuild:
+				return []byte("PROMOTED_OK"), time.Unix(200, 0), nil
+			}
+		})
+	}()
+	<-sharedStarted
+
+	go func() {
+		data, _, err := coord.DoMP4(context.Background(), sharedKey, func(ctx context.Context) ([]byte, time.Time, error) {
+			return nil, time.Time{}, nil
+		})
+		if err != nil {
+			fgRes <- "ERR:" + err.Error()
+			return
+		}
+		fgRes <- string(data)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	coord.CancelPrefetch()
+	close(releaseBuild)
+
+	select {
+	case got := <-fgRes:
+		if got != "PROMOTED_OK" {
+			t.Fatalf("expected promoted foreground DoMP4 to succeed, got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timeout waiting for promoted foreground DoMP4")
+	}
+}

@@ -140,6 +140,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			return
 		}
 
+		globalQCMedia.CancelPrefetch()
 		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已收到安全退出请求"})
 		cfg.RequestShutdown()
 	})

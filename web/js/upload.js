@@ -538,7 +538,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     logPanel.bind();
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
+      if (!shouldDeferMainRender()) {
         if (liveState && pendingSnapshotRender) {
           pendingSnapshotRender = false;
           scheduleRender();
@@ -548,7 +548,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     });
 
     window.addEventListener("beforeunload", () => {
-      qcController.close();
+      qcController.close({ beacon: true });
       logPanel.destroy();
       closeEvents();
     });

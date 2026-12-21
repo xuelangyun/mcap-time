@@ -53,6 +53,7 @@ export function createUploadQCController({
   let focusedRate = 1;
   let batchPassing = false;
   let undoing = false;
+  let sessionEpoch = 0;
   let slots = [];
   let queue = [];
   let activeIds = new Set();
@@ -196,9 +197,10 @@ export function createUploadQCController({
     updateToolbarUI();
   }
 
-  function destroyAllSlots() {
+  function destroyAllSlots({ beacon = false } = {}) {
+    sessionEpoch++;
     exitFocusSlot({ resumeOthers: false });
-    prefetcher.cancel();
+    prefetcher.cancel({ beacon });
     for (const slot of slots) {
       releaseSlotMedia(slot);
     }
@@ -733,6 +735,7 @@ export function createUploadQCController({
     }
 
     if (action !== "pass" && action !== "fail") return;
+    const myEpoch = sessionEpoch;
     slot.busy = true;
     setSlotButtonsDisabled(slot, true);
     slot.statusBar.textContent = action === "pass" ? "正在保存合格…" : "正在归档不合格…";
@@ -751,6 +754,9 @@ export function createUploadQCController({
       if (res.state) {
         onStateUpdated?.(res.state);
       }
+      if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
+        return;
+      }
       if (action === "pass") {
         sessionStats.pass++;
       } else {
@@ -765,6 +771,9 @@ export function createUploadQCController({
 
       markSlotDecided(slot, action, res.warning || "");
     } catch (err) {
+      if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
+        return;
+      }
       slot.busy = false;
       setSlotButtonsDisabled(slot, false);
       showError(`${ep.id} 质检失败：${err?.message || "未知错误"}`);
@@ -778,18 +787,22 @@ export function createUploadQCController({
 
   async function handleUndo() {
     if (undoing || undoStack.length === 0) return;
+    const myEpoch = sessionEpoch;
     undoing = true;
     const last = undoStack[undoStack.length - 1];
     showError("");
     el.uploadQcUndoBtn.disabled = true;
     try {
       const res = await apiJSON("/api/upload/review/undo", "POST", { id: last.id });
-      undoStack.pop();
-      if (last.status === "pass" && sessionStats.pass > 0) sessionStats.pass--;
-      if (last.status === "fail" && sessionStats.fail > 0) sessionStats.fail--;
       if (res.state) {
         onStateUpdated?.(res.state);
       }
+      if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
+        return;
+      }
+      undoStack.pop();
+      if (last.status === "pass" && sessionStats.pass > 0) sessionStats.pass--;
+      if (last.status === "fail" && sessionStats.fail > 0) sessionStats.fail--;
       showNotice(`已撤销最近一次质检，目录已恢复：${last.id}`);
       skippedIds.delete(last.id);
       const sameBatchSlot = slots.find((s) => s.episode?.id === last.id && s.decision);
@@ -803,10 +816,15 @@ export function createUploadQCController({
         scheduleNextBatchPrefetch();
       }
     } catch (err) {
+      if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
+        return;
+      }
       showError(`撤销失败：${err?.message || "未知错误"}`);
     } finally {
       undoing = false;
-      updateToolbarUI();
+      if (myEpoch === sessionEpoch && el.uploadQcDialog?.open) {
+        updateToolbarUI();
+      }
     }
   }
 
@@ -997,9 +1015,18 @@ export function createUploadQCController({
       destroyAllSlots();
       allPaused = false;
       batchPassing = false;
+      undoing = false;
       showError("");
       showNotice("");
       onDialogClosed?.();
+    });
+
+    window.addEventListener("pagehide", () => {
+      if (el.uploadQcDialog?.open) {
+        close({ beacon: true });
+      } else {
+        prefetcher.cancel({ beacon: true });
+      }
     });
   }
 
@@ -1008,6 +1035,8 @@ export function createUploadQCController({
     showError("");
     showNotice("");
     allPaused = false;
+    batchPassing = false;
+    undoing = false;
     sessionStats = { pass: 0, fail: 0 };
     undoStack = [];
     if (!el.uploadQcDialog.open) {
@@ -1016,11 +1045,10 @@ export function createUploadQCController({
     rebuildGridAndQueue(startEpisodeId);
   }
 
-  function close() {
+  function close({ beacon = false } = {}) {
+    destroyAllSlots({ beacon });
     if (el.uploadQcDialog?.open) {
       el.uploadQcDialog.close();
-    } else {
-      destroyAllSlots();
     }
   }
 

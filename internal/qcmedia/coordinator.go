@@ -82,11 +82,12 @@ type probeEntry struct {
 }
 
 type inflightMP4 struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	data    []byte
-	modTime time.Time
-	err     error
+	done         chan struct{}
+	cancel       context.CancelFunc
+	prefetchOnly bool
+	data         []byte
+	modTime      time.Time
+	err          error
 }
 
 // Coordinator 独立管理同时质检的媒体缓存、单飞去重（Singleflight）与下一批 SSD 后台预热。
@@ -214,13 +215,32 @@ func (c *Coordinator) PutMP4(key MP4Key, data []byte, modTime time.Time) {
 	}
 }
 
-// DoMP4 对同一 MP4Key 执行单飞去重：
+// DoMP4 对同一 MP4Key 执行前台单飞去重：
 // 1. 优先命中内存缓存（零磁盘 I/O）；
-// 2. 浏览器并发 Range 请求或后台预热与前台播放重叠时，仅执行一次 SSD 读取与封装；
+// 2. 浏览器并发 Range 请求或后台预热与前台播放重叠时，仅执行一次 SSD 读取与封装，并自动将预热任务提升为前台保护；
 // 3. 构建过程使用独立超时上下文，避免单个 Range 探测请求中断导致正在生成的 MP4 功亏一篑。
 func (c *Coordinator) DoMP4(
 	ctx context.Context,
 	key MP4Key,
+	buildFn func(context.Context) ([]byte, time.Time, error),
+) ([]byte, time.Time, error) {
+	return c.doMP4(ctx, key, false, buildFn)
+}
+
+// DoMP4Prefetch 与 DoMP4 共享同一单飞表，但标记为纯后台预热：
+// 若期间有前台 DoMP4 接入则自动提升为前台保护；若无前台接入且调用 CancelPrefetch，则立即中止读盘并释放文件句柄。
+func (c *Coordinator) DoMP4Prefetch(
+	ctx context.Context,
+	key MP4Key,
+	buildFn func(context.Context) ([]byte, time.Time, error),
+) ([]byte, time.Time, error) {
+	return c.doMP4(ctx, key, true, buildFn)
+}
+
+func (c *Coordinator) doMP4(
+	ctx context.Context,
+	key MP4Key,
+	prefetchOnly bool,
 	buildFn func(context.Context) ([]byte, time.Time, error),
 ) ([]byte, time.Time, error) {
 	if data, modTime, ok := c.GetMP4(key); ok {
@@ -229,6 +249,9 @@ func (c *Coordinator) DoMP4(
 
 	c.sfMu.Lock()
 	if call, ok := c.sfInflight[key]; ok {
+		if !prefetchOnly {
+			call.prefetchOnly = false
+		}
 		c.sfMu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -240,8 +263,9 @@ func (c *Coordinator) DoMP4(
 
 	buildCtx, cancel := context.WithTimeout(context.Background(), defaultSingleflightTTL)
 	call := &inflightMP4{
-		done:   make(chan struct{}),
-		cancel: cancel,
+		done:         make(chan struct{}),
+		cancel:       cancel,
+		prefetchOnly: prefetchOnly,
 	}
 	c.sfInflight[key] = call
 	c.sfMu.Unlock()
@@ -378,7 +402,7 @@ func (c *Coordinator) Prefetch(items []PrefetchItem, workerFn func(context.Conte
 	}()
 }
 
-// CancelPrefetch 立即取消当前正在排队的后台预热任务（关闭质检弹窗或切换范围时调用）
+// CancelPrefetch 立即取消当前正在排队的后台预热任务及无前台等待的纯预热单飞读盘（关闭质检弹窗、切换范围或退出服务时调用）
 func (c *Coordinator) CancelPrefetch() {
 	c.prefetchMu.Lock()
 	if c.prefetchCancel != nil {
@@ -386,6 +410,14 @@ func (c *Coordinator) CancelPrefetch() {
 		c.prefetchCancel = nil
 	}
 	c.prefetchMu.Unlock()
+
+	c.sfMu.Lock()
+	for _, call := range c.sfInflight {
+		if call.prefetchOnly && call.cancel != nil {
+			call.cancel()
+		}
+	}
+	c.sfMu.Unlock()
 }
 
 func pathMatchesTarget(filePath string, target string) bool {

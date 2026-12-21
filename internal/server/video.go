@@ -713,7 +713,7 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 		Topic:     resolvedTopic,
 		Transcode: "",
 	}
-	_, _, err = globalQCMedia.DoMP4(ctx, rawKey, func(buildCtx context.Context) ([]byte, time.Time, error) {
+	_, _, err = globalQCMedia.DoMP4Prefetch(ctx, rawKey, func(buildCtx context.Context) ([]byte, time.Time, error) {
 		return extractOrTranscodeMP4(buildCtx, item.FilePath, info, resolvedTopic, "")
 	})
 	if err != nil {
@@ -732,7 +732,7 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 		if meta.Codec == "h265" && item.Transcode == "h264" && meta.FFmpegAvailable {
 			h264Key := rawKey
 			h264Key.Transcode = "h264"
-			_, _, _ = globalQCMedia.DoMP4(ctx, h264Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
+			_, _, _ = globalQCMedia.DoMP4Prefetch(ctx, h264Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
 				return extractOrTranscodeMP4(buildCtx, item.FilePath, info, resolvedTopic, "h264")
 			})
 		}
