@@ -283,6 +283,7 @@ export const el = {
   uploadQcSlotGroup: document.getElementById("uploadQcSlotGroup"),
   uploadQcSpeedGroup: document.getElementById("uploadQcSpeedGroup"),
   uploadQcScopeSelect: document.getElementById("uploadQcScopeSelect"),
+  uploadQcTaskSelect: document.getElementById("uploadQcTaskSelect"),
   uploadQcPassRestBtn: document.getElementById("uploadQcPassRestBtn"),
   uploadQcTogglePlayBtn: document.getElementById("uploadQcTogglePlayBtn"),
   uploadQcUndoBtn: document.getElementById("uploadQcUndoBtn"),

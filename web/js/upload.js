@@ -84,6 +84,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     QC_LABELS,
     getEpisodes: () => liveState?.library?.episodes || [],
     isEpisodeReserved,
+    onPatchUpdated: (patch) => applyPatch(patch),
     onStateUpdated: (snap) => applySnapshot(snap),
     onDialogClosed: () => {
       if (pendingSnapshotRender && liveState && !document.hidden) {
@@ -447,7 +448,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           actionBtn.disabled = true;
           try {
             const res = await apiJSON("/api/upload/review", "POST", { id: rowID, status });
-            if (res.state) {
+            if (res.patch) {
+              applyPatch(res.patch);
+            } else if (res.state) {
               applySnapshot(res.state);
             }
             const label = status === "pass"
@@ -461,7 +464,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           actionBtn.disabled = true;
           try {
             const res = await apiJSON("/api/upload/review/undo", "POST", { id: rowID });
-            if (res.state) {
+            if (res.patch) {
+              applyPatch(res.patch);
+            } else if (res.state) {
               applySnapshot(res.state);
             }
             showNotice(`${rowID} · 已撤销为待质检，目录已恢复。`);

@@ -530,6 +530,18 @@ func (l *UploadLibrary) VisitEpisodes(fn func(ep EpisodeRow)) {
 	}
 }
 
+// TimingForRow 优先复用内存与 SQLite 缓存读取条目采集时间，避免手动质检提交时重复打开 .mcap 文件
+func (l *UploadLibrary) TimingForRow(row EpisodeRow) (RecordingTiming, error) {
+	if row.File == "" {
+		return RecordingTiming{}, fmt.Errorf("缺少 MCAP 文件路径")
+	}
+	info, err := os.Stat(row.File)
+	if err != nil {
+		return RecordingTiming{}, err
+	}
+	return l.cachedTiming(row.UUID, row.File, info)
+}
+
 func (l *UploadLibrary) cachedTiming(episodeUUID, filePath string, info os.FileInfo) (RecordingTiming, error) {
 	id := fileIdentityString(info)
 	l.mu.Lock()

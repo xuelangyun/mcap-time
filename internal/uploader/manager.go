@@ -1978,9 +1978,10 @@ type ManualReviewRequest struct {
 
 // ManualReviewResult 描述手动质检完成后的响应
 type ManualReviewResult struct {
-	Episode EpisodeRow        `json:"episode"`           // 更新后的条目快照
-	Warning string            `json:"warning,omitempty"` // 可选告警（例如云端同步待重试或未登录仅本地保存）
-	State   LiveStateSnapshot `json:"state"`             // 最新上传域全局快照
+	Episode EpisodeRow         `json:"episode"`           // 更新后的条目快照
+	Warning string             `json:"warning,omitempty"` // 可选告警（例如云端同步待重试或未登录仅本地保存）
+	Patch   *LivePatchSnapshot `json:"patch,omitempty"`   // 轻量增量补丁（单条状态与最新汇总）
+	State   *LiveStateSnapshot `json:"state,omitempty"`   // 兼容旧调用方（默认省略，避免回传整表全量快照）
 }
 
 // EpisodeDirectory 查询指定条目当前所在的本机目录路径（用于不合格归档前释放媒体句柄与缓存）
@@ -2052,7 +2053,7 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 
 	var timingPtr *RecordingTiming
-	if timing, terr := ReadRecordingTiming(row.File); terr == nil && timing.DurationSeconds > 0 {
+	if timing, terr := m.library.TimingForRow(row); terr == nil && timing.DurationSeconds > 0 {
 		tc := timing
 		timingPtr = &tc
 	}
@@ -2114,15 +2115,21 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 
 	label := "合格"
+	var taskIDs []string
 	if status == "fail" {
 		label = "不合格（已移入 fail_data）"
+		taskIDs = []string{id}
 	}
 	m.appendLog(fmt.Sprintf("手动质检：%s -> %s", id, label))
-	m.sse.Notify()
+	m.sse.NotifyEpisodePatch(id)
+	if len(taskIDs) > 0 {
+		m.sse.NotifyTaskPatch(id)
+	}
+	patch, _ := m.capturePatchForSSE([]string{id}, taskIDs)
 	return ManualReviewResult{
 		Episode: updatedRow,
 		Warning: warning,
-		State:   m.State(),
+		Patch:   &patch,
 	}, nil
 }
 
@@ -2158,11 +2165,12 @@ func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReview
 		}
 	}
 	m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
-	m.sse.Notify()
+	m.sse.NotifyEpisodePatch(normID)
+	patch, _ := m.capturePatchForSSE([]string{normID}, nil)
 	return ManualReviewResult{
 		Episode: updatedRow,
 		Warning: warning,
-		State:   m.State(),
+		Patch:   &patch,
 	}, nil
 }
 

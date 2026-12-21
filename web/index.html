@@ -715,7 +715,7 @@
           <h2 id="uploadQcTitle">批量质检</h2>
           <span id="uploadQcStats" class="qc-stats tabular" aria-live="polite">本轮已检 0（合格 0 / 不合格 0）· 队列剩余 0</span>
         </div>
-        <span class="qc-shortcut-hint">Enter 其余全合格 · 1-4 不合格 · Z 撤销 · 空格 暂停 · ←/→ 3秒 · 双击放大</span>
+        <span class="qc-shortcut-hint">Enter 其余全合格 · 1-4 不合格 · Z 撤销 · R 重播 · 空格 暂停 · ←/→ 3秒 · 双击放大</span>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭手动质检工作台">关闭</button>
         </form>
@@ -749,6 +749,9 @@
           <select id="uploadQcScopeSelect" class="qc-scope-select" aria-label="质检数据范围">
             <option value="pending">仅待质检</option>
             <option value="unuploaded">全部未上传（含复检）</option>
+          </select>
+          <select id="uploadQcTaskSelect" class="qc-scope-select" aria-label="按任务目录筛选" hidden>
+            <option value="">全部任务</option>
           </select>
         </div>
 

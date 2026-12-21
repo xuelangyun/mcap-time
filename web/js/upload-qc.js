@@ -9,7 +9,14 @@ const STORAGE_SLOTS_KEY = "mcap-time:qc-slots";
 const STORAGE_RATE_KEY = "mcap-time:qc-rate";
 const VALID_SLOTS = [2, 3, 4];
 const VALID_RATES = [1, 1.5, 2, 3, 4, 6, 8];
+const BATCH_ENTER_COOLDOWN_MS = 500;
 const RE_EPISODE_TS = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?(?:$|_)/;
+
+function extractTaskName(ep) {
+  const id = String(ep?.id || "");
+  const slash = id.indexOf("/");
+  return slash > 0 ? id.slice(0, slash) : "";
+}
 
 function extractFolderTimestampKey(ep) {
   const id = String(ep?.id || "");
@@ -59,6 +66,7 @@ export function createUploadQCController({
   QC_LABELS,
   getEpisodes,
   isEpisodeReserved,
+  onPatchUpdated,
   onStateUpdated,
   onDialogClosed
 }) {
@@ -66,6 +74,7 @@ export function createUploadQCController({
   let slotCount = readStoredNumber(STORAGE_SLOTS_KEY, VALID_SLOTS, 2);
   let playbackRate = readStoredNumber(STORAGE_RATE_KEY, VALID_RATES, 2);
   let scopeMode = "pending"; // pending | unuploaded
+  let taskFilter = "";
   let allPaused = false;
   let focusedSlotIndex = -1;
   let focusedRate = 1;
@@ -73,6 +82,7 @@ export function createUploadQCController({
   let undoing = false;
   let prefetchActive = false;
   let sessionEpoch = 0;
+  let batchLoadedAt = 0;
   let slots = [];
   let queue = [];
   let activeIds = new Set();
@@ -125,11 +135,46 @@ export function createUploadQCController({
     }
   }
 
+  function syncTaskFilterOptions(episodes) {
+    if (!el.uploadQcTaskSelect) return;
+    const taskSet = new Set();
+    for (const ep of episodes || []) {
+      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
+      const task = extractTaskName(ep);
+      if (task) taskSet.add(task);
+    }
+    const tasks = Array.from(taskSet).sort((a, b) => a.localeCompare(b));
+    if (tasks.length <= 1) {
+      taskFilter = "";
+      el.uploadQcTaskSelect.hidden = true;
+      el.uploadQcTaskSelect.value = "";
+      return;
+    }
+    if (taskFilter && !taskSet.has(taskFilter)) {
+      taskFilter = "";
+    }
+    const frag = document.createDocumentFragment();
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = `全部任务 (${tasks.length})`;
+    frag.appendChild(allOpt);
+    for (const task of tasks) {
+      const opt = document.createElement("option");
+      opt.value = task;
+      opt.textContent = task;
+      frag.appendChild(opt);
+    }
+    el.uploadQcTaskSelect.replaceChildren(frag);
+    el.uploadQcTaskSelect.value = taskFilter;
+    el.uploadQcTaskSelect.hidden = false;
+  }
+
   function filterCandidates(episodes) {
     return (episodes || [])
       .filter((ep) => {
         if (!ep || ep.uploaded || ep.error || !ep.fileName) return false;
         if (isEpisodeReserved?.(ep.id)) return false;
+        if (taskFilter && extractTaskName(ep) !== taskFilter) return false;
         if (scopeMode === "pending") {
           return ep.status === "pending";
         }
@@ -143,6 +188,7 @@ export function createUploadQCController({
     slot.token++;
     slot.probeController?.abort();
     slot.probeController = null;
+    slot.mediaReady = false;
     slot.loopCompleted = false;
     slot.lastVideoTime = 0;
     slot.codecLabel = "";
@@ -266,8 +312,11 @@ export function createUploadQCController({
     if (el.uploadQcScopeSelect) {
       el.uploadQcScopeSelect.value = scopeMode;
     }
+    if (el.uploadQcTaskSelect && !el.uploadQcTaskSelect.hidden) {
+      el.uploadQcTaskSelect.value = taskFilter;
+    }
     const activeRemaining = slots.filter((s) => s.episode && !s.decision).length;
-    const readyRemaining = slots.filter((s) => s.episode && !s.decision && !s.busy).length;
+    const readyRemaining = slots.filter((s) => s.episode && !s.decision && !s.busy && s.mediaReady).length;
     if (el.uploadQcPassRestBtn) {
       el.uploadQcPassRestBtn.disabled = batchPassing || undoing || readyRemaining === 0;
       el.uploadQcPassRestBtn.textContent = readyRemaining > 0
@@ -415,6 +464,7 @@ export function createUploadQCController({
       episode: null,
       startedAt: "",
       probeController: null,
+      mediaReady: false,
       loopCompleted: false,
       lastVideoTime: 0,
       codecLabel: "",
@@ -542,16 +592,22 @@ export function createUploadQCController({
 
           slot.videoEl.onloadeddata = () => {
             if (token !== slot.token) return;
+            slot.mediaReady = true;
             const rateNow = effectiveRateForSlot(slot);
             slot.videoEl.defaultPlaybackRate = rateNow;
             slot.videoEl.playbackRate = rateNow;
             slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
+            updateToolbarUI();
             if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
               slot.videoEl.play().catch(() => {});
             }
           };
           slot.videoEl.onplaying = () => {
             if (token !== slot.token) return;
+            if (!slot.mediaReady) {
+              slot.mediaReady = true;
+              updateToolbarUI();
+            }
             const rateNow = effectiveRateForSlot(slot);
             slot.videoEl.playbackRate = rateNow;
             slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
@@ -605,7 +661,9 @@ export function createUploadQCController({
       slot.statusBar.textContent = `加载图像流 (${String(data.codec || "MJPEG").toUpperCase()})…`;
       slot.imgEl.onload = () => {
         if (token !== slot.token) return;
+        slot.mediaReady = true;
         slot.statusBar.textContent = `左眼 · ${String(data.codec || "MJPEG").toUpperCase()}（图像流不支持倍速）`;
+        updateToolbarUI();
       };
       slot.imgEl.onerror = () => {
         if (token !== slot.token) return;
@@ -654,6 +712,7 @@ export function createUploadQCController({
 
   function loadNextBatch() {
     exitFocusSlot({ resumeOthers: false });
+    batchLoadedAt = Date.now();
     let loaded = 0;
     for (const slot of slots) {
       const nextEp = popNextEpisode();
@@ -718,7 +777,16 @@ export function createUploadQCController({
   function rebuildGridAndQueue(startEpisodeId = "") {
     destroyAllSlots();
     skippedIds.clear();
-    const candidates = filterCandidates(getEpisodes());
+    batchLoadedAt = Date.now();
+    const allEpisodes = getEpisodes();
+    if (startEpisodeId && taskFilter) {
+      const targetEp = (allEpisodes || []).find((ep) => ep?.id === startEpisodeId);
+      if (targetEp && extractTaskName(targetEp) !== taskFilter) {
+        taskFilter = "";
+      }
+    }
+    syncTaskFilterOptions(allEpisodes);
+    const candidates = filterCandidates(allEpisodes);
     queue = candidates.map((ep) => ep.id);
 
     if (startEpisodeId) {
@@ -821,7 +889,9 @@ export function createUploadQCController({
         status: action,
         startedAt: slot.startedAt || undefined
       });
-      if (res.state) {
+      if (res.patch) {
+        onPatchUpdated?.(res.patch);
+      } else if (res.state) {
         onStateUpdated?.(res.state);
       }
       if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
@@ -878,7 +948,9 @@ export function createUploadQCController({
     updateToolbarUI();
     try {
       const res = await apiJSON("/api/upload/review/undo", "POST", { id: last.id });
-      if (res.state) {
+      if (res.patch) {
+        onPatchUpdated?.(res.patch);
+      } else if (res.state) {
         onStateUpdated?.(res.state);
       }
       if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
@@ -912,9 +984,12 @@ export function createUploadQCController({
     }
   }
 
-  async function handlePassRemaining() {
+  async function handlePassRemaining({ fromKeyboard = false } = {}) {
     if (batchPassing || undoing) return;
-    const targets = slots.filter((s) => s.episode && !s.decision && !s.busy);
+    if (fromKeyboard && Date.now() - batchLoadedAt < BATCH_ENTER_COOLDOWN_MS) {
+      return;
+    }
+    const targets = slots.filter((s) => s.episode && !s.decision && !s.busy && s.mediaReady);
     if (targets.length === 0) return;
     batchPassing = true;
     updateToolbarUI();
@@ -923,6 +998,22 @@ export function createUploadQCController({
     } finally {
       batchPassing = false;
       updateToolbarUI();
+    }
+  }
+
+  function restartVideos() {
+    for (const slot of slots) {
+      if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
+      if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
+      try {
+        slot.videoEl.currentTime = 0;
+        if (!allPaused) {
+          slot.videoEl.playbackRate = effectiveRateForSlot(slot);
+          slot.videoEl.play().catch(() => {});
+        }
+      } catch (_) {
+        // 忽略尚未就绪的媒体 seek 异常
+      }
     }
   }
 
@@ -997,6 +1088,11 @@ export function createUploadQCController({
       rebuildGridAndQueue();
     });
 
+    el.uploadQcTaskSelect?.addEventListener("change", () => {
+      taskFilter = el.uploadQcTaskSelect.value || "";
+      rebuildGridAndQueue();
+    });
+
     el.uploadQcPassRestBtn?.addEventListener("click", () => {
       void handlePassRemaining();
     });
@@ -1056,10 +1152,18 @@ export function createUploadQCController({
       if (evt.key === "Enter") {
         evt.preventDefault();
         if (focusedSlotIndex >= 0) {
-          void handleSlotAction(focusedSlotIndex, "pass");
+          const target = slots[focusedSlotIndex];
+          if (target?.mediaReady) {
+            void handleSlotAction(focusedSlotIndex, "pass");
+          }
         } else {
-          void handlePassRemaining();
+          void handlePassRemaining({ fromKeyboard: true });
         }
+        return;
+      }
+      if (evt.key === "r" || evt.key === "R") {
+        evt.preventDefault();
+        restartVideos();
         return;
       }
       if (evt.key === " " || evt.code === "Space") {
