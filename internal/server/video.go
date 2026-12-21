@@ -666,16 +666,19 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 	if err != nil {
 		return err
 	}
-	// 若已探测且对应 MP4 已在缓存中，则直接跳过，零磁盘读取
-	if meta, ok := globalQCMedia.GetProbe(qcmedia.ProbeKey{
+	autoProbeKey := qcmedia.ProbeKey{
 		FilePath:     item.FilePath,
 		ModNano:      info.ModTime().UnixNano(),
 		FileSize:     info.Size(),
 		RequestTopic: "auto",
-	}); ok && meta.Topic != "" {
+	}
+
+	resolvedTopic := ""
+	if meta, ok := globalQCMedia.GetProbe(autoProbeKey); ok && meta.Topic != "" {
 		if meta.Mode != "mp4" {
 			return nil
 		}
+		resolvedTopic = meta.Topic
 		targetTranscode := ""
 		if meta.Codec == "h265" && item.Transcode == "h264" && meta.FFmpegAvailable {
 			targetTranscode = "h264"
@@ -684,49 +687,57 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 			FilePath:  item.FilePath,
 			ModNano:   info.ModTime().UnixNano(),
 			FileSize:  info.Size(),
-			Topic:     meta.Topic,
+			Topic:     resolvedTopic,
 			Transcode: targetTranscode,
 		}); hit {
 			return nil
 		}
 	}
 
-	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(item.FilePath, "auto")
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	defer reader.Close()
-
-	probe, samples, err := probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
-	if err != nil {
-		return err
-	}
-	probe.Topic = resolvedTopic
-	cacheProbeMeta(item.FilePath, info, "auto", probe)
-	if probe.Mode != "mp4" {
-		return nil
+	// 仅读取 MCAP 尾部 Summary 快速定位左眼 Topic（零数据块遍历），随后立即进入 DoMP4 单飞读取
+	if resolvedTopic == "" {
+		f, _, reader, topic, openErr := openValidatedMCAPReader(item.FilePath, "auto")
+		if openErr != nil {
+			return openErr
+		}
+		resolvedTopic = topic
+		reader.Close()
+		_ = f.Close()
 	}
 
-	targetTranscode := ""
-	if probe.Codec == "h265" && item.Transcode == "h264" && probe.FFmpegAvailable {
-		targetTranscode = "h264"
-	}
-	mp4Key := qcmedia.MP4Key{
+	// 将完整的 MCAP 数据块读取与封装放入 DoMP4 单飞中，避免预热与前台切批并发重复读盘
+	rawKey := qcmedia.MP4Key{
 		FilePath:  item.FilePath,
 		ModNano:   info.ModTime().UnixNano(),
 		FileSize:  info.Size(),
 		Topic:     resolvedTopic,
-		Transcode: targetTranscode,
+		Transcode: "",
 	}
-	_, _, err = globalQCMedia.DoMP4(ctx, mp4Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
-		built, buildErr := finalizeMP4FromSamples(buildCtx, mp4Key, info.ModTime(), probe.Codec, targetTranscode, samples)
-		if buildErr != nil {
-			return nil, time.Time{}, buildErr
-		}
-		return built, info.ModTime(), nil
+	_, _, err = globalQCMedia.DoMP4(ctx, rawKey, func(buildCtx context.Context) ([]byte, time.Time, error) {
+		return extractOrTranscodeMP4(buildCtx, item.FilePath, info, resolvedTopic, "")
 	})
-	return err
+	if err != nil {
+		if errors.Is(err, errNotMP4Stream) {
+			return nil
+		}
+		return err
+	}
+
+	// 同步写入 auto 键的探测缓存，确保前台 /api/video/probe?topic=auto 零磁盘命中
+	exactProbeKey := autoProbeKey
+	exactProbeKey.RequestTopic = resolvedTopic
+	if meta, ok := globalQCMedia.GetProbe(exactProbeKey); ok {
+		globalQCMedia.PutProbe(autoProbeKey, meta)
+		// 若浏览器不支持 H.265 且本机有 ffmpeg，复用已缓存的原始 MP4 零读盘预热 H.264 转码版本
+		if meta.Codec == "h265" && item.Transcode == "h264" && meta.FFmpegAvailable {
+			h264Key := rawKey
+			h264Key.Transcode = "h264"
+			_, _, _ = globalQCMedia.DoMP4(ctx, h264Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
+				return extractOrTranscodeMP4(buildCtx, item.FilePath, info, resolvedTopic, "h264")
+			})
+		}
+	}
+	return nil
 }
 
 // streamMJPEG 以 multipart/x-mixed-replace 格式按采集间隔推送图像帧

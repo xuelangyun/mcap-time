@@ -659,6 +659,7 @@ export function createUploadQCController({
 
   function adjustSlotCount(nextCount) {
     if (!VALID_SLOTS.includes(nextCount) || nextCount === slotCount) return;
+    exitFocusSlot({ resumeOthers: false });
     slotCount = nextCount;
     writeStoredNumber(STORAGE_SLOTS_KEY, slotCount);
     if (!el.uploadQcDialog?.open) {
@@ -881,10 +882,22 @@ export function createUploadQCController({
       if (evt.target.closest("button")) return;
       const stage = evt.target.closest(".qc-stage");
       if (!stage) return;
+      evt.preventDefault();
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
       const card = stage.closest(".qc-card");
       const idx = Number(card?.dataset.slotIndex);
       if (Number.isInteger(idx)) {
         toggleFocusSlot(idx);
+      }
+    });
+
+    // Chromium 下按 Esc 会触发 dialog 的 cancel 事件，放大态时先退出单路放大而非直接关闭弹窗
+    el.uploadQcDialog?.addEventListener("cancel", (evt) => {
+      if (focusedSlotIndex >= 0) {
+        evt.preventDefault();
+        exitFocusSlot({ resumeOthers: true });
       }
     });
 
@@ -901,7 +914,11 @@ export function createUploadQCController({
       }
       if (evt.key === "Enter") {
         evt.preventDefault();
-        void handlePassRemaining();
+        if (focusedSlotIndex >= 0) {
+          void handleSlotAction(focusedSlotIndex, "pass");
+        } else {
+          void handlePassRemaining();
+        }
         return;
       }
       if (evt.key === " " || evt.code === "Space") {
