@@ -3702,16 +3702,32 @@ dialog.qc-dialog::backdrop {
 
 .qc-grid[data-slots="2"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
 }
 
 .qc-grid[data-slots="3"] {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
 }
 
 .qc-grid[data-slots="4"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(2, minmax(0, 1fr));
   align-content: stretch;
+}
+
+.qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-card,
+.qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-card {
+  min-height: 0;
+}
+
+.qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-stage,
+.qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage {
+  flex: 1 1 auto;
+  min-height: 200px;
+  aspect-ratio: auto;
 }
 
 .qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-card {
@@ -3830,6 +3846,10 @@ dialog.qc-dialog::backdrop {
   white-space: nowrap;
 }
 
+.qc-card.is-looped:not(.is-decided) .qc-card-status {
+  color: var(--ok, #16a34a);
+}
+
 .qc-card-actions {
   display: grid;
   grid-template-columns: 1fr 1fr auto;
@@ -3861,6 +3881,11 @@ dialog.qc-dialog::backdrop {
 @media (max-width: 1120px) {
   .qc-grid[data-slots="3"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+
+  .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage {
+    min-height: 140px;
   }
 }
 
@@ -3873,6 +3898,8 @@ dialog.qc-dialog::backdrop {
     align-content: start;
   }
 
+  .qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-stage,
+  .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage,
   .qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-stage {
     flex: none;
     aspect-ratio: 16 / 9;

@@ -9,6 +9,24 @@ const STORAGE_SLOTS_KEY = "mcap-time:qc-slots";
 const STORAGE_RATE_KEY = "mcap-time:qc-rate";
 const VALID_SLOTS = [2, 3, 4];
 const VALID_RATES = [1, 1.5, 2, 3, 4, 6, 8];
+const RE_EPISODE_TS = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?(?:$|_)/;
+
+function extractFolderTimestampKey(ep) {
+  const id = String(ep?.id || "");
+  const folder = id.includes("/") ? id.slice(id.lastIndexOf("/") + 1) : id;
+  const m = RE_EPISODE_TS.exec(folder);
+  if (!m) return "";
+  return `${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}${m[6]}${m[7] || "000"}`;
+}
+
+function compareEpisodesByTimeAsc(a, b) {
+  const ta = extractFolderTimestampKey(a);
+  const tb = extractFolderTimestampKey(b);
+  if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
+  if (ta && !tb) return -1;
+  if (!ta && tb) return 1;
+  return String(a?.id || "").localeCompare(String(b?.id || ""));
+}
 
 function joinFilePath(dir, fileName) {
   const cleanDir = String(dir || "").replace(/[\\/]+$/, "");
@@ -108,14 +126,16 @@ export function createUploadQCController({
   }
 
   function filterCandidates(episodes) {
-    return (episodes || []).filter((ep) => {
-      if (!ep || ep.uploaded || ep.error || !ep.fileName) return false;
-      if (isEpisodeReserved?.(ep.id)) return false;
-      if (scopeMode === "pending") {
-        return ep.status === "pending";
-      }
-      return true;
-    });
+    return (episodes || [])
+      .filter((ep) => {
+        if (!ep || ep.uploaded || ep.error || !ep.fileName) return false;
+        if (isEpisodeReserved?.(ep.id)) return false;
+        if (scopeMode === "pending") {
+          return ep.status === "pending";
+        }
+        return true;
+      })
+      .sort(compareEpisodesByTimeAsc);
   }
 
   function releaseSlotMedia(slot) {
@@ -123,9 +143,14 @@ export function createUploadQCController({
     slot.token++;
     slot.probeController?.abort();
     slot.probeController = null;
+    slot.loopCompleted = false;
+    slot.lastVideoTime = 0;
+    slot.codecLabel = "";
+    slot.card?.classList.remove("is-looped");
     if (slot.videoEl) {
       slot.videoEl.onloadeddata = null;
       slot.videoEl.onplaying = null;
+      slot.videoEl.ontimeupdate = null;
       slot.videoEl.onerror = null;
       slot.videoEl.pause();
       slot.videoEl.removeAttribute("src");
@@ -144,10 +169,16 @@ export function createUploadQCController({
     return focusedSlotIndex === slot.index ? focusedRate : playbackRate;
   }
 
+  function formatPlayingStatus(slot, rateOverride = null) {
+    const rateNow = rateOverride ?? effectiveRateForSlot(slot);
+    const base = `左眼 · ${slot.codecLabel || "MP4"} · ${rateNow}x`;
+    return slot.loopCompleted ? `${base} · 已看1轮` : base;
+  }
+
   function syncSlotRateLabel(slot, rate) {
     if (!slot?.statusBar) return;
-    if (/\d+(?:\.\d+)?x$/.test(slot.statusBar.textContent)) {
-      slot.statusBar.textContent = slot.statusBar.textContent.replace(/\d+(?:\.\d+)?x$/, `${rate}x`);
+    if (/^左眼 · /.test(slot.statusBar.textContent)) {
+      slot.statusBar.textContent = formatPlayingStatus(slot, rate);
     }
   }
 
@@ -384,6 +415,9 @@ export function createUploadQCController({
       episode: null,
       startedAt: "",
       probeController: null,
+      loopCompleted: false,
+      lastVideoTime: 0,
+      codecLabel: "",
       card,
       idEl,
       durEl,
@@ -498,16 +532,20 @@ export function createUploadQCController({
           const targetRate = effectiveRateForSlot(slot);
           slot.videoEl.defaultPlaybackRate = targetRate;
           slot.videoEl.playbackRate = targetRate;
+          slot.codecLabel = String(data.codec || "MP4").toUpperCase();
+          slot.loopCompleted = false;
+          slot.lastVideoTime = 0;
+          slot.card?.classList.remove("is-looped");
           slot.statusBar.textContent = useTranscode
             ? `左眼转码中 (${resolvedTopic})…`
-            : `加载左眼 (${String(data.codec || "MP4").toUpperCase()})…`;
+            : `加载左眼 (${slot.codecLabel})…`;
 
           slot.videoEl.onloadeddata = () => {
             if (token !== slot.token) return;
             const rateNow = effectiveRateForSlot(slot);
             slot.videoEl.defaultPlaybackRate = rateNow;
             slot.videoEl.playbackRate = rateNow;
-            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${rateNow}x`;
+            slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
             if (!allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index)) {
               slot.videoEl.play().catch(() => {});
             }
@@ -516,7 +554,24 @@ export function createUploadQCController({
             if (token !== slot.token) return;
             const rateNow = effectiveRateForSlot(slot);
             slot.videoEl.playbackRate = rateNow;
-            slot.statusBar.textContent = `左眼 · ${String(data.codec || "MP4").toUpperCase()} · ${rateNow}x`;
+            slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
+          };
+          slot.videoEl.ontimeupdate = () => {
+            if (token !== slot.token || slot.loopCompleted) return;
+            const dur = slot.videoEl.duration;
+            const cur = slot.videoEl.currentTime || 0;
+            if (!Number.isFinite(dur) || dur <= 0) return;
+            const wrapped = slot.lastVideoTime > dur * 0.65 && cur < slot.lastVideoTime - Math.max(0.5, dur * 0.25);
+            const nearEnd = cur >= dur - Math.min(0.6, dur * 0.08);
+            slot.lastVideoTime = cur;
+            if (wrapped || nearEnd) {
+              slot.loopCompleted = true;
+              slot.videoEl.ontimeupdate = null;
+              slot.card?.classList.add("is-looped");
+              if (!slot.decision) {
+                slot.statusBar.textContent = formatPlayingStatus(slot);
+              }
+            }
           };
           slot.videoEl.onerror = () => {
             if (token !== slot.token) return;
