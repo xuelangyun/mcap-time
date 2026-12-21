@@ -712,9 +712,10 @@
     <div class="qc-dialog-shell">
       <div class="qc-dialog-header">
         <div class="qc-title-group">
-          <h2 id="uploadQcTitle">手动质检（多条数据同时质检）</h2>
+          <h2 id="uploadQcTitle">批量质检</h2>
           <span id="uploadQcStats" class="qc-stats tabular" aria-live="polite">本轮已检 0（合格 0 / 不合格 0）· 队列剩余 0</span>
         </div>
+        <span class="qc-shortcut-hint">Enter 其余全合格 · 1-4 不合格 · 空格 暂停 · ←/→ 3秒 · 双击放大</span>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭手动质检工作台">关闭</button>
         </form>
@@ -722,7 +723,7 @@
 
       <div class="qc-toolbar">
         <div class="qc-control-group">
-          <span class="qc-control-label">同时质检</span>
+          <span class="qc-control-label">同时</span>
           <div id="uploadQcSlotGroup" class="qc-segmented" role="group" aria-label="同时质检数据条数">
             <button type="button" class="chip-btn is-active" data-qc-slots="2" aria-pressed="true">2 条</button>
             <button type="button" class="chip-btn" data-qc-slots="3" aria-pressed="false">3 条</button>
@@ -752,13 +753,14 @@
         </div>
 
         <div class="qc-toolbar-actions">
+          <button type="button" id="uploadQcPassRestBtn" class="btn btn-primary btn-sm" title="快捷键 Enter：将本批尚未判定的条目全部标为合格并切下一批" disabled>其余全合格</button>
           <button type="button" id="uploadQcTogglePlayBtn" class="btn btn-secondary btn-sm">全部暂停</button>
           <button type="button" id="uploadQcUndoBtn" class="btn btn-secondary btn-sm" disabled>撤销上一条</button>
         </div>
       </div>
 
-      <p class="error-banner qc-banner" id="uploadQcError" role="alert" hidden></p>
-      <p class="status-notice qc-banner" id="uploadQcNotice" aria-live="polite" hidden></p>
+      <p class="error-banner qc-banner qc-toast" id="uploadQcError" role="alert" hidden></p>
+      <p class="status-notice qc-banner qc-toast" id="uploadQcNotice" aria-live="polite" hidden></p>
 
       <div id="uploadQcGrid" class="qc-grid" data-slots="2" role="region" aria-label="多条数据左眼质检播放列表"></div>
     </div>

@@ -73,6 +73,10 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     return `${cleanDir}${sep}${fileName}`;
   }
 
+  function shouldDeferMainRender() {
+    return document.hidden || Boolean(el.uploadQcDialog?.open);
+  }
+
   const qcController = createUploadQCController({
     el,
     apiJSON,
@@ -80,7 +84,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     QC_LABELS,
     getEpisodes: () => liveState?.library?.episodes || [],
     isEpisodeReserved,
-    onStateUpdated: (snap) => applySnapshot(snap)
+    onStateUpdated: (snap) => applySnapshot(snap),
+    onDialogClosed: () => {
+      if (pendingSnapshotRender && liveState && !document.hidden) {
+        pendingSnapshotRender = false;
+        scheduleRender();
+      }
+    }
   });
 
   function setOssDialogStatus(msg, isError = false) {
@@ -680,7 +690,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
 
     syncActiveBadge(snap.summary);
-    if (document.hidden) {
+    if (shouldDeferMainRender()) {
       pendingSnapshotRender = true;
       return;
     }
@@ -704,7 +714,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
 
     syncActiveBadge(liveState.summary);
-    if (document.hidden) {
+    if (shouldDeferMainRender()) {
       pendingSnapshotRender = true;
       return;
     }
@@ -754,7 +764,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     syncActiveBadge(liveState.summary);
 
-    if (document.hidden) {
+    if (shouldDeferMainRender()) {
       pendingSnapshotRender = true;
       return;
     }

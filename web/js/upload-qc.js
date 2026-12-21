@@ -41,13 +41,16 @@ export function createUploadQCController({
   QC_LABELS,
   getEpisodes,
   isEpisodeReserved,
-  onStateUpdated
+  onStateUpdated,
+  onDialogClosed
 }) {
   let bound = false;
   let slotCount = readStoredNumber(STORAGE_SLOTS_KEY, VALID_SLOTS, 2);
   let playbackRate = readStoredNumber(STORAGE_RATE_KEY, VALID_RATES, 2);
   let scopeMode = "pending"; // pending | unuploaded
   let allPaused = false;
+  let focusedSlotIndex = -1;
+  let batchPassing = false;
   let slots = [];
   let queue = [];
   let activeIds = new Set();
@@ -133,7 +136,49 @@ export function createUploadQCController({
     }
   }
 
+  function exitFocusSlot({ resumeOthers = true } = {}) {
+    if (focusedSlotIndex < 0) return;
+    focusedSlotIndex = -1;
+    el.uploadQcGrid?.classList.remove("is-focus-mode");
+    for (const slot of slots) {
+      slot.card?.classList.remove("is-focused");
+      if (slot.videoEl && !slot.videoEl.hidden && !slot.decision) {
+        slot.videoEl.defaultPlaybackRate = playbackRate;
+        slot.videoEl.playbackRate = playbackRate;
+        if (resumeOthers && !allPaused) {
+          slot.videoEl.play().catch(() => {});
+        }
+      }
+    }
+  }
+
+  function toggleFocusSlot(index) {
+    const target = slots[index];
+    if (!target || !target.episode || target.decision) return;
+    if (focusedSlotIndex === index) {
+      exitFocusSlot({ resumeOthers: true });
+      return;
+    }
+    focusedSlotIndex = index;
+    el.uploadQcGrid?.classList.add("is-focus-mode");
+    for (const slot of slots) {
+      const isTarget = slot.index === index;
+      slot.card?.classList.toggle("is-focused", isTarget);
+      if (!slot.videoEl || slot.videoEl.hidden) continue;
+      if (isTarget) {
+        slot.videoEl.defaultPlaybackRate = 1;
+        slot.videoEl.playbackRate = 1;
+        if (!allPaused) {
+          slot.videoEl.play().catch(() => {});
+        }
+      } else {
+        slot.videoEl.pause();
+      }
+    }
+  }
+
   function destroyAllSlots() {
+    exitFocusSlot({ resumeOthers: false });
     prefetcher.cancel();
     for (const slot of slots) {
       releaseSlotMedia(slot);
@@ -161,6 +206,14 @@ export function createUploadQCController({
     if (el.uploadQcScopeSelect) {
       el.uploadQcScopeSelect.value = scopeMode;
     }
+    const activeRemaining = slots.filter((s) => s.episode && !s.decision).length;
+    const readyRemaining = slots.filter((s) => s.episode && !s.decision && !s.busy).length;
+    if (el.uploadQcPassRestBtn) {
+      el.uploadQcPassRestBtn.disabled = batchPassing || readyRemaining === 0;
+      el.uploadQcPassRestBtn.textContent = readyRemaining > 0
+        ? `其余全合格 (${readyRemaining})`
+        : "其余全合格";
+    }
     if (el.uploadQcTogglePlayBtn) {
       el.uploadQcTogglePlayBtn.textContent = allPaused ? "全部播放" : "全部暂停";
     }
@@ -172,9 +225,8 @@ export function createUploadQCController({
     }
     if (el.uploadQcStats) {
       const done = sessionStats.pass + sessionStats.fail;
-      const activeRemaining = slots.filter((s) => s.episode && !s.decision).length;
       const remain = queue.length + activeRemaining;
-      el.uploadQcStats.textContent = `本轮已检 ${done}（合格 ${sessionStats.pass} / 不合格 ${sessionStats.fail}）· 本批待判 ${activeRemaining} · 队列剩余 ${remain}`;
+      el.uploadQcStats.textContent = `已检 ${done}（合格 ${sessionStats.pass} / 不合格 ${sessionStats.fail}）· 本批待判 ${activeRemaining} · 剩余 ${remain}`;
     }
     if (el.uploadQcGrid) {
       el.uploadQcGrid.dataset.slots = String(slotCount);
@@ -513,6 +565,7 @@ export function createUploadQCController({
   }
 
   function loadNextBatch() {
+    exitFocusSlot({ resumeOthers: false });
     let loaded = 0;
     for (const slot of slots) {
       const nextEp = popNextEpisode();
@@ -538,6 +591,9 @@ export function createUploadQCController({
 
   function markSlotDecided(slot, decision, noticeDetail = "") {
     if (!slot) return;
+    if (focusedSlotIndex === slot.index) {
+      exitFocusSlot({ resumeOthers: true });
+    }
     if (slot.episode) {
       activeIds.delete(slot.episode.id);
     }
@@ -679,8 +735,6 @@ export function createUploadQCController({
 
       if (res.warning) {
         showNotice(`${ep.id} · ${action === "pass" ? "已标记合格" : "已标记不合格（已移入 fail_data）"}（${res.warning}）`);
-      } else {
-        showNotice(`${ep.id} · ${action === "pass" ? "已标记合格" : "已标记不合格：整个 UUID 目录已移入 fail_data，不会上传。"}`);
       }
 
       markSlotDecided(slot, action, res.warning || "");
@@ -727,6 +781,49 @@ export function createUploadQCController({
     }
   }
 
+  async function handlePassRemaining() {
+    if (batchPassing) return;
+    const targets = slots.filter((s) => s.episode && !s.decision && !s.busy);
+    if (targets.length === 0) return;
+    batchPassing = true;
+    updateToolbarUI();
+    try {
+      await Promise.allSettled(targets.map((s) => handleSlotAction(s.index, "pass")));
+    } finally {
+      batchPassing = false;
+      updateToolbarUI();
+    }
+  }
+
+  function toggleAllPlayPause() {
+    allPaused = !allPaused;
+    for (const slot of slots) {
+      if (!slot.videoEl || slot.videoEl.hidden) continue;
+      if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
+      if (allPaused) {
+        slot.videoEl.pause();
+      } else {
+        slot.videoEl.playbackRate = focusedSlotIndex === slot.index ? 1 : playbackRate;
+        slot.videoEl.play().catch(() => {});
+      }
+    }
+    updateToolbarUI();
+  }
+
+  function seekAllVideos(deltaSeconds) {
+    for (const slot of slots) {
+      if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
+      if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
+      const dur = Number.isFinite(slot.videoEl.duration) ? slot.videoEl.duration : 0;
+      const next = Math.max(0, Math.min(dur > 0 ? dur : Infinity, (slot.videoEl.currentTime || 0) + deltaSeconds));
+      try {
+        slot.videoEl.currentTime = next;
+      } catch (_) {
+        // 忽略尚未就绪的媒体 seek 异常
+      }
+    }
+  }
+
   function bindEvents() {
     if (bound) return;
     bound = true;
@@ -758,18 +855,12 @@ export function createUploadQCController({
       rebuildGridAndQueue();
     });
 
+    el.uploadQcPassRestBtn?.addEventListener("click", () => {
+      void handlePassRemaining();
+    });
+
     el.uploadQcTogglePlayBtn?.addEventListener("click", () => {
-      allPaused = !allPaused;
-      for (const slot of slots) {
-        if (!slot.videoEl || slot.videoEl.hidden) continue;
-        if (allPaused) {
-          slot.videoEl.pause();
-        } else {
-          slot.videoEl.playbackRate = playbackRate;
-          slot.videoEl.play().catch(() => {});
-        }
-      }
-      updateToolbarUI();
+      toggleAllPlayPause();
     });
 
     el.uploadQcUndoBtn?.addEventListener("click", () => {
@@ -786,11 +877,70 @@ export function createUploadQCController({
       }
     });
 
+    el.uploadQcGrid?.addEventListener("dblclick", (evt) => {
+      if (evt.target.closest("button")) return;
+      const stage = evt.target.closest(".qc-stage");
+      if (!stage) return;
+      const card = stage.closest(".qc-card");
+      const idx = Number(card?.dataset.slotIndex);
+      if (Number.isInteger(idx)) {
+        toggleFocusSlot(idx);
+      }
+    });
+
+    el.uploadQcDialog?.addEventListener("keydown", (evt) => {
+      if (!el.uploadQcDialog.open) return;
+      if (evt.ctrlKey || evt.metaKey || evt.altKey) return;
+      const tag = evt.target?.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+
+      if (evt.key === "Escape" && focusedSlotIndex >= 0) {
+        evt.preventDefault();
+        exitFocusSlot({ resumeOthers: true });
+        return;
+      }
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        void handlePassRemaining();
+        return;
+      }
+      if (evt.key === " " || evt.code === "Space") {
+        evt.preventDefault();
+        toggleAllPlayPause();
+        return;
+      }
+      if (evt.key === "ArrowLeft") {
+        evt.preventDefault();
+        seekAllVideos(-3);
+        return;
+      }
+      if (evt.key === "ArrowRight") {
+        evt.preventDefault();
+        seekAllVideos(3);
+        return;
+      }
+      if (evt.key === "z" || evt.key === "Z") {
+        evt.preventDefault();
+        void handleUndo();
+        return;
+      }
+      const digitMatch = /^Digit([1-4])$/.exec(evt.code || "");
+      if (digitMatch) {
+        const idx = Number(digitMatch[1]) - 1;
+        if (idx >= 0 && idx < slots.length) {
+          evt.preventDefault();
+          void handleSlotAction(idx, evt.shiftKey ? "pass" : "fail");
+        }
+      }
+    });
+
     el.uploadQcDialog?.addEventListener("close", () => {
       destroyAllSlots();
       allPaused = false;
+      batchPassing = false;
       showError("");
       showNotice("");
+      onDialogClosed?.();
     });
   }
 
