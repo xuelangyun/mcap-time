@@ -356,6 +356,11 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
+		if strings.EqualFold(strings.TrimSpace(req.Status), "fail") {
+			if epDir := mgr.EpisodeDirectory(req.ID); epDir != "" {
+				globalQCMedia.EvictPath(r.Context(), epDir)
+			}
+		}
 		res, err := mgr.ManualReview(r.Context(), req)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})

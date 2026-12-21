@@ -667,6 +667,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
   function applySnapshot(snap) {
     if (!snap) return;
+    // 并发质检/刷新返回乱序快照时，拒绝版本号倒退的过期状态覆盖（服务端重启/日志重置除外）
+    const curVer = Number(liveState?.library?.version || 0);
+    const nextVer = Number(snap.library?.version || 0);
+    if (!snap.logsReset && curVer > 0 && nextVer > 0 && nextVer < curVer) {
+      return;
+    }
     const reusedEpisodes = Boolean(snap.library?.episodesOmitted && liveState?.library?.episodes);
     if (reusedEpisodes) {
       snap.library.episodes = liveState.library.episodes;

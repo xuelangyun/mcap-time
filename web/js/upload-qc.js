@@ -50,6 +50,7 @@ export function createUploadQCController({
   let scopeMode = "pending"; // pending | unuploaded
   let allPaused = false;
   let focusedSlotIndex = -1;
+  let focusedRate = 1;
   let batchPassing = false;
   let undoing = false;
   let slots = [];
@@ -138,7 +139,7 @@ export function createUploadQCController({
   }
 
   function effectiveRateForSlot(slot) {
-    return focusedSlotIndex === slot.index ? 1 : playbackRate;
+    return focusedSlotIndex === slot.index ? focusedRate : playbackRate;
   }
 
   function syncSlotRateLabel(slot, rate) {
@@ -151,6 +152,7 @@ export function createUploadQCController({
   function exitFocusSlot({ resumeOthers = true } = {}) {
     if (focusedSlotIndex < 0) return;
     focusedSlotIndex = -1;
+    focusedRate = 1;
     el.uploadQcGrid?.classList.remove("is-focus-mode");
     for (const slot of slots) {
       slot.card?.classList.remove("is-focused");
@@ -163,6 +165,7 @@ export function createUploadQCController({
         }
       }
     }
+    updateToolbarUI();
   }
 
   function toggleFocusSlot(index) {
@@ -173,15 +176,16 @@ export function createUploadQCController({
       return;
     }
     focusedSlotIndex = index;
+    focusedRate = 1;
     el.uploadQcGrid?.classList.add("is-focus-mode");
     for (const slot of slots) {
       const isTarget = slot.index === index;
       slot.card?.classList.toggle("is-focused", isTarget);
       if (!slot.videoEl || slot.videoEl.hidden) continue;
       if (isTarget) {
-        slot.videoEl.defaultPlaybackRate = 1;
-        slot.videoEl.playbackRate = 1;
-        syncSlotRateLabel(slot, 1);
+        slot.videoEl.defaultPlaybackRate = focusedRate;
+        slot.videoEl.playbackRate = focusedRate;
+        syncSlotRateLabel(slot, focusedRate);
         if (!allPaused) {
           slot.videoEl.play().catch(() => {});
         }
@@ -189,6 +193,7 @@ export function createUploadQCController({
         slot.videoEl.pause();
       }
     }
+    updateToolbarUI();
   }
 
   function destroyAllSlots() {
@@ -211,8 +216,9 @@ export function createUploadQCController({
       }
     }
     if (el.uploadQcSpeedGroup) {
+      const activeRate = focusedSlotIndex >= 0 ? focusedRate : playbackRate;
       for (const btn of el.uploadQcSpeedGroup.querySelectorAll("[data-qc-rate]")) {
-        const active = Number(btn.dataset.qcRate) === playbackRate;
+        const active = Number(btn.dataset.qcRate) === activeRate;
         btn.classList.toggle("is-active", active);
         btn.setAttribute("aria-pressed", String(active));
       }
@@ -591,7 +597,9 @@ export function createUploadQCController({
     }
     if (loaded === 0) {
       prefetcher.cancel();
-      showNotice("当前目录中没有其他待质检数据。");
+      showNotice(skippedIds.size > 0
+        ? `其余 ${skippedIds.size} 条已跳过（关闭重开或切换队列范围可复查）。`
+        : "当前目录中没有其他待质检数据。");
     } else {
       scheduleNextBatchPrefetch();
     }
@@ -824,7 +832,7 @@ export function createUploadQCController({
       if (allPaused) {
         slot.videoEl.pause();
       } else {
-        slot.videoEl.playbackRate = focusedSlotIndex === slot.index ? 1 : playbackRate;
+        slot.videoEl.playbackRate = effectiveRateForSlot(slot);
         slot.videoEl.play().catch(() => {});
       }
     }
@@ -860,13 +868,24 @@ export function createUploadQCController({
       if (!btn) return;
       const rate = Number(btn.dataset.qcRate);
       if (!VALID_RATES.includes(rate)) return;
+      if (focusedSlotIndex >= 0) {
+        focusedRate = rate;
+        const target = slots[focusedSlotIndex];
+        if (target?.videoEl && !target.videoEl.hidden) {
+          target.videoEl.defaultPlaybackRate = focusedRate;
+          target.videoEl.playbackRate = focusedRate;
+          syncSlotRateLabel(target, focusedRate);
+        }
+        updateToolbarUI();
+        return;
+      }
       playbackRate = rate;
       writeStoredNumber(STORAGE_RATE_KEY, playbackRate);
       applyPlaybackRateToAll();
       updateToolbarUI();
       for (const slot of slots) {
         if (slot.episode && slot.videoEl && !slot.videoEl.hidden) {
-          slot.statusBar.textContent = slot.statusBar.textContent.replace(/\d+(?:\.\d+)?x$/, `${playbackRate}x`);
+          syncSlotRateLabel(slot, playbackRate);
         }
       }
     });

@@ -3,6 +3,9 @@ package qcmedia
 import (
 	"container/list"
 	"context"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -80,6 +83,7 @@ type probeEntry struct {
 
 type inflightMP4 struct {
 	done    chan struct{}
+	cancel  context.CancelFunc
 	data    []byte
 	modTime time.Time
 	err     error
@@ -234,12 +238,15 @@ func (c *Coordinator) DoMP4(
 		}
 	}
 
-	call := &inflightMP4{done: make(chan struct{})}
+	buildCtx, cancel := context.WithTimeout(context.Background(), defaultSingleflightTTL)
+	call := &inflightMP4{
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
 	c.sfInflight[key] = call
 	c.sfMu.Unlock()
 
 	go func() {
-		buildCtx, cancel := context.WithTimeout(context.Background(), defaultSingleflightTTL)
 		defer cancel()
 
 		data, modTime, err := buildFn(buildCtx)
@@ -379,4 +386,80 @@ func (c *Coordinator) CancelPrefetch() {
 		c.prefetchCancel = nil
 	}
 	c.prefetchMu.Unlock()
+}
+
+func pathMatchesTarget(filePath string, target string) bool {
+	if filePath == "" || target == "" {
+		return false
+	}
+	cleanFile := filepath.Clean(filePath)
+	cleanTarget := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		cleanFile = strings.ToLower(cleanFile)
+		cleanTarget = strings.ToLower(cleanTarget)
+	}
+	if cleanFile == cleanTarget {
+		return true
+	}
+	prefix := cleanTarget
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(cleanFile, prefix)
+}
+
+// EvictPath 取消并等待指定文件或目录下正在进行的 DoMP4 释放文件句柄，同时清理对应内存缓存。
+// 主要用于在 Windows 下将不合格条目移入 fail_data 前释放可能被预热或播放占用的 .mcap 句柄。
+func (c *Coordinator) EvictPath(ctx context.Context, targetPath string) {
+	target := strings.TrimSpace(targetPath)
+	if target == "" {
+		return
+	}
+
+	var waitChans []chan struct{}
+	c.sfMu.Lock()
+	for key, call := range c.sfInflight {
+		if pathMatchesTarget(key.FilePath, target) {
+			if call.cancel != nil {
+				call.cancel()
+			}
+			waitChans = append(waitChans, call.done)
+		}
+	}
+	c.sfMu.Unlock()
+
+	for _, ch := range waitChans {
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ch:
+			}
+		} else {
+			<-ch
+		}
+	}
+
+	c.mp4Mu.Lock()
+	for key, elem := range c.mp4Items {
+		if pathMatchesTarget(key.FilePath, target) {
+			entry := elem.Value.(*mp4Entry)
+			c.mp4List.Remove(elem)
+			delete(c.mp4Items, key)
+			c.mp4Bytes -= int64(len(entry.data))
+		}
+	}
+	if c.mp4Bytes < 0 {
+		c.mp4Bytes = 0
+	}
+	c.mp4Mu.Unlock()
+
+	c.probeMu.Lock()
+	for key, elem := range c.probeItems {
+		if pathMatchesTarget(key.FilePath, target) {
+			c.probeList.Remove(elem)
+			delete(c.probeItems, key)
+		}
+	}
+	c.probeMu.Unlock()
 }

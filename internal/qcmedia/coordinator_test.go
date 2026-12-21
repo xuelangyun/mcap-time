@@ -141,3 +141,48 @@ func TestCoordinatorPrefetchForegroundPriorityAndCancel(t *testing.T) {
 	}
 	coord.CancelPrefetch()
 }
+
+func TestCoordinatorEvictPathCancelsInflightAndClearsCache(t *testing.T) {
+	coord := NewCoordinator(DefaultConfig())
+	dir := "/data/taskA/ep01"
+	file := "/data/taskA/ep01/demo_FIN.mcap"
+	otherFile := "/data/taskA/ep02/other_FIN.mcap"
+
+	pKey := ProbeKey{FilePath: file, ModNano: 1, FileSize: 10, RequestTopic: "auto"}
+	coord.PutProbe(pKey, ProbeMeta{Mode: "mp4", Topic: "/cam/video"})
+	otherKey := MP4Key{FilePath: otherFile, ModNano: 1, FileSize: 10, Topic: "/cam/video"}
+	coord.PutMP4(otherKey, []byte("KEEP"), time.Unix(100, 0))
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	errCh := make(chan error, 1)
+	key := MP4Key{FilePath: file, ModNano: 1, FileSize: 10, Topic: "/cam/video"}
+
+	go func() {
+		_, _, err := coord.DoMP4(context.Background(), key, func(ctx context.Context) ([]byte, time.Time, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return nil, time.Time{}, ctx.Err()
+		})
+		errCh <- err
+	}()
+
+	<-started
+	coord.EvictPath(context.Background(), dir)
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatalf("expected in-flight DoMP4 to be canceled by EvictPath")
+	}
+	if err := <-errCh; err == nil {
+		t.Fatalf("expected DoMP4 to return cancellation error")
+	}
+	if _, ok := coord.GetProbe(pKey); ok {
+		t.Fatalf("expected probe cache under evicted dir to be cleared")
+	}
+	if _, _, ok := coord.GetMP4(otherKey); !ok {
+		t.Fatalf("expected unrelated cached MP4 to remain")
+	}
+}

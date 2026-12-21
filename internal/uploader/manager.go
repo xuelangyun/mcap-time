@@ -1983,6 +1983,19 @@ type ManualReviewResult struct {
 	State   LiveStateSnapshot `json:"state"`             // 最新上传域全局快照
 }
 
+// EpisodeDirectory 查询指定条目当前所在的本机目录路径（用于不合格归档前释放媒体句柄与缓存）
+func (m *Manager) EpisodeDirectory(id string) string {
+	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
+	if normID == "" {
+		return ""
+	}
+	row, err := m.library.Locate(normID)
+	if err != nil {
+		return ""
+	}
+	return row.Directory
+}
+
 // ManualReview 执行单条数据的手动质检（合格/不合格），对齐 exe 本地落盘与云端上报，且在自动验收策略下仍可使用
 func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (ManualReviewResult, error) {
 	id := strings.ReplaceAll(strings.TrimSpace(req.ID), "\\", "/")
