@@ -2,9 +2,9 @@ package server
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -16,18 +16,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/foxglove/mcap/go/mcap"
+
+	"mcap-time/internal/qcmedia"
 )
 
 const (
-	maxVideoFrameBytes    = 32 << 20  // 单帧图像最大允许字节数（32 MiB）
-	maxProtobufRecurseDep = 4         // Protobuf 嵌套消息最大递归深度
-	mp4CacheMaxEntries    = 8         // 内存中最多缓存的 MP4 条目数（支持 4 路并行质检缓存）
-	mp4CacheMaxTotalBytes = 256 << 20 // 内存 MP4 缓存总字节上限（256 MiB）
+	maxVideoFrameBytes    = 32 << 20 // 单帧图像最大允许字节数（32 MiB）
+	maxProtobufRecurseDep = 4        // Protobuf 嵌套消息最大递归深度
+	mcapReadAheadBytes    = 256 << 10
 )
 
 var (
@@ -53,109 +53,58 @@ type videoProbeResponse struct {
 	FFmpegAvailable bool   `json:"ffmpegAvailable"` // 本机是否存在可用的 ffmpeg 转码工具
 }
 
-// mp4CacheKey 唯一标识单个 MCAP Topic 的封装 MP4 缓存项
-type mp4CacheKey struct {
-	filePath  string // MCAP 文件绝对路径
-	modNano   int64  // 文件修改时间（纳秒）
-	fileSize  int64  // 文件大小（字节）
-	topic     string // 视频 Topic 名称
-	transcode string // 可选转码目标（空或 h264）
+var (
+	globalQCMedia   = qcmedia.NewCoordinator(qcmedia.DefaultConfig())
+	errNotMP4Stream = errors.New("not mp4 stream")
+)
+
+type qcPrefetchRequest struct {
+	Files     []string `json:"files"`
+	Transcode string   `json:"transcode"`
 }
 
-// mp4CacheEntry 保存缓存中的 MP4 字节与最近访问链表节点
-type mp4CacheEntry struct {
-	key     mp4CacheKey // 缓存键
-	data    []byte      // 完整 MP4 字节
-	modTime time.Time   // 源文件修改时间
-}
-
-// mp4LRUCache 维护固定条目数与总字节上限的 MP4 内存缓存
-type mp4LRUCache struct {
-	mu       sync.Mutex
-	ll       *list.List
-	items    map[mp4CacheKey]*list.Element
-	curBytes int64
-}
-
-// newMP4LRUCache 创建 MP4 LRU 缓存实例
-func newMP4LRUCache() *mp4LRUCache {
-	return &mp4LRUCache{
-		ll:    list.New(),
-		items: make(map[mp4CacheKey]*list.Element, mp4CacheMaxEntries),
-	}
-}
-
-// get 从缓存查询命中项并提升至队首
-func (c *mp4LRUCache) get(key mp4CacheKey) ([]byte, time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.items[key]; ok {
-		c.ll.MoveToFront(elem)
-		entry := elem.Value.(*mp4CacheEntry)
-		return entry.data, entry.modTime, true
-	}
-	return nil, time.Time{}, false
-}
-
-// put 写入 MP4 缓存并按条目数与内存上限淘汰最久未用项
-func (c *mp4LRUCache) put(key mp4CacheKey, data []byte, modTime time.Time) {
-	if int64(len(data)) > mp4CacheMaxTotalBytes {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if elem, ok := c.items[key]; ok {
-		c.ll.MoveToFront(elem)
-		entry := elem.Value.(*mp4CacheEntry)
-		c.curBytes -= int64(len(entry.data))
-		entry.data = data
-		entry.modTime = modTime
-		c.curBytes += int64(len(data))
-	} else {
-		entry := &mp4CacheEntry{key: key, data: data, modTime: modTime}
-		elem := c.ll.PushFront(entry)
-		c.items[key] = elem
-		c.curBytes += int64(len(data))
-	}
-
-	for c.ll.Len() > mp4CacheMaxEntries || c.curBytes > mp4CacheMaxTotalBytes {
-		tail := c.ll.Back()
-		if tail == nil {
-			break
-		}
-		c.ll.Remove(tail)
-		entry := tail.Value.(*mp4CacheEntry)
-		delete(c.items, entry.key)
-		c.curBytes -= int64(len(entry.data))
-	}
-}
-
-var globalMP4Cache = newMP4LRUCache()
-
-// registerVideoPlayback 注册 MCAP 视频探测与播放路由
+// registerVideoPlayback 注册 MCAP 视频探测、播放与独立的同时质检预热路由
 func registerVideoPlayback(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/video/probe", probeMCAPVideo)
 	mux.HandleFunc("GET /api/video/play", playMCAPVideo)
+	mux.HandleFunc("POST /api/qc/prefetch", prefetchQCMedia)
+	mux.HandleFunc("POST /api/qc/prefetch/cancel", cancelQCPrefetch)
 }
 
-// openValidatedMCAPReader 校验并打开本地 .mcap 文件及对应 Reader（topic 为空或 auto/left_eye 时自动选左眼）
-func openValidatedMCAPReader(filePath string, topic string) (*os.File, os.FileInfo, *mcap.Reader, string, error) {
+func statValidatedMCAP(filePath string) (os.FileInfo, error) {
 	if filePath == "" {
-		return nil, nil, nil, "", errors.New("缺少 MCAP 文件路径")
+		return nil, errors.New("缺少 MCAP 文件路径")
 	}
 	if !strings.EqualFold(filepath.Ext(filePath), ".mcap") {
-		return nil, nil, nil, "", errors.New("仅支持播放 .mcap 文件")
+		return nil, errors.New("仅支持播放 .mcap 文件")
 	}
 	info, err := os.Stat(filePath)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, nil, nil, "", os.ErrNotExist
+		return nil, os.ErrNotExist
+	}
+	return info, nil
+}
+
+func normalizeProbeTopicKey(topic string) string {
+	trimmed := strings.TrimSpace(topic)
+	lower := strings.ToLower(trimmed)
+	if trimmed == "" || lower == "auto" || lower == "left_eye" {
+		return "auto"
+	}
+	return trimmed
+}
+
+// openValidatedMCAPReader 校验并打开本地 .mcap 文件及带 256 KiB 预读缓冲的 Reader（topic 为空或 auto/left_eye 时自动选左眼）
+func openValidatedMCAPReader(filePath string, topic string) (*os.File, os.FileInfo, *mcap.Reader, string, error) {
+	info, err := statValidatedMCAP(filePath)
+	if err != nil {
+		return nil, nil, nil, "", err
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("打开 MCAP 文件失败: %w", err)
 	}
-	reader, err := mcap.NewReader(f)
+	reader, err := mcap.NewReader(qcmedia.NewBufferedReadSeeker(f, mcapReadAheadBytes))
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, nil, "", fmt.Errorf("读取 MCAP 失败: %w", err)
@@ -374,10 +323,44 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 	return probe, samples, nil
 }
 
-// probeMCAPVideo 探测指定 MCAP 文件内 Topic 的视频编码和推荐播放模式
+// probeMCAPVideo 探测指定 MCAP 文件内 Topic 的视频编码和推荐播放模式（命中预热/探测缓存时零磁盘读取）
 func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	filePath := strings.TrimSpace(r.URL.Query().Get("file"))
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
+
+	info, err := statValidatedMCAP(filePath)
+	if err != nil {
+		status := http.StatusBadRequest
+		msg := err.Error()
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+			msg = "MCAP 文件不存在或不可访问"
+		}
+		writeJSON(w, status, errorResponse{Error: msg})
+		return
+	}
+
+	reqTopicKey := normalizeProbeTopicKey(topic)
+	probeKey := qcmedia.ProbeKey{
+		FilePath:     filePath,
+		ModNano:      info.ModTime().UnixNano(),
+		FileSize:     info.Size(),
+		RequestTopic: reqTopicKey,
+	}
+	if meta, ok := globalQCMedia.GetProbe(probeKey); ok {
+		writeJSON(w, http.StatusOK, videoProbeResponse{
+			Mode:            meta.Mode,
+			Topic:           meta.Topic,
+			Schema:          meta.Schema,
+			Encoding:        meta.Encoding,
+			Codec:           meta.Codec,
+			FFmpegAvailable: meta.FFmpegAvailable,
+		})
+		return
+	}
+
+	globalQCMedia.EnterForeground()
+	defer globalQCMedia.LeaveForeground()
 
 	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
 	if err != nil {
@@ -399,15 +382,108 @@ func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	probe.Topic = resolvedTopic
+	cacheProbeMeta(filePath, info, reqTopicKey, probe)
 	writeJSON(w, http.StatusOK, probe)
 }
 
-// playMCAPVideo 根据 Topic 编码输出 MP4（H.264/H.265）或 MJPEG 视频流
+func cacheProbeMeta(filePath string, info os.FileInfo, reqTopicKey string, probe videoProbeResponse) {
+	meta := qcmedia.ProbeMeta{
+		Mode:            probe.Mode,
+		Topic:           probe.Topic,
+		Schema:          probe.Schema,
+		Encoding:        probe.Encoding,
+		Codec:           probe.Codec,
+		FFmpegAvailable: probe.FFmpegAvailable,
+	}
+	baseKey := qcmedia.ProbeKey{
+		FilePath:     filePath,
+		ModNano:      info.ModTime().UnixNano(),
+		FileSize:     info.Size(),
+		RequestTopic: reqTopicKey,
+	}
+	globalQCMedia.PutProbe(baseKey, meta)
+	if probe.Topic != "" && probe.Topic != reqTopicKey {
+		exactKey := baseKey
+		exactKey.RequestTopic = probe.Topic
+		globalQCMedia.PutProbe(exactKey, meta)
+	}
+}
+
+// playMCAPVideo 根据 Topic 编码输出 MP4（H.264/H.265）或 MJPEG 视频流（支持零开盘缓存命中与单飞去重）
 func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	filePath := strings.TrimSpace(r.URL.Query().Get("file"))
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	transcode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("transcode")))
 
+	info, err := statValidatedMCAP(filePath)
+	if err != nil {
+		status := http.StatusBadRequest
+		msg := err.Error()
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+			msg = "MCAP 文件不存在或不可访问"
+		}
+		http.Error(w, msg, status)
+		return
+	}
+
+	// 快速路径：优先查内存缓存，Range 多次请求无需再次打开 .mcap 文件
+	reqTopicKey := normalizeProbeTopicKey(topic)
+	cachedTopic := ""
+	if reqTopicKey != "auto" {
+		cachedTopic = reqTopicKey
+	} else if meta, ok := globalQCMedia.GetProbe(qcmedia.ProbeKey{
+		FilePath:     filePath,
+		ModNano:      info.ModTime().UnixNano(),
+		FileSize:     info.Size(),
+		RequestTopic: "auto",
+	}); ok && meta.Topic != "" {
+		cachedTopic = meta.Topic
+	}
+
+	if cachedTopic != "" {
+		fastKey := qcmedia.MP4Key{
+			FilePath:  filePath,
+			ModNano:   info.ModTime().UnixNano(),
+			FileSize:  info.Size(),
+			Topic:     cachedTopic,
+			Transcode: transcode,
+		}
+		if cached, modTime, ok := globalQCMedia.GetMP4(fastKey); ok {
+			serveCachedMP4Bytes(w, r, filePath, modTime, cached)
+			return
+		}
+	}
+
+	globalQCMedia.EnterForeground()
+	defer globalQCMedia.LeaveForeground()
+
+	// 若已知明确 Topic（非 auto），直接走单飞去重，避免浏览器并发 Range 或与后台预热重复读盘
+	if cachedTopic != "" {
+		mp4Key := qcmedia.MP4Key{
+			FilePath:  filePath,
+			ModNano:   info.ModTime().UnixNano(),
+			FileSize:  info.Size(),
+			Topic:     cachedTopic,
+			Transcode: transcode,
+		}
+		data, modTime, buildErr := globalQCMedia.DoMP4(r.Context(), mp4Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
+			return extractOrTranscodeMP4(buildCtx, filePath, info, cachedTopic, transcode)
+		})
+		if buildErr == nil && len(data) > 0 {
+			serveCachedMP4Bytes(w, r, filePath, modTime, data)
+			return
+		}
+		if !errors.Is(buildErr, errNotMP4Stream) {
+			if errors.Is(buildErr, context.Canceled) || errors.Is(buildErr, context.DeadlineExceeded) {
+				return
+			}
+			http.Error(w, buildErr.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+	}
+
+	// 回退路径：auto 未命中探测缓存或该 Topic 为 MJPEG 图像流
 	f, info, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -422,14 +498,15 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	defer reader.Close()
 
-	cacheKey := mp4CacheKey{
-		filePath: filePath, modNano: info.ModTime().UnixNano(),
-		fileSize: info.Size(), topic: resolvedTopic, transcode: transcode,
+	mp4Key := qcmedia.MP4Key{
+		FilePath:  filePath,
+		ModNano:   info.ModTime().UnixNano(),
+		FileSize:  info.Size(),
+		Topic:     resolvedTopic,
+		Transcode: transcode,
 	}
-	if cached, modTime, ok := globalMP4Cache.get(cacheKey); ok {
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Cache-Control", "no-store")
-		http.ServeContent(w, r, filepath.Base(filePath)+".mp4", modTime, bytes.NewReader(cached))
+	if cached, modTime, ok := globalQCMedia.GetMP4(mp4Key); ok {
+		serveCachedMP4Bytes(w, r, filePath, modTime, cached)
 		return
 	}
 
@@ -441,143 +518,215 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
+	probe.Topic = resolvedTopic
+	cacheProbeMeta(filePath, info, reqTopicKey, probe)
 
 	if probe.Mode == "mp4" {
-		serveMCAPAsMP4(w, r, f, info, filePath, resolvedTopic, probe.Codec, transcode, samples)
+		mp4Bytes, buildErr := finalizeMP4FromSamples(r.Context(), mp4Key, info.ModTime(), probe.Codec, transcode, samples)
+		if buildErr != nil {
+			http.Error(w, buildErr.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		serveCachedMP4Bytes(w, r, filePath, info.ModTime(), mp4Bytes)
 		return
 	}
 
-	// 重新从起点打开带索引读取器以流式输出 MJPEG 帧
+	// 重新从起点打开带缓冲读取器以流式输出 MJPEG 帧
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		http.Error(w, "重置 MCAP 文件偏移失败: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	streamReader, err := mcap.NewReader(f)
+	streamReader, err := mcap.NewReader(qcmedia.NewBufferedReadSeeker(f, mcapReadAheadBytes))
 	if err != nil {
 		http.Error(w, "重新初始化 MCAP 读取器失败: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer streamReader.Close()
 
-	streamMJPEG(w, r, streamReader, topic)
+	streamMJPEG(w, r, streamReader, resolvedTopic)
 }
 
-// serveMCAPAsMP4 将 MCAP 中的 H.264/H.265 样本封装为 MP4（支持缓存、可选转码与 Range 拖动）
-func serveMCAPAsMP4(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, filePath string, topic string, codec string, transcode string, samples []videoSample) {
-	cacheKey := mp4CacheKey{
-		filePath:  filePath,
-		modNano:   info.ModTime().UnixNano(),
-		fileSize:  info.Size(),
-		topic:     topic,
-		transcode: transcode,
-	}
-	if cached, modTime, ok := globalMP4Cache.get(cacheKey); ok {
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Cache-Control", "no-store")
-		http.ServeContent(w, r, filepath.Base(filePath)+".mp4", modTime, bytes.NewReader(cached))
-		return
-	}
-
-	// 若未开启转码但原始 H.265 已缓存，则可直接复用原始 MP4 作为转码输入
-	var mp4Bytes []byte
-	if transcode == "h264" && codec == "h265" {
-		rawKey := cacheKey
-		rawKey.transcode = ""
-		if rawMP4, _, ok := globalMP4Cache.get(rawKey); ok {
-			mp4Bytes = rawMP4
-		}
-	}
-
-	if mp4Bytes == nil && samples == nil {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			http.Error(w, "重置 MCAP 文件偏移失败: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		reader, err := mcap.NewReader(f)
-		if err != nil {
-			http.Error(w, "读取 MCAP 失败: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		defer reader.Close()
-
-		messages, err := reader.Messages(mcap.WithTopics([]string{topic}), mcap.UsingIndex(true))
-		if err != nil {
-			http.Error(w, "初始化视频消息读取失败: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		samples := make([]videoSample, 0, 512)
-		var msg mcap.Message
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			default:
-			}
-			schema, channel, next, nextErr := messages.NextInto(&msg)
-			if errors.Is(nextErr, io.EOF) {
-				break
-			}
-			if nextErr != nil {
-				http.Error(w, "读取 MCAP 视频消息失败: "+nextErr.Error(), http.StatusBadRequest)
-				return
-			}
-			if channel == nil || next == nil || channel.Topic != topic {
-				continue
-			}
-			schemaName := ""
-			if schema != nil {
-				schemaName = schema.Name
-			}
-			frame, err := extractMediaFrame(next.Data, schemaName, channel.MessageEncoding)
-			if err != nil || frame.kind != "video" || len(frame.data) == 0 {
-				continue
-			}
-			// NextInto 会复用底层缓冲区，必须拷贝样本字节
-			payloadCopy := append([]byte(nil), frame.data...)
-			samples = append(samples, videoSample{
-				logTimeNS: next.LogTime,
-				data:      payloadCopy,
-			})
-		}
-
-		built, err := buildMP4FromSamples(codec, samples)
-		if err != nil {
-			http.Error(w, "封装 MP4 视频失败: "+err.Error(), http.StatusUnprocessableEntity)
-			return
-		}
-		mp4Bytes = built
-
-		rawKey := cacheKey
-		rawKey.transcode = ""
-		globalMP4Cache.put(rawKey, mp4Bytes, info.ModTime())
-	}
-
-	if mp4Bytes == nil {
-		built, err := buildMP4FromSamples(codec, samples)
-		if err != nil {
-			http.Error(w, "封装 MP4 视频失败: "+err.Error(), http.StatusUnprocessableEntity)
-			return
-		}
-		mp4Bytes = built
-		rawKey := cacheKey
-		rawKey.transcode = ""
-		globalMP4Cache.put(rawKey, mp4Bytes, info.ModTime())
-	}
-
-	if transcode == "h264" && codec == "h265" {
-		converted, err := transcodeMP4ToH264(r.Context(), mp4Bytes)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-			return
-		}
-		mp4Bytes = converted
-		globalMP4Cache.put(cacheKey, mp4Bytes, info.ModTime())
-	}
-
+func serveCachedMP4Bytes(w http.ResponseWriter, r *http.Request, filePath string, modTime time.Time, data []byte) {
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, filepath.Base(filePath)+".mp4", info.ModTime(), bytes.NewReader(mp4Bytes))
+	http.ServeContent(w, r, filepath.Base(filePath)+".mp4", modTime, bytes.NewReader(data))
+}
+
+func extractOrTranscodeMP4(ctx context.Context, filePath string, info os.FileInfo, topic string, transcode string) ([]byte, time.Time, error) {
+	mp4Key := qcmedia.MP4Key{
+		FilePath:  filePath,
+		ModNano:   info.ModTime().UnixNano(),
+		FileSize:  info.Size(),
+		Topic:     topic,
+		Transcode: transcode,
+	}
+	// 若需 H.265 -> H.264 转码且原始 MP4 已在缓存中，直接复用原始 MP4 零读盘转码
+	if transcode == "h264" {
+		rawKey := mp4Key
+		rawKey.Transcode = ""
+		if rawMP4, modTime, ok := globalQCMedia.GetMP4(rawKey); ok {
+			converted, err := transcodeMP4ToH264(ctx, rawMP4)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			return converted, modTime, nil
+		}
+	}
+
+	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer f.Close()
+	defer reader.Close()
+
+	probe, samples, err := probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	probe.Topic = resolvedTopic
+	cacheProbeMeta(filePath, info, normalizeProbeTopicKey(topic), probe)
+	if probe.Mode != "mp4" {
+		return nil, time.Time{}, errNotMP4Stream
+	}
+	built, err := finalizeMP4FromSamples(ctx, mp4Key, info.ModTime(), probe.Codec, transcode, samples)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return built, info.ModTime(), nil
+}
+
+func finalizeMP4FromSamples(ctx context.Context, cacheKey qcmedia.MP4Key, modTime time.Time, codec string, transcode string, samples []videoSample) ([]byte, error) {
+	built, err := buildMP4FromSamples(codec, samples)
+	if err != nil {
+		return nil, fmt.Errorf("封装 MP4 视频失败: %w", err)
+	}
+	rawKey := cacheKey
+	rawKey.Transcode = ""
+	globalQCMedia.PutMP4(rawKey, built, modTime)
+
+	if transcode == "h264" && codec == "h265" {
+		converted, err := transcodeMP4ToH264(ctx, built)
+		if err != nil {
+			return nil, err
+		}
+		globalQCMedia.PutMP4(cacheKey, converted, modTime)
+		return converted, nil
+	}
+	return built, nil
+}
+
+// prefetchQCMedia 异步预热同时质检下一批左眼视频到内存缓存（仅允许本机同源调用）
+func prefetchQCMedia(w http.ResponseWriter, r *http.Request) {
+	if !isSameOriginLoopbackRequest(r) {
+		writeJSON(w, http.StatusForbidden, errorResponse{Error: "仅允许本机页面发起预热请求"})
+		return
+	}
+	var req qcPrefetchRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req)
+	}
+	const maxPrefetchBatch = 4
+	items := make([]qcmedia.PrefetchItem, 0, maxPrefetchBatch)
+	transcode := strings.ToLower(strings.TrimSpace(req.Transcode))
+	for _, rawPath := range req.Files {
+		fp := strings.TrimSpace(rawPath)
+		if fp == "" {
+			continue
+		}
+		items = append(items, qcmedia.PrefetchItem{
+			FilePath:  fp,
+			Topic:     "auto",
+			Transcode: transcode,
+		})
+		if len(items) >= maxPrefetchBatch {
+			break
+		}
+	}
+	globalQCMedia.Prefetch(items, prefetchSingleMCAP)
+	writeJSON(w, http.StatusAccepted, struct {
+		Accepted int `json:"accepted"`
+	}{Accepted: len(items)})
+}
+
+// cancelQCPrefetch 取消当前排队的后台视频预热
+func cancelQCPrefetch(w http.ResponseWriter, r *http.Request) {
+	if !isSameOriginLoopbackRequest(r) {
+		writeJSON(w, http.StatusForbidden, errorResponse{Error: "仅允许本机页面取消预热"})
+		return
+	}
+	globalQCMedia.CancelPrefetch()
+	writeJSON(w, http.StatusOK, struct {
+		Cancelled bool `json:"cancelled"`
+	}{Cancelled: true})
+}
+
+func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
+	info, err := statValidatedMCAP(item.FilePath)
+	if err != nil {
+		return err
+	}
+	// 若已探测且对应 MP4 已在缓存中，则直接跳过，零磁盘读取
+	if meta, ok := globalQCMedia.GetProbe(qcmedia.ProbeKey{
+		FilePath:     item.FilePath,
+		ModNano:      info.ModTime().UnixNano(),
+		FileSize:     info.Size(),
+		RequestTopic: "auto",
+	}); ok && meta.Topic != "" {
+		if meta.Mode != "mp4" {
+			return nil
+		}
+		targetTranscode := ""
+		if meta.Codec == "h265" && item.Transcode == "h264" && meta.FFmpegAvailable {
+			targetTranscode = "h264"
+		}
+		if _, _, hit := globalQCMedia.GetMP4(qcmedia.MP4Key{
+			FilePath:  item.FilePath,
+			ModNano:   info.ModTime().UnixNano(),
+			FileSize:  info.Size(),
+			Topic:     meta.Topic,
+			Transcode: targetTranscode,
+		}); hit {
+			return nil
+		}
+	}
+
+	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(item.FilePath, "auto")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	defer reader.Close()
+
+	probe, samples, err := probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
+	if err != nil {
+		return err
+	}
+	probe.Topic = resolvedTopic
+	cacheProbeMeta(item.FilePath, info, "auto", probe)
+	if probe.Mode != "mp4" {
+		return nil
+	}
+
+	targetTranscode := ""
+	if probe.Codec == "h265" && item.Transcode == "h264" && probe.FFmpegAvailable {
+		targetTranscode = "h264"
+	}
+	mp4Key := qcmedia.MP4Key{
+		FilePath:  item.FilePath,
+		ModNano:   info.ModTime().UnixNano(),
+		FileSize:  info.Size(),
+		Topic:     resolvedTopic,
+		Transcode: targetTranscode,
+	}
+	_, _, err = globalQCMedia.DoMP4(ctx, mp4Key, func(buildCtx context.Context) ([]byte, time.Time, error) {
+		built, buildErr := finalizeMP4FromSamples(buildCtx, mp4Key, info.ModTime(), probe.Codec, targetTranscode, samples)
+		if buildErr != nil {
+			return nil, time.Time{}, buildErr
+		}
+		return built, info.ModTime(), nil
+	})
+	return err
 }
 
 // streamMJPEG 以 multipart/x-mixed-replace 格式按采集间隔推送图像帧

@@ -1,0 +1,382 @@
+package qcmedia
+
+import (
+	"container/list"
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	defaultMP4MaxEntries   = 12        // 足够同时容纳当前 4 路 + 下一批 4 路预热 + 历史撤销缓冲
+	defaultMP4MaxBytes     = 384 << 20 // 384 MiB 内存上限，避免当前批与预热批互相淘汰
+	defaultProbeMaxEntries = 256       // 轻量探测元数据缓存上限
+	defaultPrefetchWorkers = 2         // SSD 场景下 2 路后台预热兼顾吞吐与前台流畅度
+	defaultSingleflightTTL = 3 * time.Minute
+)
+
+// Config 定义同时质检媒体 I/O 协调器的资源预算与并发参数
+type Config struct {
+	MP4MaxEntries   int   // MP4 内存缓存最大条目数
+	MP4MaxBytes     int64 // MP4 内存缓存总字节上限
+	ProbeMaxEntries int   // 探测元数据缓存最大条目数
+	PrefetchWorkers int   // 后台预热最大并发数（SSD 默认 2）
+}
+
+// DefaultConfig 返回面向 SSD 多路同时质检的默认配置
+func DefaultConfig() Config {
+	return Config{
+		MP4MaxEntries:   defaultMP4MaxEntries,
+		MP4MaxBytes:     defaultMP4MaxBytes,
+		ProbeMaxEntries: defaultProbeMaxEntries,
+		PrefetchWorkers: defaultPrefetchWorkers,
+	}
+}
+
+// ProbeKey 唯一标识一次 MCAP 视频探测请求
+type ProbeKey struct {
+	FilePath     string
+	ModNano      int64
+	FileSize     int64
+	RequestTopic string
+}
+
+// ProbeMeta 为缓存的视频探测元数据，避免同文件二次开盘探测
+type ProbeMeta struct {
+	Mode            string
+	Topic           string
+	Schema          string
+	Encoding        string
+	Codec           string
+	FFmpegAvailable bool
+}
+
+// MP4Key 唯一标识单个 MCAP Topic 的封装 MP4 缓存项
+type MP4Key struct {
+	FilePath  string
+	ModNano   int64
+	FileSize  int64
+	Topic     string
+	Transcode string
+}
+
+// PrefetchItem 描述单个待预热的左眼视频条目
+type PrefetchItem struct {
+	FilePath  string
+	Topic     string
+	Transcode string
+}
+
+type mp4Entry struct {
+	key     MP4Key
+	data    []byte
+	modTime time.Time
+}
+
+type probeEntry struct {
+	key  ProbeKey
+	meta ProbeMeta
+}
+
+type inflightMP4 struct {
+	done    chan struct{}
+	data    []byte
+	modTime time.Time
+	err     error
+}
+
+// Coordinator 独立管理同时质检的媒体缓存、单飞去重（Singleflight）与下一批 SSD 后台预热。
+// 不依赖 scanner / uploader / statsdb，保持低耦合。
+type Coordinator struct {
+	cfg Config
+
+	mp4Mu    sync.Mutex
+	mp4List  *list.List
+	mp4Items map[MP4Key]*list.Element
+	mp4Bytes int64
+
+	probeMu    sync.Mutex
+	probeList  *list.List
+	probeItems map[ProbeKey]*list.Element
+
+	sfMu       sync.Mutex
+	sfInflight map[MP4Key]*inflightMP4
+
+	fgMu     sync.Mutex
+	fgActive int
+	fgIdleCh chan struct{}
+
+	prefetchMu     sync.Mutex
+	prefetchCancel context.CancelFunc
+	prefetchSeq    uint64
+}
+
+// NewCoordinator 创建独立的质检媒体 I/O 协调器
+func NewCoordinator(cfg Config) *Coordinator {
+	if cfg.MP4MaxEntries <= 0 {
+		cfg.MP4MaxEntries = defaultMP4MaxEntries
+	}
+	if cfg.MP4MaxBytes <= 0 {
+		cfg.MP4MaxBytes = defaultMP4MaxBytes
+	}
+	if cfg.ProbeMaxEntries <= 0 {
+		cfg.ProbeMaxEntries = defaultProbeMaxEntries
+	}
+	if cfg.PrefetchWorkers <= 0 {
+		cfg.PrefetchWorkers = defaultPrefetchWorkers
+	}
+	return &Coordinator{
+		cfg:        cfg,
+		mp4List:    list.New(),
+		mp4Items:   make(map[MP4Key]*list.Element, cfg.MP4MaxEntries),
+		probeList:  list.New(),
+		probeItems: make(map[ProbeKey]*list.Element, cfg.ProbeMaxEntries),
+		sfInflight: make(map[MP4Key]*inflightMP4),
+	}
+}
+
+// GetProbe 从内存查询探测元数据缓存（命中后零磁盘 I/O）
+func (c *Coordinator) GetProbe(key ProbeKey) (ProbeMeta, bool) {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	if elem, ok := c.probeItems[key]; ok {
+		c.probeList.MoveToFront(elem)
+		return elem.Value.(*probeEntry).meta, true
+	}
+	return ProbeMeta{}, false
+}
+
+// PutProbe 写入探测元数据缓存
+func (c *Coordinator) PutProbe(key ProbeKey, meta ProbeMeta) {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	if elem, ok := c.probeItems[key]; ok {
+		c.probeList.MoveToFront(elem)
+		elem.Value.(*probeEntry).meta = meta
+		return
+	}
+	elem := c.probeList.PushFront(&probeEntry{key: key, meta: meta})
+	c.probeItems[key] = elem
+	for c.probeList.Len() > c.cfg.ProbeMaxEntries {
+		tail := c.probeList.Back()
+		if tail == nil {
+			break
+		}
+		c.probeList.Remove(tail)
+		delete(c.probeItems, tail.Value.(*probeEntry).key)
+	}
+}
+
+// GetMP4 从内存查询 MP4 缓存并刷新 LRU 位置
+func (c *Coordinator) GetMP4(key MP4Key) ([]byte, time.Time, bool) {
+	c.mp4Mu.Lock()
+	defer c.mp4Mu.Unlock()
+	if elem, ok := c.mp4Items[key]; ok {
+		c.mp4List.MoveToFront(elem)
+		entry := elem.Value.(*mp4Entry)
+		return entry.data, entry.modTime, true
+	}
+	return nil, time.Time{}, false
+}
+
+// PutMP4 写入 MP4 缓存并按条目数与字节上限淘汰最久未用项
+func (c *Coordinator) PutMP4(key MP4Key, data []byte, modTime time.Time) {
+	if int64(len(data)) > c.cfg.MP4MaxBytes {
+		return
+	}
+	c.mp4Mu.Lock()
+	defer c.mp4Mu.Unlock()
+	if elem, ok := c.mp4Items[key]; ok {
+		c.mp4List.MoveToFront(elem)
+		entry := elem.Value.(*mp4Entry)
+		c.mp4Bytes -= int64(len(entry.data))
+		entry.data = data
+		entry.modTime = modTime
+		c.mp4Bytes += int64(len(data))
+	} else {
+		elem := c.mp4List.PushFront(&mp4Entry{key: key, data: data, modTime: modTime})
+		c.mp4Items[key] = elem
+		c.mp4Bytes += int64(len(data))
+	}
+	for c.mp4List.Len() > c.cfg.MP4MaxEntries || c.mp4Bytes > c.cfg.MP4MaxBytes {
+		tail := c.mp4List.Back()
+		if tail == nil {
+			break
+		}
+		c.mp4List.Remove(tail)
+		entry := tail.Value.(*mp4Entry)
+		delete(c.mp4Items, entry.key)
+		c.mp4Bytes -= int64(len(entry.data))
+	}
+}
+
+// DoMP4 对同一 MP4Key 执行单飞去重：
+// 1. 优先命中内存缓存（零磁盘 I/O）；
+// 2. 浏览器并发 Range 请求或后台预热与前台播放重叠时，仅执行一次 SSD 读取与封装；
+// 3. 构建过程使用独立超时上下文，避免单个 Range 探测请求中断导致正在生成的 MP4 功亏一篑。
+func (c *Coordinator) DoMP4(
+	ctx context.Context,
+	key MP4Key,
+	buildFn func(context.Context) ([]byte, time.Time, error),
+) ([]byte, time.Time, error) {
+	if data, modTime, ok := c.GetMP4(key); ok {
+		return data, modTime, nil
+	}
+
+	c.sfMu.Lock()
+	if call, ok := c.sfInflight[key]; ok {
+		c.sfMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, time.Time{}, ctx.Err()
+		case <-call.done:
+			return call.data, call.modTime, call.err
+		}
+	}
+
+	call := &inflightMP4{done: make(chan struct{})}
+	c.sfInflight[key] = call
+	c.sfMu.Unlock()
+
+	go func() {
+		buildCtx, cancel := context.WithTimeout(context.Background(), defaultSingleflightTTL)
+		defer cancel()
+
+		data, modTime, err := buildFn(buildCtx)
+		if err == nil && len(data) > 0 {
+			c.PutMP4(key, data, modTime)
+		}
+		call.data = data
+		call.modTime = modTime
+		call.err = err
+
+		c.sfMu.Lock()
+		delete(c.sfInflight, key)
+		c.sfMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, time.Time{}, ctx.Err()
+	case <-call.done:
+		return call.data, call.modTime, call.err
+	}
+}
+
+// EnterForeground 标记前台质检槽位正在读取视频，让后台预热自动让路
+func (c *Coordinator) EnterForeground() {
+	c.fgMu.Lock()
+	if c.fgActive == 0 {
+		c.fgIdleCh = make(chan struct{})
+	}
+	c.fgActive++
+	c.fgMu.Unlock()
+}
+
+// LeaveForeground 结束一次前台视频读取并在全部空闲时唤醒后台预热
+func (c *Coordinator) LeaveForeground() {
+	c.fgMu.Lock()
+	if c.fgActive > 0 {
+		c.fgActive--
+		if c.fgActive == 0 && c.fgIdleCh != nil {
+			close(c.fgIdleCh)
+			c.fgIdleCh = nil
+		}
+	}
+	c.fgMu.Unlock()
+}
+
+func (c *Coordinator) waitForForegroundIdle(ctx context.Context) error {
+	for {
+		c.fgMu.Lock()
+		if c.fgActive == 0 || c.fgIdleCh == nil {
+			c.fgMu.Unlock()
+			return nil
+		}
+		ch := c.fgIdleCh
+		c.fgMu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+// Prefetch 异步预热下一批左眼视频到内存缓存（新批次到来时自动取消上一轮未完成的预热）
+func (c *Coordinator) Prefetch(items []PrefetchItem, workerFn func(context.Context, PrefetchItem) error) {
+	if workerFn == nil || len(items) == 0 {
+		return
+	}
+	// 拷贝并过滤空路径
+	clean := make([]PrefetchItem, 0, len(items))
+	for _, it := range items {
+		if it.FilePath == "" {
+			continue
+		}
+		clean = append(clean, it)
+	}
+	if len(clean) == 0 {
+		return
+	}
+
+	c.prefetchMu.Lock()
+	if c.prefetchCancel != nil {
+		c.prefetchCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.prefetchCancel = cancel
+	c.prefetchSeq++
+	seq := c.prefetchSeq
+	c.prefetchMu.Unlock()
+
+	workers := c.cfg.PrefetchWorkers
+	if workers > len(clean) {
+		workers = len(clean)
+	}
+
+	jobs := make(chan PrefetchItem, len(clean))
+	for _, it := range clean {
+		jobs <- it
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if err := c.waitForForegroundIdle(ctx); err != nil {
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				_ = workerFn(ctx, item)
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		c.prefetchMu.Lock()
+		if c.prefetchSeq == seq && c.prefetchCancel != nil {
+			c.prefetchCancel()
+			c.prefetchCancel = nil
+		}
+		c.prefetchMu.Unlock()
+	}()
+}
+
+// CancelPrefetch 立即取消当前正在排队的后台预热任务（关闭质检弹窗或切换范围时调用）
+func (c *Coordinator) CancelPrefetch() {
+	c.prefetchMu.Lock()
+	if c.prefetchCancel != nil {
+		c.prefetchCancel()
+		c.prefetchCancel = nil
+	}
+	c.prefetchMu.Unlock()
+}

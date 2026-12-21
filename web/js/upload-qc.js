@@ -3,6 +3,8 @@
  * 支持同时播放 2/3/4 条独立数据的左眼视频与倍速切换，整批检完后自动切入下一批。
  */
 
+import { createQCPrefetcher } from "./qc-prefetch.js";
+
 const STORAGE_SLOTS_KEY = "mcap-time:qc-slots";
 const STORAGE_RATE_KEY = "mcap-time:qc-rate";
 const VALID_SLOTS = [2, 3, 4];
@@ -53,8 +55,9 @@ export function createUploadQCController({
   let undoStack = [];
   let sessionStats = { pass: 0, fail: 0 };
   let activeProbes = 0;
-  const maxConcurrentProbes = 2;
+  const maxConcurrentProbes = 4; // SSD 场景放开 4 路并行探测，命中预热缓存时零磁盘读取
   const probeWaiters = [];
+  const prefetcher = createQCPrefetcher();
   let noticeTimer = null;
 
   function acquireProbeSlot() {
@@ -131,6 +134,7 @@ export function createUploadQCController({
   }
 
   function destroyAllSlots() {
+    prefetcher.cancel();
     for (const slot of slots) {
       releaseSlotMedia(slot);
     }
@@ -485,6 +489,29 @@ export function createUploadQCController({
     }
   }
 
+  function peekNextBatchFiles(limit) {
+    const latestMap = new Map((getEpisodes() || []).map((ep) => [ep.id, ep]));
+    const files = [];
+    for (const candidateId of queue) {
+      if (files.length >= limit) break;
+      if (activeIds.has(candidateId) || skippedIds.has(candidateId)) continue;
+      const ep = latestMap.get(candidateId);
+      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
+      if (isEpisodeReserved?.(ep.id)) continue;
+      if (scopeMode === "pending" && ep.status !== "pending") continue;
+      files.push(joinFilePath(ep.directory, ep.fileName));
+    }
+    return files;
+  }
+
+  function scheduleNextBatchPrefetch() {
+    if (!el.uploadQcDialog?.open) return;
+    const nextFiles = peekNextBatchFiles(slotCount);
+    if (nextFiles.length > 0) {
+      prefetcher.schedule(nextFiles);
+    }
+  }
+
   function loadNextBatch() {
     let loaded = 0;
     for (const slot of slots) {
@@ -493,7 +520,10 @@ export function createUploadQCController({
       void loadEpisodeIntoSlot(slot, nextEp);
     }
     if (loaded === 0) {
+      prefetcher.cancel();
       showNotice("当前目录中没有其他待质检数据。");
+    } else {
+      scheduleNextBatchPrefetch();
     }
     updateToolbarUI();
   }
@@ -568,6 +598,7 @@ export function createUploadQCController({
       const nextEp = popNextEpisode();
       void loadEpisodeIntoSlot(slot, nextEp);
     }
+    scheduleNextBatchPrefetch();
   }
 
   function adjustSlotCount(nextCount) {
@@ -591,6 +622,7 @@ export function createUploadQCController({
       for (const slot of added) {
         void loadEpisodeIntoSlot(slot, popNextEpisode());
       }
+      scheduleNextBatchPrefetch();
     } else {
       while (slots.length > nextCount) {
         const removed = slots.pop();
