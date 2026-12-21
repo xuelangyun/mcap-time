@@ -264,12 +264,13 @@ func TestComputeMP4BudgetAndEnvOverride(t *testing.T) {
 		wantBytes   int64
 		wantEntries int
 	}{
-		{"unknown", 0, 384 * mib, 12},
-		{"4GiB", 4 * gib, 409 * mib, 12},
-		{"8GiB", 8 * gib, 819 * mib, 25},
-		{"12GiB", 12 * gib, 1536 * mib, 48},
-		{"16GiB", 16 * gib, 3072 * mib, 96},
-		{"32GiB", 32 * gib, 4096 * mib, 128},
+		{"unknown", 0, 384 * mib, 16},
+		{"4GiB", 4 * gib, 384 * mib, 16},
+		{"8GiB", 8 * gib, 512 * mib, 16},
+		{"12GiB", 12 * gib, 768 * mib, 16},
+		{"16GiB", 16 * gib, 1024 * mib, 16},
+		{"24GiB", 24 * gib, 1536 * mib, 16},
+		{"32GiB", 32 * gib, 1536 * mib, 16},
 	}
 	for _, tc := range cases {
 		gotBytes, gotEntries := computeMP4Budget(tc.totalPhys)

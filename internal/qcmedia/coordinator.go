@@ -13,13 +13,11 @@ import (
 )
 
 const (
-	defaultMP4MaxEntries   = 12        // 保底条目数，足够容纳当前 4 路 + 下一批 4 路预热 + 历史撤销缓冲
-	defaultMP4MaxBytes     = 384 << 20 // 无法识别物理内存或低内存机器的保底上限（384 MiB）
-	maxAutoMP4CacheBytes   = 4 << 30   // 自动缩放上限（4 GiB），避免在超大内存机器上无限占用
-	maxAutoMP4MaxEntries   = 128       // 动态条目数上限，避免海量碎片占用哈希表
-	minManualMP4CacheBytes = 64 << 20  // 环境变量手动覆写下限（64 MiB）
-	maxManualMP4CacheBytes = 16 << 30  // 环境变量手动覆写上限（16 GiB）
-	cacheBytesPerEntryHint = 32 << 20  // 估算单条左眼 MP4 平均 32 MiB，用于推导合理的条目上限
+	defaultMP4MaxEntries   = 16         // 紧凑工作集：当前 4 路 + 预热 4 路 + 撤销/转码冗余 8 路，不囤积已检历史视频
+	defaultMP4MaxBytes     = 384 << 20  // 无法识别物理内存或低内存机器的保底上限（384 MiB）
+	maxAutoMP4CacheBytes   = 1536 << 20 // 自动缩放上限（1.5 GiB），避免常驻数 GB 已检历史数据挤压系统页缓存
+	minManualMP4CacheBytes = 64 << 20   // 环境变量手动覆写下限（64 MiB）
+	maxManualMP4CacheBytes = 4 << 30    // 环境变量手动覆写上限（4 GiB）
 	cacheBytesEnvName      = "MCAP_QC_CACHE_MB"
 	defaultProbeMaxEntries = 256 // 轻量探测元数据缓存上限
 	defaultPrefetchWorkers = 2   // SSD 场景下 2 路后台预热兼顾吞吐与前台流畅度
@@ -34,24 +32,14 @@ type Config struct {
 	PrefetchWorkers int   // 后台预热最大并发数（SSD 默认 2）
 }
 
-// computeMP4Budget 根据物理总内存计算 MP4 缓存预算（字节上限与条目上限）。
-// 仅在 16 GiB 级专职质检机（只开浏览器）等场景下智能放大，同时为系统、浏览器解码与 Go GC 预留充足余量。
+// computeMP4Budget 根据物理总内存计算 MP4 缓存字节上限与条目上限：
+// 按物理内存 1/16（6.25%）缩放并钳制在 [384 MiB, 1.5 GiB]（16 GiB 机 = 1 GiB），
+// 同时固定紧凑条目上限（16 条），保证大体积/转码视频不互相挤出且不囤积已检完的历史视频。
 func computeMP4Budget(totalPhysBytes uint64) (int64, int) {
-	const gib = 1 << 30
-	var maxBytes int64
-	switch {
-	case totalPhysBytes == 0:
-		maxBytes = defaultMP4MaxBytes
-	case totalPhysBytes <= 8*gib:
-		// <= 8 GiB：保留 384 MiB ~ 768 MiB
-		maxBytes = int64(totalPhysBytes / 10)
-	case totalPhysBytes <= 12*gib:
-		// 8~12 GiB：取约 12.5%（12 GiB 约 1.5 GiB）
-		maxBytes = int64(totalPhysBytes / 8)
-	default:
-		// >= 16 GiB：专职质检机场景取 18.75%（16 GiB ≈ 3 GiB），硬上限 4 GiB
-		maxBytes = int64((totalPhysBytes * 3) / 16)
+	if totalPhysBytes == 0 {
+		return defaultMP4MaxBytes, defaultMP4MaxEntries
 	}
+	maxBytes := int64(totalPhysBytes / 16)
 	if maxBytes < defaultMP4MaxBytes {
 		maxBytes = defaultMP4MaxBytes
 	}
@@ -59,9 +47,7 @@ func computeMP4Budget(totalPhysBytes uint64) (int64, int) {
 		maxBytes = maxAutoMP4CacheBytes
 	}
 	maxBytes = alignDownMiB(maxBytes)
-
-	entries := entriesForBudget(maxBytes)
-	return maxBytes, entries
+	return maxBytes, defaultMP4MaxEntries
 }
 
 func alignDownMiB(bytes int64) int64 {
@@ -70,17 +56,6 @@ func alignDownMiB(bytes int64) int64 {
 		return bytes
 	}
 	return (bytes / mib) * mib
-}
-
-func entriesForBudget(maxBytes int64) int {
-	entries := int(maxBytes / cacheBytesPerEntryHint)
-	if entries < defaultMP4MaxEntries {
-		entries = defaultMP4MaxEntries
-	}
-	if entries > maxAutoMP4MaxEntries {
-		entries = maxAutoMP4MaxEntries
-	}
-	return entries
 }
 
 func parseEnvCacheBytes(raw string) (int64, bool) {
@@ -102,13 +77,12 @@ func parseEnvCacheBytes(raw string) (int64, bool) {
 	return bytes, true
 }
 
-// DefaultConfig 返回面向 SSD 多路同时质检的默认配置，按物理总内存智能调整缓存上限，
+// DefaultConfig 返回面向 SSD 多路同时质检的默认配置，按物理总内存适度调整缓存字节上限，
 // 并支持通过环境变量 MCAP_QC_CACHE_MB 手动覆写（单位 MiB）。
 func DefaultConfig() Config {
 	maxBytes, maxEntries := computeMP4Budget(detectSystemMemoryBytes())
 	if override, ok := parseEnvCacheBytes(os.Getenv(cacheBytesEnvName)); ok {
 		maxBytes = override
-		maxEntries = entriesForBudget(maxBytes)
 	}
 	return Config{
 		MP4MaxEntries:   maxEntries,

@@ -238,7 +238,7 @@ export function createUploadQCController({
     const activeRemaining = slots.filter((s) => s.episode && !s.decision).length;
     const readyRemaining = slots.filter((s) => s.episode && !s.decision && !s.busy).length;
     if (el.uploadQcPassRestBtn) {
-      el.uploadQcPassRestBtn.disabled = batchPassing || readyRemaining === 0;
+      el.uploadQcPassRestBtn.disabled = batchPassing || undoing || readyRemaining === 0;
       el.uploadQcPassRestBtn.textContent = readyRemaining > 0
         ? `其余全合格 (${readyRemaining})`
         : "其余全合格";
@@ -247,7 +247,7 @@ export function createUploadQCController({
       el.uploadQcTogglePlayBtn.textContent = allPaused ? "全部播放" : "全部暂停";
     }
     if (el.uploadQcUndoBtn) {
-      el.uploadQcUndoBtn.disabled = undoStack.length === 0;
+      el.uploadQcUndoBtn.disabled = undoing || batchPassing || undoStack.length === 0;
       el.uploadQcUndoBtn.textContent = undoStack.length > 0
         ? `撤销上一条 (${undoStack.length})`
         : "撤销上一条";
@@ -618,10 +618,11 @@ export function createUploadQCController({
 
   function checkBatchCompleteAndAdvance() {
     const occupied = slots.filter((s) => s.episode);
-    if (occupied.length === 0) return;
-    if (occupied.some((s) => s.busy || !s.decision)) return;
+    if (occupied.length === 0) return false;
+    if (occupied.some((s) => s.busy || !s.decision)) return false;
     // 本批全部条目已完成判定，自动加载下一批
     loadNextBatch();
+    return true;
   }
 
   function markSlotDecided(slot, decision, noticeDetail = "") {
@@ -716,16 +717,20 @@ export function createUploadQCController({
       }
       scheduleNextBatchPrefetch();
     } else {
+      let returnedToQueue = false;
       while (slots.length > nextCount) {
         const removed = slots.pop();
-        if (removed.episode && !removed.decision) {
+        if (removed.episode && !removed.decision && !removed.busy) {
           activeIds.delete(removed.episode.id);
           queue.unshift(removed.episode.id);
+          returnedToQueue = true;
         }
         releaseSlotMedia(removed);
         removed.card.remove();
       }
-      checkBatchCompleteAndAdvance();
+      if (!checkBatchCompleteAndAdvance() && returnedToQueue) {
+        scheduleNextBatchPrefetch();
+      }
     }
     updateToolbarUI();
   }
@@ -747,6 +752,7 @@ export function createUploadQCController({
     slot.busy = true;
     setSlotButtonsDisabled(slot, true);
     slot.statusBar.textContent = action === "pass" ? "正在保存合格…" : "正在归档不合格…";
+    updateToolbarUI();
 
     // 涉及目录迁入/迁出 fail_data 前先释放视频占用，避免 Windows 下文件句柄阻塞目录重命名
     const willMoveDir = action === "fail" || ep.status === "fail";
@@ -778,15 +784,29 @@ export function createUploadQCController({
         showNotice(`${ep.id} · ${action === "pass" ? "已标记合格" : "已标记不合格（已移入 fail_data）"}（${res.warning}）`);
       }
 
+      // 若提交期间被缩减路数移出当前 slots，仅释放 activeIds 并刷新工具栏，不操作已卸载卡片
+      if (!slots.includes(slot)) {
+        activeIds.delete(ep.id);
+        updateToolbarUI();
+        return;
+      }
+
       markSlotDecided(slot, action, res.warning || "");
     } catch (err) {
       if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
+        return;
+      }
+      if (!slots.includes(slot)) {
+        activeIds.delete(ep.id);
+        queue.unshift(ep.id);
+        updateToolbarUI();
         return;
       }
       slot.busy = false;
       setSlotButtonsDisabled(slot, false);
       showError(`${ep.id} 质检失败：${err?.message || "未知错误"}`);
       slot.statusBar.textContent = `提交失败：${err?.message || "请重试"}`;
+      updateToolbarUI();
       if (willMoveDir) {
         // 归档/移回失败后恢复视频加载
         void loadEpisodeIntoSlot(slot, ep);
@@ -795,12 +815,12 @@ export function createUploadQCController({
   }
 
   async function handleUndo() {
-    if (undoing || undoStack.length === 0) return;
+    if (undoing || batchPassing || undoStack.length === 0) return;
     const myEpoch = sessionEpoch;
     undoing = true;
     const last = undoStack[undoStack.length - 1];
     showError("");
-    el.uploadQcUndoBtn.disabled = true;
+    updateToolbarUI();
     try {
       const res = await apiJSON("/api/upload/review/undo", "POST", { id: last.id });
       if (res.state) {
@@ -838,7 +858,7 @@ export function createUploadQCController({
   }
 
   async function handlePassRemaining() {
-    if (batchPassing) return;
+    if (batchPassing || undoing) return;
     const targets = slots.filter((s) => s.episode && !s.decision && !s.busy);
     if (targets.length === 0) return;
     batchPassing = true;
