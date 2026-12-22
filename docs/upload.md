@@ -96,22 +96,22 @@
 
 参考 `umi_upload_go` 的高吞吐架构，基于纯 Go `github.com/aliyun/alibabacloud-oss-go-sdk-v2` 实现（见 [oss_transfer.go](../internal/uploader/oss_transfer.go)、[bandwidth.go](../internal/uploader/bandwidth.go)）：
 
-- **共享连接池**：全局复用 `HTTP/1.1 Keep-Alive` `http.Transport`（`MaxIdleConns = 256`、`MaxIdleConnsPerHost = 128`、`IdleConnTimeout = 90s`、`TLSHandshakeTimeout = 10s`、`ExpectContinueTimeout = 1s`），取消 `WriteTimeout` 防止高延迟弱网大块写入误中断。
-- **自适应分片与阶梯并发公式**：
+- **共享连接池与 socket 级防卡死**：全局复用 `HTTP/1.1 Keep-Alive` `http.Transport`（`MaxIdleConns = 256`、`MaxIdleConnsPerHost = 128`、`IdleConnTimeout = 60s`、`TLSHandshakeTimeout = 10s`、`ExpectContinueTimeout = 1s`、`ResponseHeaderTimeout = 45s`），在 `DialContext` 包装 `deadlineConn` 施加 `35s` 读 / `30s` 写空闲超时防止半开死连接久挂；并在 `progressRoundTripper` 拦截 `UploadPart` 请求体实现实时流式字节统计、单片失败进度回滚与重传诊断日志。
+- **8 MiB 标准分片与总流数预算控制**：
   - 文件大小 `<= 16 MiB`：单次 `PutObject` 直传（Header 携带 `x-oss-meta-sha256` 校验元数据）。
-  - 文件大小 `> 16 MiB`：`CalcAdaptivePartSize` 按 `fileSize / 1000` 起步、必要时放大至目标分片数 `<= 500` 且以 `1 MiB` 向上对齐，钳位在 `[4 MiB, 64 MiB]` 区间（兜底不超过 OSS `10000` 分片硬限制）。
-  - `CalcAdaptiveParallel` 按总分片数阶梯分配单文件分片并发：`1 (<2片)` / `2 (<4片)` / `4 (<=20片)` / `8 (<=300片)` / `10 (<=500片)` / `12 (>500片)`，受限于全局包并发换算的文件槽上限 `fileConcurrencyForPackages(pkgConcurrency) = clamp(pkgConcurrency * 2, 4, 12)` 与 `DynamicLimiter` 动态信号量。
-- **按盘串行哈希、活跃优先预哈希与阶段耗时日志**：
-  - 同物理盘通过 `diskHashGates`（按盘标识分组）串行执行 SHA-256 计算，防止外接 SSD 并发随机读放大；后台顺序预哈希（`runPrehashLoop`）在活跃上传任务需要计算清单时通过 `activeHashWaiters` 主动让路，并复用已扫描目录列表与包体积口径（排除 `SYNC.mcap`）。
-  - 单条任务日志输出 `CreateManifest`、`AuthorizeUpload`、传输、确认及总计阶段耗时，便于定位瓶颈。
+  - 文件大小 `> 16 MiB`：`CalcAdaptivePartSize` 采用 `8 MiB` 标准分片以加快尾片收敛与单片快速重试（仅超大文件逼近 OSS `10000` 分片硬限制时按 `8 MiB` 步长自动抬升）。
+  - `CalcPerFileParallelLimit` 按当前数据包并发数与 `32` 路总流预算自动计算单文件并发上限（单包最高 `12` 路，4 包时每包 `8` 路，6 包时每包 `5` 路），避免连接过度膨胀。
+- **流水线收尾解耦、可让路预哈希与多盘均衡调度**：
+  - 同物理盘通过 `diskHashGates` 串行执行 SHA-256 计算；后台持续预哈希（`runPrehashLoop`）在读块循环（每 `4 MiB`）内支持实时检测 `activeHashWaiters` 立即中断释放盘锁，并在活跃传输期间轻度 I/O 礼让防抢占 SSD 读队列；`wake()` 与预哈希统一按各物理盘当前负载最少优先轮询调度（同盘保留 FIFO 入队顺序），日志标注 `预哈希命中`。
+  - OSS 文件传输全部完成后，条目原子移交独立收尾队列（`finalizing`）异步执行二次 `CreateManifest`、`/api/uploads/{id}/complete`、`.qc_upload.json` 刷盘及 SQLite 统计入库，同时立即释放传输槽开传下一包，消除包切换空窗期。
 - **首次跳过 HEAD、完整校验秒跳与断点续传**：
   - 首次非续传上传（`!authResp.Resumed && !hasCheckpoint`）直接跳过 `HeadObject` 减少云端往返；续传或存在 `.ucp` 断点时先执行 `HeadObject`，仅当远端 `ContentLength == file.Size` **且** `Metadata["x-oss-meta-sha256"] == entry.SHA256` 时才秒跳。
-  - 分片上传依托稳定键生成 `.ucp` 文件，中断后恢复可秒级续传已完成分片。
-- **三重容错、内网自动回退与实时看板**：
+  - 分片上传依托稳定键生成 `.ucp` 文件（附带目录分隔符并兼容扫描子目录与父目录），中断后恢复可秒级续传已完成分片。
+- **三重容错、云端心跳加固、内网自动回退与实时看板**：
+  - **云端心跳加固**：严格保留 `25s` 租约到期锁定规则不变，将 `/api/policy` 单次超时收敛至 `6s` 并在瞬时传输失败时立即重试一次，同时限制并发 `/api/uploads/progress` 上报最多 `4` 路避免争抢控制面连接。
   - **OSS 内网自动探测与回退（对齐 1.2.18）**：启用内网上传时，上传前通过单飞无签名 `HEAD` 请求（4s 超时、禁止重定向、校验 `2xx/403` 且存在 `X-Oss-Request-Id`）探测 `oss-cn-beijing-internal.aliyuncs.com` 可达性，成功结果缓存 `60s`；探测失败或传输期触发网络错误时，自动标记内网进入 `10m` 冷却期（并发失败优先于探测成功）并即时切换公网 `oss-cn-beijing.aliyuncs.com` 重试当前文件。
-  - **STS 过期自愈**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件。
-  - **断网等待恢复**：在 `NetWaitMinutes` 预算内（默认 `30` 分钟，`0` 表示不等待）按指数探测等待网络恢复后从断点继续，并向 SSE 广播等待秒数。
-  - **无进展看门狗、实时指标与四通道 SSE 推送**：单文件 `180s`（`StallTimeout`）内无任何字节推进自动熔断重试；单实例 `Meter`（30s 窗口、`SpeedWindow(5.0)` 实时速率、`SpeedWindow(30.0)` 平滑 ETA）在单文件主传/内网回退/STS 重传间复用同一 `UploadFileRequest`。`GET /api/upload/events`（SSE）拆分为四路独立事件：`event: state` 仅在建连与低频结构变更（登录/退出/配置/目录增删/批量核对）时推送，且当 `Library.Version` / `TasksVersion` 未变时分别省略 `episodes`（`episodesOmitted: true`）与 `tasks`（`tasksOmitted: true`）；`event: patch`（250ms 合并脏 ID）由 `UploadLibrary.mutateEpisode` 与 `CloudClient.OnTaskChange` 统一收口触发，仅推送本轮变更的完整单条 `EpisodeRow` / `UploadTaskState` 与最新 `summary`；`event: progress`（500ms 高频，通过 `UploadLibrary.VisitEpisodes` 零切片拷贝汇总）仅推送 `summary`、`scanProgress` 与当前活跃任务（`activeTasks`），单帧约 1–2 KB；独立 `logBuffer` 通过 `event: log` 增量推送日志。前端由 [upload-log.js](../web/js/upload-log.js) 独立管理 5 行可视日志区（`300` 行上限、`DocumentFragment` 增量 rAF 渲染、`contain: strict`），[upload.js](../web/js/upload.js) 在 `event: progress` 下对活跃行做 O(1) 原位 `scaleX` patch（跳过全表遍历），在 `event: patch` 下通过 `liveEpisodeIndexMap` / `liveTaskIndexMap` O(1) 原地替换对象并复用行 DOM，在 `event: state` 下按 `structSig`/`liveSig` 复用行 DOM 并缓存 OSS 配置弹窗。
+  - **STS 过期自愈与断网恢复探测**：捕获 `ErrCredentialsExpired` 后自动重新 `AuthorizeUpload` 获取新凭据并原地重试该文件；断网等待恢复（`NetWaitMinutes` 默认 `30` 分钟）采用无签名 `HEAD` 端点探测（首次退避 `1s`，上限 `30s`），兼容前缀受限临时 STS 凭据避免无桶级 `ListObjects` 权限返回 `403` 误判持续断网。
+  - **流式无进展看门狗、实时指标与四通道 SSE 推送**：基于 `UploadPart` 流式字节回调实时刷新速率、进度条与 `60s`（`StallTimeout`）无进展看门狗；单实例 `Meter`（30s 窗口、`SpeedWindow(5.0)` 实时速率、`SpeedWindow(30.0)` 平滑 ETA）在单文件主传/内网回退/STS 重传间复用同一 `UploadFileRequest`。`GET /api/upload/events`（SSE）拆分为四路独立事件：`event: state` 仅在建连与低频结构变更（登录/退出/配置/目录增删/批量核对）时推送，且当 `Library.Version` / `TasksVersion` 未变时分别省略 `episodes`（`episodesOmitted: true`）与 `tasks`（`tasksOmitted: true`）；`event: patch`（250ms 合并脏 ID）由 `UploadLibrary.mutateEpisode` 与 `CloudClient.OnTaskChange` 统一收口触发，仅推送本轮变更的完整单条 `EpisodeRow` / `UploadTaskState` 与最新 `summary`；`event: progress`（500ms 高频，通过 `UploadLibrary.VisitEpisodes` 零切片拷贝汇总）仅推送 `summary`、`scanProgress` 与当前活跃任务（`activeTasks`），单帧约 1–2 KB；独立 `logBuffer` 通过 `event: log` 增量推送日志。前端由 [upload-log.js](../web/js/upload-log.js) 独立管理 5 行可视日志区（`300` 行上限、`DocumentFragment` 增量 rAF 渲染、`contain: strict`），[upload.js](../web/js/upload.js) 在 `event: progress` 下对活跃行做 O(1) 原位 `scaleX` patch（跳过全表遍历），在 `event: patch` 下通过 `liveEpisodeIndexMap` / `liveTaskIndexMap` O(1) 原地替换对象并复用行 DOM，在 `event: state` 下按 `structSig`/`liveSig` 复用行 DOM 并缓存 OSS 配置弹窗。
 
 ---
 

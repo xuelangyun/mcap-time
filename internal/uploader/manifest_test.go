@@ -1,7 +1,9 @@
 package uploader
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -161,5 +163,51 @@ func TestCreateManifestExcludesNonFinMcap(t *testing.T) {
 	}
 	if len(multiManifest) != 2 || multiManifest[0].Path != "FIN.mcap" || multiManifest[1].Path != "b_fin.mcap" {
 		t.Fatalf("多 *FIN.mcap 未按预期全部保留: %+v", multiManifest)
+	}
+}
+
+func TestComputeFileSHA256YieldsMidFileAndReleasesGate(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "large.FIN.mcap")
+	// 写入超过两块 4 MiB 的数据，确保读块循环有机会中途检测让路
+	data := bytes.Repeat([]byte("X"), 9*1024*1024)
+	if err := os.WriteFile(filePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{}, 1)
+	acquire := func(ctx context.Context) (func(), error) {
+		gate <- struct{}{}
+		return func() { <-gate }, nil
+	}
+
+	checks := 0
+	cache := NewHashCache(16)
+	_, hit, err := computeFileSHA256WithOptions(context.Background(), filePath, cache, fileHashOptions{
+		acquire: acquire,
+		shouldYield: func() bool {
+			checks++
+			// 前 3 次检查放行（含入锁前/后与首块前），读取第一块后触发让路
+			return checks > 3
+		},
+	})
+	if !errors.Is(err, errHashYielded) || hit {
+		t.Fatalf("期望读块中途触发 errHashYielded，实际 hit=%v err=%v", hit, err)
+	}
+	// 验证门控锁已释放，不会阻塞活跃任务
+	select {
+	case gate <- struct{}{}:
+		<-gate
+	default:
+		t.Fatalf("让路后磁盘哈希门控锁未释放")
+	}
+
+	// 活跃任务随后正常计算应成功并写入缓存，再查应命中缓存
+	sum1, hit1, err := computeFileSHA256WithOptions(context.Background(), filePath, cache, fileHashOptions{acquire: acquire})
+	if err != nil || hit1 || sum1 == "" {
+		t.Fatalf("首次完整计算异常: hit=%v err=%v", hit1, err)
+	}
+	sum2, hit2, err := computeFileSHA256WithOptions(context.Background(), filePath, cache, fileHashOptions{acquire: acquire})
+	if err != nil || !hit2 || sum2 != sum1 {
+		t.Fatalf("二次查询应命中缓存: hit=%v sum=%s err=%v", hit2, sum2, err)
 	}
 }

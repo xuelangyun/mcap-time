@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -24,13 +25,9 @@ import (
 )
 
 const (
-	adaptiveMinPartSize      int64 = 4 * 1024 * 1024
-	adaptiveMaxIdealPartSize int64 = 64 * 1024 * 1024
-	adaptiveHardMaxPartSize  int64 = 5 * 1024 * 1024 * 1024
-	adaptiveMaxPartNumInner  int64 = 1000
-	adaptiveMaxIdealPartNum  int64 = 500
-	adaptiveAlignBytes       int64 = 1024 * 1024
-	smallPartSize            int64 = 8 * 1024 * 1024
+	adaptiveMinPartSize     int64 = 4 * 1024 * 1024
+	adaptiveHardMaxPartSize int64 = 5 * 1024 * 1024 * 1024
+	smallPartSize           int64 = DefaultPartSize
 )
 
 var (
@@ -39,8 +36,8 @@ var (
 	// ErrTransferStalled 表示单文件在超时窗口内没有任何字节进展
 	ErrTransferStalled = errors.New("上传长时间无字节进展")
 
-	probeMinSec = 5.0
-	probeMaxSec = 60.0
+	probeMinSec = 1.0
+	probeMaxSec = 30.0
 
 	reAliyunEndpointRegion = regexp.MustCompile(`(?i)(?:^|\.)oss-([a-z0-9-]+?)(?:-internal|-accelerate|-overseas)?\.aliyuncs\.com$`)
 )
@@ -52,7 +49,7 @@ type UploadPartPlan struct {
 	Parallel  int   `json:"parallel"`  // 单文件分片并发数
 }
 
-// CalcAdaptivePartSize 按文件大小动态计算分片尺寸（1 MiB 对齐，兼顾吞吐与 OSS 10000 分片上限）
+// CalcAdaptivePartSize 采用 8 MiB 标准分片以加快尾片收敛与重传恢复；仅当超大文件逼近 OSS 10000 分片硬上限时按 8 MiB 步长抬升
 func CalcAdaptivePartSize(fileSize int64) int64 {
 	if fileSize <= MultipartThreshold {
 		return smallPartSize
@@ -60,24 +57,35 @@ func CalcAdaptivePartSize(fileSize int64) int64 {
 	ceilDiv := func(a, b int64) int64 {
 		return (a + b - 1) / b
 	}
-	partSize := min(max(ceilDiv(fileSize, adaptiveMaxPartNumInner), adaptiveMinPartSize), adaptiveHardMaxPartSize)
-	partCount := ceilDiv(fileSize, partSize)
-	for partCount > adaptiveMaxIdealPartNum && partSize < adaptiveMaxIdealPartSize {
-		nextCount := max(partCount/5, 1)
-		partCount = nextCount
-		partSize = ceilDiv(fileSize, partCount)
-	}
-	partSize = min(min(ceilDiv(partSize, adaptiveAlignBytes)*adaptiveAlignBytes, adaptiveMaxIdealPartSize), fileSize)
+	partSize := smallPartSize
 	for ceilDiv(fileSize, partSize) >= int64(oss.MaxUploadParts) && partSize < adaptiveHardMaxPartSize {
-		partSize += adaptiveMinPartSize
+		partSize += smallPartSize
 	}
 	if partSize > adaptiveHardMaxPartSize {
 		partSize = adaptiveHardMaxPartSize
 	}
+	if partSize > fileSize {
+		partSize = fileSize
+	}
 	return partSize
 }
 
-// CalcAdaptiveParallel 依据分片数量阶梯计算单文件分片并发度
+// CalcPerFileParallelLimit 按当前数据包并发数与总分片流预算计算单文件分片并发上限（单包最高 12 路，多包总流数控制在约 24~32 路）
+func CalcPerFileParallelLimit(pkgConcurrency int) int {
+	if pkgConcurrency < 1 {
+		pkgConcurrency = 1
+	}
+	perFile := TargetTotalPartStreams / pkgConcurrency
+	if perFile < 4 {
+		perFile = 4
+	}
+	if perFile > MaxPartParallel {
+		perFile = MaxPartParallel
+	}
+	return perFile
+}
+
+// CalcAdaptiveParallel 依据分片数量与并发上限计算单文件分片并发度
 func CalcAdaptiveParallel(fileSize, partSize int64, parallelLimit int) int {
 	if fileSize <= MultipartThreshold || partSize <= 0 {
 		return 1
@@ -92,12 +100,12 @@ func CalcAdaptiveParallel(fileSize, partSize int64, parallelLimit int) int {
 		parallel = 1
 	case partCount < 4:
 		parallel = 2
-	case partCount <= 20:
+	case partCount <= 8:
 		parallel = 4
-	case partCount <= 300:
+	case partCount <= 20:
+		parallel = 6
+	case partCount <= 64:
 		parallel = 8
-	case partCount <= 500:
-		parallel = 10
 	default:
 		parallel = MaxPartParallel
 	}
@@ -138,22 +146,247 @@ var (
 	sharedOSSTransport *http.Transport
 )
 
-// sharedUploadTransport 返回全局共用的 HTTP/1.1 Keep-Alive 连接池，避免 HTTP/2 单连接队头阻塞
+// deadlineConn 为底层 TCP 连接附加独立的读/写空闲超时，避免半开连接或单分片卡死久挂
+type deadlineConn struct {
+	net.Conn
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	lastReadDeadline  atomic.Int64
+	lastWriteDeadline atomic.Int64
+}
+
+func (c *deadlineConn) refreshReadDeadline() {
+	if c.readTimeout <= 0 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := c.lastReadDeadline.Load()
+	if nowNs-prev >= int64(500*time.Millisecond) && c.lastReadDeadline.CompareAndSwap(prev, nowNs) {
+		_ = c.Conn.SetReadDeadline(time.Unix(0, nowNs).Add(c.readTimeout))
+	}
+}
+
+func (c *deadlineConn) refreshWriteDeadline() {
+	if c.writeTimeout <= 0 {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := c.lastWriteDeadline.Load()
+	if nowNs-prev >= int64(500*time.Millisecond) && c.lastWriteDeadline.CompareAndSwap(prev, nowNs) {
+		_ = c.Conn.SetWriteDeadline(time.Unix(0, nowNs).Add(c.writeTimeout))
+	}
+}
+
+func (c *deadlineConn) Read(b []byte) (int, error) {
+	c.refreshReadDeadline()
+	n, err := c.Conn.Read(b)
+	if err == nil && n > 0 {
+		c.refreshReadDeadline()
+	}
+	return n, err
+}
+
+func (c *deadlineConn) Write(b []byte) (int, error) {
+	c.refreshWriteDeadline()
+	n, err := c.Conn.Write(b)
+	if err == nil && n > 0 {
+		c.refreshWriteDeadline()
+	}
+	return n, err
+}
+
+// streamProgressTracker 在 Multipart 分片 HTTP 写入层实时追踪真实字节进展，并在单片失败重试时精确回滚逻辑进度
+type streamProgressTracker struct {
+	mu         sync.Mutex
+	credit     int64
+	onChunk    func(delta int64)
+	onRollback func(delta int64)
+	onPartErr  func(partNum string, statusCode int, err error)
+}
+
+func (t *streamProgressTracker) addCredit(n int64) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.credit += n
+	t.mu.Unlock()
+}
+
+func (t *streamProgressTracker) reconcileConfirmed(inc int64) int64 {
+	if t == nil || inc <= 0 {
+		return inc
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.credit <= 0 {
+		return inc
+	}
+	taken := min(inc, t.credit)
+	t.credit -= taken
+	return inc - taken
+}
+
+type streamProgressCtxKey struct{}
+
+func withStreamProgress(ctx context.Context, tracker *streamProgressTracker) context.Context {
+	if tracker == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamProgressCtxKey{}, tracker)
+}
+
+func streamProgressFromContext(ctx context.Context) *streamProgressTracker {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(streamProgressCtxKey{}).(*streamProgressTracker)
+	return v
+}
+
+type partStreamState struct {
+	mu       sync.Mutex
+	sent     int64
+	finished bool
+	tracker  *streamProgressTracker
+}
+
+func (s *partStreamState) recordChunk(n int64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.finished {
+		s.mu.Unlock()
+		return
+	}
+	s.sent += n
+	if s.tracker != nil && s.tracker.onChunk != nil {
+		s.tracker.onChunk(n)
+	}
+	s.mu.Unlock()
+}
+
+func (s *partStreamState) resetBeforeRetry() {
+	s.mu.Lock()
+	prev := s.sent
+	s.sent = 0
+	s.mu.Unlock()
+	if prev > 0 && s.tracker != nil && s.tracker.onRollback != nil {
+		s.tracker.onRollback(prev)
+	}
+}
+
+func (s *partStreamState) finish() int64 {
+	s.mu.Lock()
+	s.finished = true
+	prev := s.sent
+	s.sent = 0
+	s.mu.Unlock()
+	return prev
+}
+
+type countingReadCloser struct {
+	rc    io.ReadCloser
+	state *partStreamState
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 && c.state != nil {
+		c.state.recordChunk(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+// progressRoundTripper 包装底层 HTTP 传输层，在不改变 SDK 断点续传与重传逻辑的前提下拦截 UploadPart 实时读取字节
+type progressRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *progressRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	tracker := streamProgressFromContext(req.Context())
+	if tracker == nil || req.Method != http.MethodPut || req.Body == nil || req.URL == nil || req.URL.Query().Get("uploadId") == "" {
+		return base.RoundTrip(req)
+	}
+
+	state := &partStreamState{tracker: tracker}
+	cloned := *req
+	cloned.Body = &countingReadCloser{
+		rc:    req.Body,
+		state: state,
+	}
+	if req.GetBody != nil {
+		origGetBody := req.GetBody
+		cloned.GetBody = func() (io.ReadCloser, error) {
+			state.resetBeforeRetry()
+			body, err := origGetBody()
+			if err != nil || body == nil {
+				return body, err
+			}
+			return &countingReadCloser{
+				rc:    body,
+				state: state,
+			}, nil
+		}
+	}
+
+	resp, err := base.RoundTrip(&cloned)
+	prev := state.finish()
+	if err != nil || resp == nil || resp.StatusCode >= 300 {
+		if prev > 0 && tracker.onRollback != nil {
+			tracker.onRollback(prev)
+		}
+		if tracker.onPartErr != nil {
+			code := 0
+			if resp != nil {
+				code = resp.StatusCode
+			}
+			tracker.onPartErr(req.URL.Query().Get("partNumber"), code, err)
+		}
+		return resp, err
+	}
+	if prev > 0 {
+		tracker.addCredit(prev)
+	}
+	return resp, nil
+}
+
+// sharedUploadTransport 返回全局共用的 HTTP/1.1 Keep-Alive 连接池，附加 socket 级空闲超时避免单分片久挂
 func sharedUploadTransport() *http.Transport {
 	sharedOSSHttpOnce.Do(func() {
+		dialer := &net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 20 * time.Second,
+		}
 		sharedOSSTransport = &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &deadlineConn{
+					Conn:         rawConn,
+					readTimeout:  SocketReadTimeout,
+					writeTimeout: SocketWriteTimeout,
+				}, nil
+			},
 			ForceAttemptHTTP2:     false,
 			MaxIdleConns:          256,
 			MaxIdleConnsPerHost:   128,
-			IdleConnTimeout:       90 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			ResponseHeaderTimeout: 180 * time.Second,
+			ResponseHeaderTimeout: 45 * time.Second,
 			WriteBufferSize:       128 * 1024,
 			ReadBufferSize:        32 * 1024,
 			DisableCompression:    true,
@@ -180,8 +413,9 @@ type OSSClientOptions struct {
 // OSSTransferClient 封装基于阿里云 OSS Go SDK v2 的高效率直传、分片续传与断网恢复能力
 type OSSTransferClient struct {
 	opts       OSSClientOptions
+	endpoint   string
 	client     *oss.Client
-	probeCli   *oss.Client
+	probeHTTP  *http.Client
 	waitedMu   sync.Mutex
 	waitedUsed float64
 }
@@ -235,19 +469,42 @@ func NewOSSTransferClient(opts OSSClientOptions) (*OSSTransferClient, error) {
 		return cfg
 	}
 
-	mainHTTP := opts.HTTPClient
-	if mainHTTP == nil {
-		mainHTTP = &http.Client{Transport: sharedUploadTransport()}
+	var mainHTTP *http.Client
+	if opts.HTTPClient != nil {
+		baseTr := opts.HTTPClient.Transport
+		if baseTr == nil {
+			baseTr = http.DefaultTransport
+		}
+		cp := *opts.HTTPClient
+		cp.Transport = &progressRoundTripper{base: baseTr}
+		mainHTTP = &cp
+	} else {
+		mainHTTP = &http.Client{Transport: &progressRoundTripper{base: sharedUploadTransport()}}
 	}
-	probeHTTP := opts.HTTPClient
-	if probeHTTP == nil {
-		probeHTTP = &http.Client{Transport: sharedUploadTransport(), Timeout: 8 * time.Second}
+
+	var probeHTTP *http.Client
+	if opts.HTTPClient != nil {
+		cp := *opts.HTTPClient
+		cp.Timeout = 5 * time.Second
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		probeHTTP = &cp
+	} else {
+		probeHTTP = &http.Client{
+			Transport: sharedUploadTransport(),
+			Timeout:   5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	return &OSSTransferClient{
-		opts:     opts,
-		client:   oss.NewClient(buildCfg(4, 180*time.Second, mainHTTP)),
-		probeCli: oss.NewClient(buildCfg(1, 8*time.Second, probeHTTP)),
+		opts:      opts,
+		endpoint:  ep,
+		client:    oss.NewClient(buildCfg(4, SocketReadTimeout, mainHTTP)),
+		probeHTTP: probeHTTP,
 	}, nil
 }
 
@@ -319,14 +576,35 @@ func isOSSTokenExpired(err error) bool {
 	return strings.Contains(msg, "SecurityTokenExpired") || strings.Contains(msg, "InvalidAccessKeyId")
 }
 
+// testBucket 使用轻量无签名 HEAD 探测目标 OSS 端点连通性，避免受限临时 STS 凭据无桶级 ListObjects 权限时返回 403 误判持续断网
 func (c *OSSTransferClient) testBucket(ctx context.Context) error {
-	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err := c.probeCli.ListObjectsV2(probeCtx, &oss.ListObjectsV2Request{
-		Bucket:  new(c.opts.Bucket),
-		MaxKeys: 1,
-	})
-	return err
+
+	probeURL := c.endpoint
+	if u, err := url.Parse(c.endpoint); err == nil && u.Host != "" {
+		if c.opts.UsePathStyle {
+			u.Path = "/" + strings.TrimLeft(c.opts.Bucket, "/") + "/"
+		} else {
+			u.Host = c.opts.Bucket + "." + u.Host
+			u.Path = "/"
+		}
+		probeURL = u.String()
+	}
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, probeURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.probeHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		return fmt.Errorf("OSS 端点暂不可用（HTTP %d）", resp.StatusCode)
+	}
+	return nil
 }
 
 func (c *OSSTransferClient) waitNetworkIfAllowed(ctx context.Context, cause error) error {
@@ -483,6 +761,30 @@ func consecutiveOSSPartOffset(nextPart int32, parts []oss.Part, partSize int64) 
 	return nextPart, true
 }
 
+func checkpointScanDirs(ckptDir string) []string {
+	if ckptDir == "" {
+		return nil
+	}
+	clean := filepath.Clean(ckptDir)
+	dirs := []string{clean}
+	if parent := filepath.Dir(clean); parent != "" && parent != clean {
+		dirs = append(dirs, parent)
+	}
+	return dirs
+}
+
+func ensureCheckpointDirWithSep(ckptDir string) string {
+	clean := filepath.Clean(ckptDir)
+	if clean == "" || clean == "." {
+		return ckptDir
+	}
+	sep := string(os.PathSeparator)
+	if strings.HasSuffix(clean, sep) {
+		return clean
+	}
+	return clean + sep
+}
+
 func clearOSSUploadCheckpoints(localPath, ckptDir string) {
 	if ckptDir == "" {
 		return
@@ -493,14 +795,16 @@ func clearOSSUploadCheckpoints(localPath, ckptDir string) {
 	}
 	srcHash := md5.Sum([]byte(absPath))
 	prefix := hex.EncodeToString(srcHash[:]) + "-"
-	entries, err := os.ReadDir(ckptDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
-			_ = os.Remove(filepath.Join(ckptDir, name))
+	for _, dir := range checkpointScanDirs(ckptDir) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
 		}
 	}
 }
@@ -521,74 +825,77 @@ func (c *OSSTransferClient) checkpointResumeBytes(ctx context.Context, localPath
 	prefix := hex.EncodeToString(srcHash[:]) + "-"
 	objectName := "oss://" + c.opts.Bucket + "/" + key
 
-	entries, err := os.ReadDir(ckptDir)
-	if err != nil {
-		return 0
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(ckptDir, name))
+	for _, dir := range checkpointScanDirs(ckptDir) {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
-		var cp ossUploadCheckpoint
-		if json.Unmarshal(data, &cp) != nil {
-			continue
-		}
-		if cp.Magic != oss.CheckpointMagic ||
-			cp.Data.FilePath != localPath ||
-			cp.Data.FileMeta.Size != info.Size() ||
-			cp.Data.FileMeta.LastModified != info.ModTime().String() ||
-			cp.Data.ObjectInfo.Name != objectName ||
-			cp.Data.PartSize != partSize ||
-			cp.Data.UploadInfo.UploadId == "" {
-			continue
-		}
-		encoded, err := json.Marshal(cp.Data)
-		if err != nil {
-			continue
-		}
-		sum := md5.Sum(encoded)
-		if cp.MD5 != hex.EncodeToString(sum[:]) {
-			continue
-		}
-		paginator := oss.NewListPartsPaginator(c.client, &oss.ListPartsRequest{
-			Bucket:   new(c.opts.Bucket),
-			Key:      new(key),
-			UploadId: new(cp.Data.UploadInfo.UploadId),
-		})
-		checkPart := int32(1)
-	outer:
-		for paginator.HasNext() {
-			page, err := paginator.NextPage(ctx)
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, oss.CheckpointFileSuffixUploader) {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(dir, name))
 			if err != nil {
-				return 0
+				continue
 			}
-			var consecutive bool
-			checkPart, consecutive = consecutiveOSSPartOffset(checkPart, page.Parts, partSize)
-			if !consecutive {
-				break outer
+			var cp ossUploadCheckpoint
+			if json.Unmarshal(data, &cp) != nil {
+				continue
 			}
+			if cp.Magic != oss.CheckpointMagic ||
+				cp.Data.FilePath != localPath ||
+				cp.Data.FileMeta.Size != info.Size() ||
+				cp.Data.FileMeta.LastModified != info.ModTime().String() ||
+				cp.Data.ObjectInfo.Name != objectName ||
+				cp.Data.PartSize != partSize ||
+				cp.Data.UploadInfo.UploadId == "" {
+				continue
+			}
+			encoded, err := json.Marshal(cp.Data)
+			if err != nil {
+				continue
+			}
+			sum := md5.Sum(encoded)
+			if cp.MD5 != hex.EncodeToString(sum[:]) {
+				continue
+			}
+			paginator := oss.NewListPartsPaginator(c.client, &oss.ListPartsRequest{
+				Bucket:   new(c.opts.Bucket),
+				Key:      new(key),
+				UploadId: new(cp.Data.UploadInfo.UploadId),
+			})
+			checkPart := int32(1)
+		outer:
+			for paginator.HasNext() {
+				page, err := paginator.NextPage(ctx)
+				if err != nil {
+					return 0
+				}
+				var consecutive bool
+				checkPart, consecutive = consecutiveOSSPartOffset(checkPart, page.Parts, partSize)
+				if !consecutive {
+					break outer
+				}
+			}
+			return int64(checkPart-1) * partSize
 		}
-		return int64(checkPart-1) * partSize
 	}
 	return 0
 }
 
 // UploadFileRequest 描述单文件上传至阿里云 OSS 的具名参数
 type UploadFileRequest struct {
-	LocalPath     string               // 本地文件绝对路径
-	Key           string               // OSS 对象 Key（含前缀与相对路径）
-	Size          int64                // 文件大小（字节）
-	SHA256        string               // 本地 SHA-256（写入 x-oss-meta-sha256）
-	CheckpointDir string               // .ucp 分片断点目录
-	ParallelLimit int                  // 当前允许的最大分片并发度
-	OnProgress    func(delta int64)    // 逻辑进度增量回调（含断点续传恢复与重试回滚）
-	OnTraffic     func(delta int64)    // 实际网络流量增量回调（不含已续传字节）
-	OnPlan        func(UploadPartPlan) // 通知本文件实际使用的分片计划
+	LocalPath     string                                           // 本地文件绝对路径
+	Key           string                                           // OSS 对象 Key（含前缀与相对路径）
+	Size          int64                                            // 文件大小（字节）
+	SHA256        string                                           // 本地 SHA-256（写入 x-oss-meta-sha256）
+	CheckpointDir string                                           // .ucp 分片断点目录
+	ParallelLimit int                                              // 当前允许的最大分片并发度
+	OnProgress    func(delta int64)                                // 逻辑进度增量回调（含断点续传恢复与重试回滚）
+	OnTraffic     func(delta int64)                                // 实际网络流量增量回调（不含已续传字节）
+	OnPlan        func(UploadPartPlan)                             // 通知本文件实际使用的分片计划
+	OnPartRetry   func(partNum string, statusCode int, err error)  // 可选：单片超时或瞬时故障触发自动重传时的诊断回调
 }
 
 // UploadFile 执行单文件上传（小文件直传 / 大文件自适应分片 + .ucp 续传 + 无进展看门狗）
@@ -638,7 +945,7 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 		// 单文件无字节进展看门狗：避免网络静默卡死占用槽位
 		wdDone := make(chan struct{})
 		go func() {
-			ticker := time.NewTicker(10 * time.Second)
+			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
 			defer close(wdDone)
 			for {
@@ -656,13 +963,53 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 			}
 		}()
 
+		var tracker *streamProgressTracker
+		uploadCtx := attemptCtx
+		if req.Size >= MultipartThreshold {
+			tracker = &streamProgressTracker{
+				onChunk: func(delta int64) {
+					lastProgressNs.Store(time.Now().UnixNano())
+					progMu.Lock()
+					reported += delta
+					progMu.Unlock()
+					if req.OnProgress != nil {
+						req.OnProgress(delta)
+					}
+					if req.OnTraffic != nil {
+						req.OnTraffic(delta)
+					}
+				},
+				onRollback: func(delta int64) {
+					progMu.Lock()
+					if delta > reported {
+						delta = reported
+					}
+					reported -= delta
+					progMu.Unlock()
+					if delta > 0 && req.OnProgress != nil {
+						req.OnProgress(-delta)
+					}
+				},
+				onPartErr: func(partNum string, statusCode int, err error) {
+					if req.OnPartRetry == nil || attemptCtx.Err() != nil {
+						return
+					}
+					if LooksNetwork(err) || statusCode == http.StatusRequestTimeout || statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError {
+						req.OnPartRetry(partNum, statusCode, err)
+					}
+				},
+			}
+			uploadCtx = withStreamProgress(attemptCtx, tracker)
+		}
+
 		uploader := oss.NewUploader(c.client, func(uo *oss.UploaderOptions) {
 			uo.PartSize = plan.PartSize
 			uo.ParallelNum = plan.Parallel
 			uo.LeavePartsOnError = true
 			if useCheckpoint {
 				uo.EnableCheckpoint = true
-				uo.CheckpointDir = req.CheckpointDir
+				// SDK 内部会对其再做一次 filepath.Dir，附带路径分隔符确保 .ucp 准确落入目标子目录
+				uo.CheckpointDir = ensureCheckpointDirWithSep(req.CheckpointDir)
 			}
 		})
 
@@ -678,19 +1025,32 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 				}
 				lastProgressNs.Store(time.Now().UnixNano())
 				progMu.Lock()
-				reported += inc
 				// 断点续传恢复瞬间 SDK 会一次性上报历史已传字节，不计入实时网络流量
-				skipTraffic := resumePending && inc == resumeBytes && transferred == resumeBytes
+				isResume := resumePending && inc == resumeBytes && transferred == resumeBytes
 				resumePending = false
-				progMu.Unlock()
-				if req.OnProgress != nil {
-					req.OnProgress(inc)
-				}
-				if skipTraffic {
+				if isResume {
+					reported += inc
+					progMu.Unlock()
+					if req.OnProgress != nil {
+						req.OnProgress(inc)
+					}
 					return
 				}
+				rem := inc
+				if tracker != nil {
+					rem = tracker.reconcileConfirmed(inc)
+				}
+				if rem <= 0 {
+					progMu.Unlock()
+					return
+				}
+				reported += rem
+				progMu.Unlock()
+				if req.OnProgress != nil {
+					req.OnProgress(rem)
+				}
 				if req.OnTraffic != nil {
-					req.OnTraffic(inc)
+					req.OnTraffic(rem)
 				}
 			},
 		}
@@ -704,10 +1064,10 @@ func (c *OSSTransferClient) UploadFile(ctx context.Context, req UploadFileReques
 				return openErr
 			}
 			putReq.Body = f
-			_, uerr = c.client.PutObject(attemptCtx, putReq)
+			_, uerr = c.client.PutObject(uploadCtx, putReq)
 			_ = f.Close()
 		} else {
-			_, uerr = uploader.UploadFile(attemptCtx, putReq, req.LocalPath)
+			_, uerr = uploader.UploadFile(uploadCtx, putReq, req.LocalPath)
 		}
 
 		cancelAttempt()

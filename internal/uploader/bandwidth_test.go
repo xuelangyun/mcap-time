@@ -45,14 +45,29 @@ func TestDynamicLimiterAndAdaptivePlan(t *testing.T) {
 	lim.Release()
 	lim.Release()
 
-	// 验证自适应分片计划
+	// 验证 8 MiB 标准分片与按总流预算平摊并发计划
 	small := BuildUploadPartPlan(4*1024*1024, 8)
 	if small.PartCount != 1 || small.Parallel != 1 {
 		t.Fatalf("小文件应直传: %+v", small)
 	}
 	large := BuildUploadPartPlan(2*1024*1024*1024, 12)
-	if large.PartSize < adaptiveMinPartSize || large.PartCount <= 1 || large.Parallel <= 1 {
-		t.Fatalf("大文件分片计划异常: %+v", large)
+	if large.PartSize != DefaultPartSize || large.PartCount != 256 || large.Parallel != 12 {
+		t.Fatalf("2 GiB 大文件应采用 8 MiB 分片与 12 路单包上限: %+v", large)
+	}
+	// 超过 10000 片阈值（>78 GiB）时应自动抬升分片尺寸满足 OSS 硬上限
+	huge := BuildUploadPartPlan(90*1024*1024*1024, 12)
+	if huge.PartSize <= DefaultPartSize || huge.PartCount >= 10000 {
+		t.Fatalf("超大文件应自动抬升分片避免超过 10000 片: %+v", huge)
+	}
+	// 验证多包并发总流预算（单包 12 路、4 包每包 8 路、6 包每包 5 路）
+	if got := CalcPerFileParallelLimit(1); got != 12 {
+		t.Fatalf("1 包并发单文件流上限期望 12，实际 %d", got)
+	}
+	if got := CalcPerFileParallelLimit(4); got != 8 {
+		t.Fatalf("4 包并发单文件流上限期望 8，实际 %d", got)
+	}
+	if got := CalcPerFileParallelLimit(6); got != 5 {
+		t.Fatalf("6 包并发单文件流上限期望 5，实际 %d", got)
 	}
 }
 

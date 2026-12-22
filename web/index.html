@@ -389,7 +389,7 @@
               <progress id="uploadTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="当前目录传输总进度"></progress>
               <div class="upload-progress-sub">
                 <span id="uploadQueueDetail">活跃 0 · 等待 0 · 暂停或重试 0</span>
-                <span class="mono" id="uploadTuneDetail">分片自动分配（4~64 MiB，1~12 路）</span>
+                <span class="mono" id="uploadTuneDetail">8 MiB 分片 · 按并发包数自动分配流数（总计约 24~32 路）</span>
               </div>
             </div>
           </div>
@@ -503,7 +503,7 @@
             <input type="number" id="upSetNetWaitMinutes" min="0" max="1440" step="1" required>
           </label>
         </div>
-        <p class="dialog-hint">分片大小（4~64 MiB）与单文件分片并发（1~12 路）按文件大小自动计算分配，无需手动调优。</p>
+        <p class="dialog-hint">默认采用 8 MiB 标准分片，并按并发包数自动平摊总分片流（单文件 1~12 路、总计约 24~32 路），无需手动调优。</p>
         <p class="error-banner" id="upSetError" role="alert" hidden></p>
         <div class="dialog-footer dialog-footer-end">
           <div class="dialog-actions">

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -197,5 +198,129 @@ func TestOSSTransferClientDirectAndMultipartMetadata(t *testing.T) {
 	}
 	if len(mock.sawSTSTokens) == 0 || mock.sawSTSTokens[0] != "sts-token-xyz" {
 		t.Fatalf("未观察到 STS Token 请求头: %+v", mock.sawSTSTokens)
+	}
+}
+
+func TestOSSTransferStreamingProgressRollbackAndHeadProbe(t *testing.T) {
+	mock := newMockOSSServer()
+	var part2FailOnce atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Query().Get("uploadId") != "" && r.URL.Query().Get("partNumber") == "2" {
+			if part2FailOnce.CompareAndSwap(false, true) {
+				// 读入部分请求体后模拟 503 抖动，验证流式进度准确回滚且触发重传诊断回调
+				_, _ = io.CopyN(io.Discard, r.Body, 256*1024)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	cli, err := NewOSSTransferClient(OSSClientOptions{
+		Endpoint:        srv.URL,
+		Region:          AllowedRegion,
+		Bucket:          AllowedBucket,
+		AccessKeyID:     "sts-ak",
+		AccessKeySecret: "sts-sk",
+		SecurityToken:   "sts-token-stream",
+		NetWaitMinutes:  0,
+		UsePathStyle:    true,
+		HTTPClient:      srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("创建 OSSTransferClient 失败: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	bigSize := int(MultipartThreshold + 2*1024*1024)
+	bigData := bytes.Repeat([]byte("B"), bigSize)
+	bigSum := sha256.Sum256(bigData)
+	bigHex := hex.EncodeToString(bigSum[:])
+	bigFile := filepath.Join(tmpDir, "stream.FIN.mcap")
+	if err := os.WriteFile(bigFile, bigData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var progMu sync.Mutex
+	var progSum int64
+	var progEvents int
+	var rollbackSeen bool
+	var retriedPart string
+
+	if err := cli.UploadFile(context.Background(), UploadFileRequest{
+		LocalPath:     bigFile,
+		Key:           "sup/task/ep/stream.FIN.mcap",
+		Size:          int64(bigSize),
+		SHA256:        bigHex,
+		CheckpointDir: filepath.Join(tmpDir, "ckpt"),
+		ParallelLimit: 4,
+		OnProgress: func(delta int64) {
+			progMu.Lock()
+			progSum += delta
+			progEvents++
+			if delta < 0 {
+				rollbackSeen = true
+			}
+			progMu.Unlock()
+		},
+		OnPartRetry: func(partNum string, statusCode int, _ error) {
+			progMu.Lock()
+			if retriedPart == "" {
+				retriedPart = partNum
+			}
+			progMu.Unlock()
+		},
+	}); err != nil {
+		t.Fatalf("分片流式上传失败: %v", err)
+	}
+
+	progMu.Lock()
+	gotSum := progSum
+	gotEvents := progEvents
+	gotRollback := rollbackSeen
+	gotRetried := retriedPart
+	progMu.Unlock()
+
+	if gotSum != int64(bigSize) {
+		t.Fatalf("流式进度累计应精确等于文件大小 %d，实际 %d", bigSize, gotSum)
+	}
+	if gotEvents <= 4 {
+		t.Fatalf("期望流式字节回调触发多次，实际仅 %d 次", gotEvents)
+	}
+	if !gotRollback {
+		t.Fatalf("单片 503 失败重传时应触发逻辑进度回滚")
+	}
+	if gotRetried != "2" {
+		t.Fatalf("期望记录分片 #2 重传回调，实际 %q", gotRetried)
+	}
+
+	// 验证 testBucket 对 403（受限 STS 无桶根 ListObjects 权限）视为网络连通，对 503 视为不可用
+	var probeStatus atomic.Int32
+	probeStatus.Store(http.StatusForbidden)
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(probeStatus.Load()))
+	}))
+	defer probeSrv.Close()
+
+	probeCli, err := NewOSSTransferClient(OSSClientOptions{
+		Endpoint:        probeSrv.URL,
+		Region:          AllowedRegion,
+		Bucket:          AllowedBucket,
+		AccessKeyID:     "sts-ak",
+		AccessKeySecret: "sts-sk",
+		SecurityToken:   "sts-tok",
+		UsePathStyle:    true,
+		HTTPClient:      probeSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("创建探测客户端失败: %v", err)
+	}
+	if err := probeCli.testBucket(context.Background()); err != nil {
+		t.Fatalf("HEAD 返回 403 时应判定 OSS 网关连通，实际报错: %v", err)
+	}
+	probeStatus.Store(http.StatusServiceUnavailable)
+	if err := probeCli.testBucket(context.Background()); err == nil {
+		t.Fatalf("HEAD 返回 503 时应判定 OSS 端点暂不可用")
 	}
 }

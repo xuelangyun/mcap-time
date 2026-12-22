@@ -1147,7 +1147,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     addSection("并发与自适应分片策略", [
       ["同时上传数据包数", `${ossCfg.concurrency} 包`],
       ["分片阈值", formatBytes(ossCfg.multipartThresholdBytes || 16 * 1024 * 1024)],
-      ["分片与并发分配规则", ossCfg.partAllocationRule || "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB 自适应分片并分配 1~12 路并发"],
+      ["分片与并发分配规则", ossCfg.partAllocationRule || "< 16 MiB 直传；>= 16 MiB 采用 8 MiB 标准分片，按并发包数自动平摊总流数（单文件 1~12 路，总计约 24~32 路）"],
       ["断网等待上限", `${ossCfg.netWaitMinutes} 分钟`]
     ]);
   }
@@ -1342,7 +1342,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
       el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
       const slotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
-      el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 分片自动分配（4~64 MiB，1~12 路）`;
+      el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 8 MiB 分片 · 自动流数（约 24~32 路）`;
     }
 
     setText(el.upKpiPassDuration, formatSecHMS(sum.passDurationSeconds));

@@ -29,12 +29,20 @@ const (
 	DefaultUploadConcurrency = 4
 	// MaxUploadConcurrency 允许配置的最大同时上传数据包数量
 	MaxUploadConcurrency = 6
-	// MaxPartParallel 单文件分片并发硬上限（按分片数自动阶梯分配 1~12 路）
+	// MaxPartParallel 单文件分片并发硬上限（单包最高 12 路，多包按总流数预算自动平摊）
 	MaxPartParallel = 12
+	// TargetTotalPartStreams 多包并发时的总分片流预算上限（避免连接过度膨胀引发拥塞与尾片拖慢）
+	TargetTotalPartStreams = 32
+	// DefaultPartSize 标准分片大小（8 MiB，仅超大文件逼近 OSS 10000 分片上限时自动抬升）
+	DefaultPartSize int64 = 8 * 1024 * 1024
 	// MultipartThreshold 触发分片上传的文件大小阈值（16 MiB）
 	MultipartThreshold int64 = 16 * 1024 * 1024
-	// StallTimeout 单文件无字节进展看门狗超时
-	StallTimeout = 180 * time.Second
+	// SocketReadTimeout 单条 OSS 连接空闲读超时（防半开死连接久挂）
+	SocketReadTimeout = 35 * time.Second
+	// SocketWriteTimeout 单条 OSS 连接空闲写超时（防单分片写卡死拖慢整包）
+	SocketWriteTimeout = 30 * time.Second
+	// StallTimeout 单文件无真实字节进展看门狗超时（接入流式进度后可快速识别真卡死）
+	StallTimeout = 60 * time.Second
 )
 
 // UploadSettings 描述上传模块的持久化设置

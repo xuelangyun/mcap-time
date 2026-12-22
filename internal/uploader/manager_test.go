@@ -1520,4 +1520,229 @@ func TestManagerLightweightStatusMethods(t *testing.T) {
 	if busy, reason := mgr.BusyStatus(); !busy || reason != "当前有 2 条数据正在上传" {
 		t.Fatalf("活跃上传时 BusyStatus 异常: (%v, %q)", busy, reason)
 	}
+	mgr.mu.Lock()
+	mgr.finalizing = map[string]*activeTaskHandle{"task/ep-3": {}}
+	mgr.mu.Unlock()
+	if got := mgr.ActiveCount(); got != 3 {
+		t.Fatalf("包含收尾队列时 ActiveCount 期望 3，实际 %d", got)
+	}
+}
+
+func TestManagerDecoupledFinalizationReleasesTransferSlot(t *testing.T) {
+	mockOSS := newMockOSSServer()
+	ossSrv := httptest.NewServer(mockOSS)
+	defer ossSrv.Close()
+
+	ep1CompleteEntered := make(chan struct{})
+	releaseEp1Complete := make(chan struct{})
+	var ep1CompleteOnce sync.Once
+
+	var cloudMu sync.Mutex
+	authorizedMap := make(map[string]string)
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: "1.2.19",
+				LatestVersion:   "1.2.19",
+				LeaseSeconds:    30,
+				Suppliers:       []CloudSupplier{{Name: "测试供应商", Abbr: "testsup"}},
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-pipe",
+				"user": CloudUser{
+					ID:           "user-pipe",
+					Username:     "inspector-pipe",
+					Supplier:     "测试供应商",
+					SupplierAbbr: "testsup",
+				},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user": CloudUser{
+					ID:           "user-pipe",
+					Username:     "inspector-pipe",
+					Supplier:     "测试供应商",
+					SupplierAbbr: "testsup",
+				},
+				"tasks": []CloudTask{{ID: "PRT-001", Name: "抓取", SceneName: "scene_a"}},
+			})
+		case "/api/logout", "/api/packages", "/api/uploads/progress":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Reviews: []CloudReviewRecord{
+					{ID: "rev-1", SourceID: "PRT-001/ep-pipe-1", Status: "pass", UserID: "user-pipe"},
+					{ID: "rev-2", SourceID: "PRT-001/ep-pipe-2", Status: "pass", UserID: "user-pipe"},
+				},
+			})
+		case "/api/uploads/authorize":
+			var req UploadAuthorizeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			upID := "up-pipe-1"
+			if req.RelativeDirectory == "PRT-001/ep-pipe-2" {
+				upID = "up-pipe-2"
+			}
+			cloudMu.Lock()
+			authorizedMap[upID] = req.RelativeDirectory
+			cloudMu.Unlock()
+			_ = json.NewEncoder(w).Encode(UploadAuthorizeResponse{
+				Status:   "authorized",
+				UploadID: upID,
+				Bucket:   AllowedBucket,
+				Region:   AllowedRegion,
+				Endpoint: PublicOSSEndpoint,
+				Prefix:   "testsup/" + req.RelativeDirectory + "/",
+				Credentials: &STSCredentials{
+					AccessKeyID:     "ak-pipe",
+					AccessKeySecret: "sk-pipe",
+					SecurityToken:   "sts-pipe",
+				},
+			})
+		case "/api/uploads/up-pipe-1/complete":
+			ep1CompleteOnce.Do(func() { close(ep1CompleteEntered) })
+			select {
+			case <-releaseEp1Complete:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"upload": map[string]any{"uploadId": "up-pipe-1", "completedAt": "2026-12-22T10:00:01Z"},
+			})
+		case "/api/uploads/up-pipe-2/complete":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"upload": map[string]any{"uploadId": "up-pipe-2", "completedAt": "2026-12-22T10:00:02Z"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dataRoot := filepath.Join(t.TempDir(), "data_original")
+	for _, epUUID := range []string{"ep-pipe-1", "ep-pipe-2"} {
+		epDir := filepath.Join(dataRoot, "PRT-001", epUUID)
+		if err := os.MkdirAll(epDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(epDir, epUUID+".FIN.mcap"), []byte("mcap-data-"+epUUID), 0o600)
+		_ = os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"`+epUUID+`","task-id":"PRT-001","operator-id":"op01"}`), 0o600)
+		_ = os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"status":"pass","episode_uuid":"`+epUUID+`","inspector":{"id":"user-pipe","username":"inspector-pipe"}}`), 0o600)
+		_ = os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o600)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:            t.TempDir(),
+		CloudHTTPClient:     cloudSrv.Client(),
+		OSSHTTPClient:       ossSrv.Client(),
+		OverrideOSSEndpoint: ossSrv.URL,
+		UseOSSPathStyle:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:        cloudSrv.URL,
+		ClientVersion: "1.2.19",
+		Concurrency:   1, // 仅 1 个传输槽，验证包 1 进入收尾确认后立即释放传输槽给包 2
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector-pipe", Password: "password123"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.OpenRoot(context.Background(), dataRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Reconcile(context.Background(), ReconcileOptions{Retry: true, Enqueue: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 等待包 1 卡在 /complete 收尾阶段
+	select {
+	case <-ep1CompleteEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("等待 ep-pipe-1 进入 /complete 超时")
+	}
+
+	// 在包 1 尚未完成 /complete 时，包 2 必须已经被调度完成 OSS 上传和自己的 /complete
+	deadline := time.Now().Add(10 * time.Second)
+	ep2Done := false
+	for time.Now().Before(deadline) {
+		if st, ok := mgr.cloud.GetUploadState("PRT-001/ep-pipe-2"); ok && st.Status == "completed" {
+			ep2Done = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !ep2Done {
+		close(releaseEp1Complete)
+		t.Fatalf("并发为 1 且包 1 阻塞在 /complete 时，包 2 未立即接管传输槽完成上传")
+	}
+
+	// 放行包 1 的 /complete，验证两包均完成且生成回执
+	close(releaseEp1Complete)
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st1, _ := mgr.cloud.GetUploadState("PRT-001/ep-pipe-1")
+		if st1.Status == "completed" && mgr.ActiveCount() == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if st1, _ := mgr.cloud.GetUploadState("PRT-001/ep-pipe-1"); st1.Status != "completed" {
+		t.Fatalf("放行后 ep-pipe-1 应完成，实际状态=%s err=%s", st1.Status, st1.Error)
+	}
+	for _, epUUID := range []string{"ep-pipe-1", "ep-pipe-2"} {
+		if _, err := os.Stat(filepath.Join(dataRoot, "PRT-001", epUUID, ".qc_upload.json")); err != nil {
+			t.Fatalf("未生成 %s 的 .qc_upload.json 回执: %v", epUUID, err)
+		}
+	}
+}
+
+func TestSelectQueuedRowsBalancedAcrossRoots(t *testing.T) {
+	cloudCli, err := NewCloudClient(CloudClientOptions{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{
+		cloud:      cloudCli,
+		queue:      make(map[string]EpisodeRow),
+		queueOrder: make(map[string]uint64),
+		active:     make(map[string]*activeTaskHandle),
+		finalizing: make(map[string]*activeTaskHandle),
+	}
+	// 即使目录 1 任务名字典序全排在目录 2 前面，在按盘均衡调度下仍应跨盘交错选取
+	rows := []EpisodeRow{
+		{ID: "PRT-100/ep-a1", Root: `E:\rosbagdata\data_original`},
+		{ID: "PRT-100/ep-a2", Root: `E:\rosbagdata\data_original`},
+		{ID: "PRT-900/ep-b1", Root: `F:\rosbagdata\data_original`},
+		{ID: "PRT-900/ep-b2", Root: `F:\rosbagdata\data_original`},
+	}
+	mgr.mu.Lock()
+	for i, r := range rows {
+		mgr.queue[r.ID] = r
+		mgr.queueOrder[r.ID] = uint64(i + 1)
+	}
+	picked := mgr.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
+		nowMs: time.Now().UnixMilli(),
+		limit: 2,
+		prune: false,
+	})
+	mgr.mu.Unlock()
+
+	if len(picked) != 2 {
+		t.Fatalf("期望挑选 2 条，实际 %d", len(picked))
+	}
+	if picked[0].Root == picked[1].Root {
+		t.Fatalf("多盘排队时前 2 条应跨盘交错调度，实际都落在 %s: %+v", picked[0].Root, picked)
+	}
 }

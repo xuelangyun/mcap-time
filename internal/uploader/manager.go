@@ -34,9 +34,22 @@ type ManagerOptions struct {
 }
 
 type activeTaskHandle struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	plan   UploadPartPlan
+	cancel  context.CancelFunc
+	done    chan struct{}
+	plan    UploadPartPlan
+	diskKey string
+}
+
+// episodeFinalizeJob 描述已完成 OSS 传输、移交独立收尾队列执行二次校验、/complete 与回执落盘的上下文
+type episodeFinalizeJob struct {
+	row          EpisodeRow
+	metaBundle   EpisodeMetadataBundle
+	authResp     UploadAuthorizeResponse
+	diskManifest []ManifestEntry
+	totalBytes   int64
+	startedAt    time.Time
+	prepStart    time.Time
+	transferDur  time.Duration
 }
 
 type lastOSSAuthSummary struct {
@@ -81,7 +94,10 @@ type Manager struct {
 	mu                   sync.Mutex
 	closeOnce            sync.Once
 	queue                map[string]EpisodeRow
+	queueOrder           map[string]uint64
+	queueSeq             uint64
 	active               map[string]*activeTaskHandle
+	finalizing           map[string]*activeTaskHandle
 	queueEpoch           uint64
 	cancelled            map[string]bool
 	batchDoneBytes       int64
@@ -154,6 +170,13 @@ func fileConcurrencyForPackages(pkgConcurrency int) int {
 	return n
 }
 
+func finalizingLimitForPackages(pkgConcurrency int) int {
+	if pkgConcurrency < 1 {
+		pkgConcurrency = DefaultUploadConcurrency
+	}
+	return max(pkgConcurrency*2, 8)
+}
+
 // NewManager 创建并启动独立数据上传总控管理器
 func NewManager(opts ManagerOptions) (*Manager, error) {
 	dir := strings.TrimSpace(opts.StateDir)
@@ -178,9 +201,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		library:   NewUploadLibraryWithStore(opts.Store),
 		hashCache: NewHashCache(2048),
 		meter:     NewMeterWithWindow(30.0),
-		queue:     make(map[string]EpisodeRow),
-		active:    make(map[string]*activeTaskHandle),
-		cancelled: make(map[string]bool),
+		queue:      make(map[string]EpisodeRow),
+		queueOrder: make(map[string]uint64),
+		active:     make(map[string]*activeTaskHandle),
+		finalizing: make(map[string]*activeTaskHandle),
+		cancelled:  make(map[string]bool),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
@@ -647,6 +672,7 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	}
 	m.mu.Lock()
 	m.queue = make(map[string]EpisodeRow)
+	m.queueOrder = make(map[string]uint64)
 	m.queueEpoch++
 	m.batchDoneBytes = 0
 	m.lastAuth = lastOSSAuthSummary{}
@@ -836,7 +862,7 @@ func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnaps
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
 	m.mu.Lock()
-	if len(m.active) == 0 && len(m.queue) == 0 {
+	if len(m.active) == 0 && len(m.finalizing) == 0 && len(m.queue) == 0 {
 		m.batchDoneBytes = 0
 	}
 	m.mu.Unlock()
@@ -896,6 +922,7 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 	for id, row := range m.queue {
 		if pathCompareKey(row.Root) == key {
 			delete(m.queue, id)
+			delete(m.queueOrder, id)
 			m.queueEpoch++
 		}
 	}
@@ -965,13 +992,19 @@ func (m *Manager) CancelID(id string) LiveStateSnapshot {
 	m.cancelled[normID] = true
 	if _, existed := m.queue[normID]; existed {
 		delete(m.queue, normID)
+		delete(m.queueOrder, normID)
 		m.queueEpoch++
 	}
 	handle := m.active[normID]
+	finHandle := m.finalizing[normID]
 	m.mu.Unlock()
 	if handle != nil {
 		handle.cancel()
 		<-handle.done
+	}
+	if finHandle != nil {
+		finHandle.cancel()
+		<-finHandle.done
 	}
 	m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
 		st.Status = "cancelled"
@@ -1094,6 +1127,10 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 		m.mu.Unlock()
 		return false, nil
 	}
+	if _, isFin := m.finalizing[row.ID]; isFin {
+		m.mu.Unlock()
+		return false, nil
+	}
 	if _, inQ := m.queue[row.ID]; inQ {
 		st, _ := m.cloud.GetUploadState(row.ID)
 		if st.Status != "error" && st.Status != "paused" {
@@ -1101,9 +1138,13 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 			return false, nil
 		}
 	}
-	startingFreshBatch := len(m.active) == 0 && len(m.queue) == 0
+	startingFreshBatch := len(m.active) == 0 && len(m.finalizing) == 0 && len(m.queue) == 0
 	if startingFreshBatch {
 		m.batchDoneBytes = 0
+	}
+	if _, existed := m.queue[row.ID]; !existed {
+		m.queueSeq++
+		m.queueOrder[row.ID] = m.queueSeq
 	}
 	m.queue[row.ID] = row
 	m.queueEpoch++
@@ -1129,8 +1170,161 @@ func (m *Manager) isReserved(id string) bool {
 	if _, ok := m.active[id]; ok {
 		return true
 	}
+	if _, ok := m.finalizing[id]; ok {
+		return true
+	}
 	_, ok := m.queue[id]
 	return ok
+}
+
+func (m *Manager) isPaused() bool {
+	m.mu.Lock()
+	paused := m.paused
+	m.mu.Unlock()
+	return paused
+}
+
+func (m *Manager) enqueueBackLocked(row EpisodeRow) {
+	if _, existed := m.queue[row.ID]; !existed {
+		m.queueSeq++
+		m.queueOrder[row.ID] = m.queueSeq
+	}
+	m.queue[row.ID] = row
+	m.queueEpoch++
+}
+
+func episodeDiskKey(row EpisodeRow) string {
+	dir := strings.TrimSpace(row.Root)
+	if dir == "" {
+		dir = row.Directory
+	}
+	key, _ := resolveDiskIdentity(dir)
+	if key == "" {
+		return "__default__"
+	}
+	return key
+}
+
+// queuedSelectionOptions 描述按物理盘均衡挑选待传条目的具名参数
+type queuedSelectionOptions struct {
+	nowMs    int64
+	limit    int
+	prune    bool
+	skipList []string
+}
+
+// selectQueuedRowsBalancedLocked 按当前活跃盘负载最少优先、同盘保持入队 FIFO 的策略挑选待传条目，避免多盘并发扎堆同一块盘
+func (m *Manager) selectQueuedRowsBalancedLocked(opts queuedSelectionOptions) []EpisodeRow {
+	if opts.limit <= 0 || len(m.queue) == 0 {
+		return nil
+	}
+	var skipSet map[string]struct{}
+	if len(opts.skipList) > 0 {
+		skipSet = make(map[string]struct{}, len(opts.skipList))
+		for _, id := range opts.skipList {
+			skipSet[id] = struct{}{}
+		}
+	}
+
+	type queuedItem struct {
+		row   EpisodeRow
+		order uint64
+	}
+	byDisk := make(map[string][]queuedItem, 4)
+	for id, row := range m.queue {
+		if _, isActive := m.active[id]; isActive {
+			continue
+		}
+		if _, isFin := m.finalizing[id]; isFin {
+			continue
+		}
+		if skipSet != nil {
+			if _, skipped := skipSet[id]; skipped {
+				continue
+			}
+		}
+		st, _ := m.cloud.GetUploadState(id)
+		if st.ManualRetryOnly {
+			if opts.prune {
+				delete(m.queue, id)
+				delete(m.queueOrder, id)
+				m.queueEpoch++
+			}
+			continue
+		}
+		if st.RetryAtUnixMs > opts.nowMs {
+			continue
+		}
+		if st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
+			if opts.prune {
+				delete(m.queue, id)
+				delete(m.queueOrder, id)
+				m.queueEpoch++
+			}
+			continue
+		}
+		dk := episodeDiskKey(row)
+		byDisk[dk] = append(byDisk[dk], queuedItem{
+			row:   row,
+			order: m.queueOrder[id],
+		})
+	}
+	if len(byDisk) == 0 {
+		return nil
+	}
+
+	diskKeys := make([]string, 0, len(byDisk))
+	for dk, items := range byDisk {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].order != items[j].order {
+				return items[i].order < items[j].order
+			}
+			return items[i].row.ID < items[j].row.ID
+		})
+		byDisk[dk] = items
+		diskKeys = append(diskKeys, dk)
+	}
+	sort.Strings(diskKeys)
+
+	diskLoad := make(map[string]int, len(diskKeys)+len(m.active))
+	for _, h := range m.active {
+		if h != nil && h.diskKey != "" {
+			diskLoad[h.diskKey]++
+		}
+	}
+
+	picked := make([]EpisodeRow, 0, min(opts.limit, len(m.queue)))
+	for len(picked) < opts.limit {
+		bestDisk := ""
+		bestLoad := 0
+		bestOrder := uint64(0)
+		bestID := ""
+		for _, dk := range diskKeys {
+			items := byDisk[dk]
+			if len(items) == 0 {
+				continue
+			}
+			load := diskLoad[dk]
+			head := items[0]
+			if bestDisk == "" ||
+				load < bestLoad ||
+				(load == bestLoad && head.order < bestOrder) ||
+				(load == bestLoad && head.order == bestOrder && head.row.ID < bestID) {
+				bestDisk = dk
+				bestLoad = load
+				bestOrder = head.order
+				bestID = head.row.ID
+			}
+		}
+		if bestDisk == "" {
+			break
+		}
+		items := byDisk[bestDisk]
+		picked = append(picked, items[0].row)
+		byDisk[bestDisk] = items[1:]
+		diskLoad[bestDisk]++
+	}
+	return picked
 }
 
 func (m *Manager) onCloudStateChanged() {
@@ -1147,8 +1341,11 @@ func (m *Manager) onCloudStateChanged() {
 
 func (m *Manager) cancelActiveTasks() {
 	m.mu.Lock()
-	handles := make([]*activeTaskHandle, 0, len(m.active))
+	handles := make([]*activeTaskHandle, 0, len(m.active)+len(m.finalizing))
 	for _, h := range m.active {
+		handles = append(handles, h)
+	}
+	for _, h := range m.finalizing {
 		handles = append(handles, h)
 	}
 	m.mu.Unlock()
@@ -1158,17 +1355,25 @@ func (m *Manager) cancelActiveTasks() {
 }
 
 func (m *Manager) stopActiveTasks() {
-	m.mu.Lock()
-	handles := make([]*activeTaskHandle, 0, len(m.active))
-	for _, h := range m.active {
-		handles = append(handles, h)
-	}
-	m.mu.Unlock()
-	for _, h := range handles {
-		h.cancel()
-	}
-	for _, h := range handles {
-		<-h.done
+	for {
+		m.mu.Lock()
+		handles := make([]*activeTaskHandle, 0, len(m.active)+len(m.finalizing))
+		for _, h := range m.active {
+			handles = append(handles, h)
+		}
+		for _, h := range m.finalizing {
+			handles = append(handles, h)
+		}
+		m.mu.Unlock()
+		if len(handles) == 0 {
+			return
+		}
+		for _, h := range handles {
+			h.cancel()
+		}
+		for _, h := range handles {
+			<-h.done
+		}
 	}
 }
 
@@ -1178,67 +1383,62 @@ func (m *Manager) wake() {
 		return
 	}
 	settings := m.Settings()
+	finLimit := finalizingLimitForPackages(settings.Concurrency)
 
 	m.mu.Lock()
 	if m.paused {
 		m.mu.Unlock()
 		return
 	}
-	nowMs := time.Now().UnixMilli()
-	ids := make([]string, 0, len(m.queue))
-	for id := range m.queue {
-		ids = append(ids, id)
+	slots := settings.Concurrency - len(m.active)
+	if len(m.finalizing) >= finLimit {
+		slots = 0
 	}
-	sort.Strings(ids)
+	if slots > 0 {
+		selected := m.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
+			nowMs: time.Now().UnixMilli(),
+			limit: slots,
+			prune: true,
+		})
+		for _, row := range selected {
+			delete(m.queue, row.ID)
+			delete(m.queueOrder, row.ID)
 
-	for _, id := range ids {
-		if len(m.active) >= settings.Concurrency {
-			break
-		}
-		if _, isActive := m.active[id]; isActive {
-			continue
-		}
-		st, _ := m.cloud.GetUploadState(id)
-		if st.ManualRetryOnly {
-			delete(m.queue, id)
+			taskCtx, cancel := context.WithCancel(m.ctx)
+			handle := &activeTaskHandle{
+				cancel:  cancel,
+				done:    make(chan struct{}),
+				diskKey: episodeDiskKey(row),
+			}
+			m.active[row.ID] = handle
 			m.queueEpoch++
-			continue
+			m.bgWG.Add(1)
+			go func(ep EpisodeRow, tctx context.Context, h *activeTaskHandle) {
+				defer m.bgWG.Done()
+				var handoff *episodeFinalizeJob
+				defer func() {
+					if handoff != nil {
+						m.startFinalizingJob(handoff, h)
+						h.cancel()
+						close(h.done)
+						m.wake()
+						m.sse.NotifyTaskPatch(ep.ID)
+						return
+					}
+					h.cancel()
+					close(h.done)
+					m.mu.Lock()
+					if cur, ok := m.active[ep.ID]; ok && cur == h {
+						delete(m.active, ep.ID)
+						m.queueEpoch++
+					}
+					m.mu.Unlock()
+					m.wake()
+					m.sse.NotifyTaskPatch(ep.ID)
+				}()
+				handoff = m.processEpisode(tctx, ep, h)
+			}(row, taskCtx, handle)
 		}
-		if st.RetryAtUnixMs > nowMs {
-			continue
-		}
-		if st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
-			delete(m.queue, id)
-			m.queueEpoch++
-			continue
-		}
-		row := m.queue[id]
-		delete(m.queue, id)
-
-		taskCtx, cancel := context.WithCancel(m.ctx)
-		handle := &activeTaskHandle{
-			cancel: cancel,
-			done:   make(chan struct{}),
-		}
-		m.active[id] = handle
-		m.queueEpoch++
-		m.bgWG.Add(1)
-		go func(ep EpisodeRow, tctx context.Context, h *activeTaskHandle) {
-			defer m.bgWG.Done()
-			defer func() {
-				h.cancel()
-				close(h.done)
-				m.mu.Lock()
-				if cur, ok := m.active[ep.ID]; ok && cur == h {
-					delete(m.active, ep.ID)
-					m.queueEpoch++
-				}
-				m.mu.Unlock()
-				m.wake()
-				m.sse.NotifyTaskPatch(ep.ID)
-			}()
-			m.processEpisode(tctx, ep, h)
-		}(row, taskCtx, handle)
 	}
 	shouldPrehash := len(m.queue) > 0
 	m.mu.Unlock()
@@ -1311,10 +1511,10 @@ func (m *Manager) waitForActiveHashing(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
-// runPrehashLoop 在后台单线程顺序预计算队列中下一批待传条目的文件 SHA-256 写入 hashCache，
-// 让任务切换时 CreateManifest 直接命中缓存，同时避免并发读盘争抢外接 SSD。
+// runPrehashLoop 在后台持续预热即将出队的下一批待传条目 SHA-256 写入 hashCache：
+// 按与 wake 相同的多盘均衡顺序挑包，读块期间遇活跃任务需要哈希立即释放盘锁让路，并在有活跃上传时轻度限速防抢占 SSD 读带宽。
 func (m *Manager) runPrehashLoop() {
-	warmed := make(map[string]struct{}, 16)
+	warmed := make(map[string]struct{}, 32)
 	for {
 		if !m.waitForActiveHashing(m.ctx) {
 			return
@@ -1323,76 +1523,66 @@ func (m *Manager) runPrehashLoop() {
 			return
 		}
 		settings := m.Settings()
-		maxAhead := max(settings.Concurrency, 2)
-		if len(warmed) >= maxAhead {
-			return
-		}
+		lookAhead := max(settings.Concurrency*2, 6)
 
 		m.mu.Lock()
 		if m.paused || len(m.queue) == 0 {
 			m.mu.Unlock()
 			return
 		}
-		nowMs := time.Now().UnixMilli()
-		ids := make([]string, 0, len(m.queue))
-		for id := range m.queue {
-			ids = append(ids, id)
+		// 仅保留仍在队列中的 warmed 记录，随队列推进持续向前预热后续待传包
+		for id := range warmed {
+			if _, ok := m.queue[id]; !ok {
+				delete(warmed, id)
+			}
 		}
-		sort.Strings(ids)
+		candidates := m.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
+			nowMs: time.Now().UnixMilli(),
+			limit: lookAhead,
+			prune: false,
+		})
+		m.mu.Unlock()
 
 		var target *EpisodeRow
-		for _, id := range ids {
-			if _, done := warmed[id]; done {
+		for i := range candidates {
+			if _, done := warmed[candidates[i].ID]; done {
 				continue
 			}
-			if _, isActive := m.active[id]; isActive {
-				continue
-			}
-			st, _ := m.cloud.GetUploadState(id)
-			if st.ManualRetryOnly || st.RetryAtUnixMs > nowMs || st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
-				continue
-			}
-			ep := m.queue[id]
+			ep := candidates[i]
 			target = &ep
 			break
 		}
-		m.mu.Unlock()
-
 		if target == nil {
 			return
 		}
-		warmed[target.ID] = struct{}{}
-		if !m.warmEpisodeHashCache(m.ctx, target.Directory) {
+
+		completed, yielded := m.warmEpisodeHashCache(m.ctx, target.Directory)
+		if yielded {
+			continue
+		}
+		if !completed {
 			return
 		}
+		warmed[target.ID] = struct{}{}
 	}
 }
 
-func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) bool {
-	var walk func(dirPath string) bool
-	walk = func(dirPath string) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		m.mu.Lock()
-		paused := m.paused
-		m.mu.Unlock()
-		if paused {
-			return false
+func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) (completed bool, yielded bool) {
+	shouldYield := func() bool {
+		return m.activeHashWaiters.Load() > 0 || m.isPaused()
+	}
+	var walk func(dirPath string) (bool, bool)
+	walk = func(dirPath string) (bool, bool) {
+		if ctx.Err() != nil || m.isPaused() {
+			return false, false
 		}
 		entries, err := os.ReadDir(dirPath)
 		if err != nil {
-			return true
+			return true, false
 		}
 		for _, entry := range entries {
-			if ctx.Err() != nil {
-				return false
-			}
-			m.mu.Lock()
-			paused := m.paused
-			m.mu.Unlock()
-			if paused {
-				return false
+			if ctx.Err() != nil || m.isPaused() {
+				return false, false
 			}
 			name := entry.Name()
 			if name == failMarkerFile || isIgnoredUploadEntry(name) {
@@ -1411,8 +1601,9 @@ func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) bo
 				typ = info.Mode()
 			}
 			if typ.IsDir() {
-				if !walk(fullPath) {
-					return false
+				ok, y := walk(fullPath)
+				if !ok || y {
+					return ok, y
 				}
 				continue
 			}
@@ -1420,15 +1611,27 @@ func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) bo
 				continue
 			}
 			if !m.waitForActiveHashing(ctx) {
-				return false
+				return false, false
 			}
-			if _, err := computeFileSHA256WithGate(ctx, fullPath, m.hashCache, m.acquireDiskHashGate(directory)); err != nil {
+			var chunkPause time.Duration
+			if m.ActiveCount() > 0 {
+				// 活跃传输期间每读完 4 MiB 轻度礼让 2ms，避免后台预哈希打满外接 SSD 读队列
+				chunkPause = 2 * time.Millisecond
+			}
+			if _, _, err := computeFileSHA256WithOptions(ctx, fullPath, m.hashCache, fileHashOptions{
+				acquire:     m.acquireDiskHashGate(directory),
+				shouldYield: shouldYield,
+				chunkPause:  chunkPause,
+			}); err != nil {
+				if errors.Is(err, errHashYielded) {
+					return false, true
+				}
 				if ctx.Err() != nil {
-					return false
+					return false, false
 				}
 			}
 		}
-		return true
+		return true, false
 	}
 	return walk(directory)
 }
@@ -2268,19 +2471,78 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 	return LoadEpisodeMetadataWithStore(m.store, recRoot, row.Directory)
 }
 
-func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *activeTaskHandle) {
+func (m *Manager) checkEpisodeActive(ctx context.Context, episodeID string) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("上传已暂停，将在恢复后继续")
+	}
+	m.mu.Lock()
+	isCancelled := m.cancelled[episodeID]
+	m.mu.Unlock()
+	if isCancelled {
+		return fmt.Errorf("此条数据已撤销，传输已取消")
+	}
+	return m.cloud.AssertAllowed()
+}
+
+func (m *Manager) handleEpisodeFailure(row EpisodeRow, err error) {
+	if err == nil {
+		return
+	}
+	m.mu.Lock()
+	isCancelled := m.cancelled[row.ID]
+	paused := m.paused
+	m.mu.Unlock()
+	cSnap := m.cloud.Snapshot()
+
+	nextStatus := "error"
+	if isCancelled {
+		nextStatus = "cancelled"
+	} else if paused || cSnap.Locked || m.ctx.Err() != nil {
+		nextStatus = "paused"
+	}
+
+	if nextStatus == "error" {
+		manualOnly, delay := m.recordTaskErrorState(row.ID, err)
+		if manualOnly {
+			m.appendLog(fmt.Sprintf("✘ %s 失败（需修正后手动重试）：%v", row.ID, err))
+		} else {
+			m.mu.Lock()
+			m.enqueueBackLocked(row)
+			m.mu.Unlock()
+			m.appendLog(fmt.Sprintf("✘ %s 失败（%d 秒后自动重试）：%v", row.ID, int(delay.Seconds()), err))
+		}
+	} else if nextStatus == "paused" {
+		m.mu.Lock()
+		m.enqueueBackLocked(row)
+		m.mu.Unlock()
+		m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+			st.Status = "paused"
+			// 暂停、退出或云端锁定主动取消在途传输时，不把底层 context canceled 写进错误字段误导界面
+			if errors.Is(err, context.Canceled) {
+				st.Error = ""
+			} else {
+				st.Error = err.Error()
+			}
+			st.RetryAtUnixMs = 0
+			st.ManualRetryOnly = false
+			st.SpeedBytesPerSecond = 0
+		}, true)
+	} else {
+		m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
+			st.Status = "cancelled"
+			st.Error = ""
+			st.RetryAtUnixMs = 0
+			st.RetryCount = 0
+			st.ManualRetryOnly = false
+			st.SpeedBytesPerSecond = 0
+		}, true)
+	}
+}
+
+func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *activeTaskHandle) *episodeFinalizeJob {
 	recRoot := m.legacyRecoveryRoot()
 	checkActive := func() error {
-		if ctx.Err() != nil {
-			return fmt.Errorf("上传已暂停，将在恢复后继续")
-		}
-		m.mu.Lock()
-		isCancelled := m.cancelled[row.ID]
-		m.mu.Unlock()
-		if isCancelled {
-			return fmt.Errorf("此条数据已撤销，传输已取消")
-		}
-		return m.cloud.AssertAllowed()
+		return m.checkEpisodeActive(ctx, row.ID)
 	}
 
 	var metaBundle EpisodeMetadataBundle
@@ -2300,11 +2562,12 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 			st.Error = "质检结果已改变，此条不会上传。"
 			st.SpeedBytesPerSecond = 0
 		}, true)
-		return
+		return nil
 	}
 
+	var finalizeJob *episodeFinalizeJob
 	if err == nil {
-		err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
+		finalizeJob, err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
 		var apiErr *CloudAPIError
 		if errors.As(err, &apiErr) && (apiErr.Code == "PASS_REQUIRED" || apiErr.Code == "REVIEW_NOT_FOUND" || apiErr.Code == "RESUME_METADATA_MISMATCH") {
 			metaBundle, err = m.recoverCloudRecord(ctx, row)
@@ -2314,66 +2577,109 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 						st.Status = "cancelled"
 						st.Error = "已同步云端质检结果，此条不属于合格数据，不会上传。"
 					}, true)
-					return
+					return nil
 				}
-				err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
+				finalizeJob, err = m.uploadEpisode(ctx, row, metaBundle, handle, checkActive)
 			}
 		}
 	}
 
 	if err != nil {
-		m.mu.Lock()
-		isCancelled := m.cancelled[row.ID]
-		paused := m.paused
-		m.mu.Unlock()
-		cSnap := m.cloud.Snapshot()
-
-		nextStatus := "error"
-		if isCancelled {
-			nextStatus = "cancelled"
-		} else if paused || cSnap.Locked || m.ctx.Err() != nil {
-			nextStatus = "paused"
-		}
-
-		if nextStatus == "error" {
-			manualOnly, delay := m.recordTaskErrorState(row.ID, err)
-			if manualOnly {
-				m.appendLog(fmt.Sprintf("✘ %s 失败（需修正后手动重试）：%v", row.ID, err))
-			} else {
-				m.mu.Lock()
-				m.queue[row.ID] = row
-				m.queueEpoch++
-				m.mu.Unlock()
-				m.appendLog(fmt.Sprintf("✘ %s 失败（%d 秒后自动重试）：%v", row.ID, int(delay.Seconds()), err))
-			}
-		} else if nextStatus == "paused" {
-			m.mu.Lock()
-			m.queue[row.ID] = row
-			m.queueEpoch++
-			m.mu.Unlock()
-			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-				st.Status = "paused"
-				// 暂停、退出或云端锁定主动取消在途传输时，不把底层 context canceled 写进错误字段误导界面
-				if errors.Is(err, context.Canceled) {
-					st.Error = ""
-				} else {
-					st.Error = err.Error()
-				}
-				st.RetryAtUnixMs = 0
-				st.ManualRetryOnly = false
-				st.SpeedBytesPerSecond = 0
-			}, true)
-		} else {
-			m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
-				st.Status = "cancelled"
-				st.Error = ""
-				st.RetryAtUnixMs = 0
-				st.RetryCount = 0
-				st.ManualRetryOnly = false
-				st.SpeedBytesPerSecond = 0
-			}, true)
-		}
+		m.handleEpisodeFailure(row, err)
+		return nil
 	}
+	return finalizeJob
+}
+
+// startFinalizingJob 在持有主锁内将条目从传输槽原子迁入独立收尾队列，释放传输槽后异步完成二次校验、/complete 与回执入库
+func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *activeTaskHandle) {
+	finCtx, finCancel := context.WithCancel(m.ctx)
+	finHandle := &activeTaskHandle{
+		cancel:  finCancel,
+		done:    make(chan struct{}),
+		diskKey: episodeDiskKey(job.row),
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.active[job.row.ID]; ok && cur == prevHandle {
+		delete(m.active, job.row.ID)
+	}
+	m.finalizing[job.row.ID] = finHandle
+	m.queueEpoch++
+	m.mu.Unlock()
+
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		defer func() {
+			finCancel()
+			close(finHandle.done)
+			m.mu.Lock()
+			if cur, ok := m.finalizing[job.row.ID]; ok && cur == finHandle {
+				delete(m.finalizing, job.row.ID)
+				m.queueEpoch++
+			}
+			m.mu.Unlock()
+			m.wake()
+			m.sse.NotifyTaskPatch(job.row.ID)
+		}()
+
+		if err := m.finalizeUploadedEpisode(finCtx, job); err != nil {
+			m.handleEpisodeFailure(job.row, err)
+		}
+	}()
+}
+
+// finalizeUploadedEpisode 在独立收尾队列中执行上传后二次 Manifest 校验、云端 /complete 确认、写 .qc_upload.json 及 SQLite 入库
+func (m *Manager) finalizeUploadedEpisode(ctx context.Context, job *episodeFinalizeJob) error {
+	checkActive := func() error {
+		return m.checkEpisodeActive(ctx, job.row.ID)
+	}
+	if err := checkActive(); err != nil {
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "paused", err.Error(), job.totalBytes, job.startedAt, "")
+		return err
+	}
+
+	afterManifest, err := CreateManifest(ctx, job.row.Directory, m.hashCache)
+	if err != nil {
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", err.Error(), job.totalBytes, job.startedAt, "")
+		return err
+	}
+	if !ManifestEqual(afterManifest, job.diskManifest) {
+		changeErr := fmt.Errorf("上传期间目录发生变化，云端不会确认完成，请重新质检")
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", changeErr.Error(), job.totalBytes, job.startedAt, "")
+		return changeErr
+	}
+
+	if err := checkActive(); err != nil {
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "paused", err.Error(), job.totalBytes, job.startedAt, "")
+		return err
+	}
+	completeStart := time.Now()
+	compResp, err := m.cloud.CompleteUpload(ctx, job.authResp.UploadID, job.authResp.Resumed)
+	completeDur := time.Since(completeStart)
+	if err != nil {
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", err.Error(), job.totalBytes, job.startedAt, "")
+		return err
+	}
+	completedAt := ""
+	if compResp.Upload != nil {
+		completedAt = compResp.Upload.CompletedAt
+	}
+	timingSuffix := fmt.Sprintf("（传输 %s，确认 %s，总计 %s）", formatElapsed(job.transferDur), formatElapsed(completeDur), formatElapsed(time.Since(job.prepStart)))
+	receipt, err := m.completeLocalReceiptWithLog(job.row, job.authResp.UploadID, job.authResp.Prefix, completedAt, timingSuffix)
+	if err != nil {
+		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", err.Error(), job.totalBytes, job.startedAt, completedAt)
+		return err
+	}
+	if job.totalBytes > 0 {
+		m.mu.Lock()
+		m.batchDoneBytes += job.totalBytes
+		m.mu.Unlock()
+	}
+	m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, "completed", "", job.totalBytes, job.startedAt, completedAt)
+	m.notifyActualUploadCompleted(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, completedAt)
+	return nil
 }
 
 func allowedCloudOSSEndpoint(ep string) bool {
@@ -2382,12 +2688,12 @@ func allowedCloudOSSEndpoint(ep string) bool {
 	return trimmed == PublicOSSEndpoint || trimmed == InternalOSSEndpoint
 }
 
-func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, handle *activeTaskHandle, checkActive func() error) error {
+func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, handle *activeTaskHandle, checkActive func() error) (*episodeFinalizeJob, error) {
 	if err := ValidateEpisodeForUpload(row); err != nil {
-		return newManualFixError("%v", err)
+		return nil, newManualFixError("%v", err)
 	}
 	if row.Status != "pass" {
-		return newManualFixError("只有已标为 pass 的合格数据可以上传")
+		return nil, newManualFixError("只有已标为 pass 的合格数据可以上传")
 	}
 
 	prevState, _ := m.cloud.GetUploadState(row.ID)
@@ -2403,18 +2709,18 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 
 	prepStart := time.Now()
 	if err := m.cloud.AssertReviewSynced(row.ID); err != nil {
-		return err
+		return nil, err
 	}
 	hashStart := time.Now()
 	m.activeHashWaiters.Add(1)
-	diskManifest, err := createManifestWithGate(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
+	diskManifest, manifestCacheHit, err := createManifestWithGateDetailed(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
 	m.activeHashWaiters.Add(-1)
 	hashDur := time.Since(hashStart)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := checkActive(); err != nil {
-		return err
+		return nil, err
 	}
 
 	finCount := 0
@@ -2431,10 +2737,10 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		}
 	}
 	if finCount != 1 {
-		return newManualFixError("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合")
+		return nil, newManualFixError("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合")
 	}
 	if !hasMeta || !hasQC {
-		return newManualFixError("数据目录缺少 meta.json 或 qc_record.json")
+		return nil, newManualFixError("数据目录缺少 meta.json 或 qc_record.json")
 	}
 
 	startedAt := time.Now()
@@ -2443,11 +2749,11 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	authDur := time.Since(authStart)
 	if err != nil {
 		m.appendLog(fmt.Sprintf("⚠ 校验/授权中断：%s（CreateManifest %s，AuthorizeUpload %s）", row.ID, formatElapsed(hashDur), formatElapsed(authDur)))
-		return err
+		return nil, err
 	}
 	if authRes.completed {
 		m.appendLog(fmt.Sprintf("ℹ 校验/授权耗时：%s（CreateManifest %s，AuthorizeUpload %s，云端已完成）", row.ID, formatElapsed(hashDur), formatElapsed(authDur)))
-		return nil
+		return nil, nil
 	}
 	authResp := authRes.authResp
 	diskManifest = authRes.manifest
@@ -2462,7 +2768,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	ckptSum := sha256.Sum256([]byte(row.Directory + "/" + authResp.UploadID))
 	ckptDir := filepath.Join(m.stateDir, "checkpoints", hex.EncodeToString(ckptSum[:]))
 	if err := os.MkdirAll(ckptDir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 
 	var totalBytes int64
@@ -2476,14 +2782,18 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		st.Status = "uploading"
 	}, true)
 
-	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s；CreateManifest %s，AuthorizeUpload %s）", row.ID, len(diskManifest), formatByteSize(totalBytes), formatElapsed(hashDur), formatElapsed(authDur)))
+	cacheTag := ""
+	if manifestCacheHit {
+		cacheTag = " 预哈希命中"
+	}
+	m.appendLog(fmt.Sprintf("▶ 开始上传：%s（%d 个文件，共 %s；CreateManifest %s%s，AuthorizeUpload %s）", row.ID, len(diskManifest), formatByteSize(totalBytes), formatElapsed(hashDur), cacheTag, formatElapsed(authDur)))
 	transferStart := time.Now()
 
 	endpointHost := m.resolveUploadEndpoint(ctx, settings.UseInternalEndpoint)
 	ossCli, err := m.newOSSClientForAuth(authResp, settings, row.ID, endpointHost)
 	if err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
-		return err
+		return nil, err
 	}
 
 	var progMu sync.Mutex
@@ -2630,13 +2940,14 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 			}
 
 			var filePlan atomic.Pointer[UploadPartPlan]
+			var lastPartRetryLogNs atomic.Int64
 			uploadReq := UploadFileRequest{
 				LocalPath:     validatedPath,
 				Key:           objectKey,
 				Size:          item.Size,
 				SHA256:        item.SHA256,
 				CheckpointDir: ckptDir,
-				ParallelLimit: MaxPartParallel,
+				ParallelLimit: CalcPerFileParallelLimit(settings.Concurrency),
 				OnPlan: func(plan UploadPartPlan) {
 					planCopy := plan
 					filePlan.Store(&planCopy)
@@ -2652,6 +2963,18 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 						pkgMeter.Add(delta)
 						m.meter.Add(delta)
 					}
+				},
+				OnPartRetry: func(partNum string, statusCode int, retryErr error) {
+					nowNs := time.Now().UnixNano()
+					prevNs := lastPartRetryLogNs.Load()
+					if nowNs-prevNs < int64(5*time.Second) || !lastPartRetryLogNs.CompareAndSwap(prevNs, nowNs) {
+						return
+					}
+					reason := fmt.Sprintf("HTTP %d", statusCode)
+					if retryErr != nil {
+						reason = retryErr.Error()
+					}
+					m.appendLog(fmt.Sprintf("⚠ [%s] %s 分片 #%s 超时或抖动，自动快速重传：%s", row.ID, item.Path, partNum, reason))
 				},
 			}
 			uerr := ossCli.UploadFile(ctx, uploadReq)
@@ -2690,22 +3013,11 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 
 	if firstErr != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", firstErr.Error(), totalBytes, startedAt, "")
-		return firstErr
+		return nil, firstErr
 	}
 	if err := checkActive(); err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
-		return err
-	}
-
-	afterManifest, err := CreateManifest(ctx, row.Directory, m.hashCache)
-	if err != nil {
-		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
-		return err
-	}
-	if !ManifestEqual(afterManifest, diskManifest) {
-		changeErr := fmt.Errorf("上传期间目录发生变化，云端不会确认完成，请重新质检")
-		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", changeErr.Error(), totalBytes, startedAt, "")
-		return changeErr
+		return nil, err
 	}
 
 	m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
@@ -2715,35 +3027,16 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		st.SpeedBytesPerSecond = 0
 	}, true)
 
-	if err := checkActive(); err != nil {
-		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
-		return err
-	}
-	completeStart := time.Now()
-	compResp, err := m.cloud.CompleteUpload(ctx, authResp.UploadID, authResp.Resumed)
-	completeDur := time.Since(completeStart)
-	if err != nil {
-		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, "")
-		return err
-	}
-	completedAt := ""
-	if compResp.Upload != nil {
-		completedAt = compResp.Upload.CompletedAt
-	}
-	timingSuffix := fmt.Sprintf("（传输 %s，确认 %s，总计 %s）", formatElapsed(transferDur), formatElapsed(completeDur), formatElapsed(time.Since(prepStart)))
-	receipt, err := m.completeLocalReceiptWithLog(row, authResp.UploadID, authResp.Prefix, completedAt, timingSuffix)
-	if err != nil {
-		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", err.Error(), totalBytes, startedAt, completedAt)
-		return err
-	}
-	if totalBytes > 0 {
-		m.mu.Lock()
-		m.batchDoneBytes += totalBytes
-		m.mu.Unlock()
-	}
-	m.persistUploadRecord(row, authResp, diskManifest, metaBundle, receipt, "completed", "", totalBytes, startedAt, completedAt)
-	m.notifyActualUploadCompleted(row, authResp, diskManifest, metaBundle, receipt, completedAt)
-	return nil
+	return &episodeFinalizeJob{
+		row:          row,
+		metaBundle:   metaBundle,
+		authResp:     authResp,
+		diskManifest: diskManifest,
+		totalBytes:   totalBytes,
+		startedAt:    startedAt,
+		prepStart:    prepStart,
+		transferDur:  transferDur,
+	}, nil
 }
 
 func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, diskManifest []ManifestEntry, checkActive func() error) (episodeAuthResult, error) {
@@ -3452,13 +3745,13 @@ func formatByteSize(n int64) string {
 	}
 }
 
-// ActiveCount 返回当前正在传输的活跃上传任务数（O(1) 轻量查询，不构造全量快照）
+// ActiveCount 返回当前正在传输或收尾确认的活跃上传任务数（O(1) 轻量查询，不构造全量快照）
 func (m *Manager) ActiveCount() int {
 	if m == nil {
 		return 0
 	}
 	m.mu.Lock()
-	n := len(m.active)
+	n := len(m.active) + len(m.finalizing)
 	m.mu.Unlock()
 	return n
 }
@@ -3469,7 +3762,7 @@ func (m *Manager) BusyStatus() (bool, string) {
 		return false, ""
 	}
 	m.mu.Lock()
-	activeCount := len(m.active)
+	activeCount := len(m.active) + len(m.finalizing)
 	scanning := m.scanProgress != nil && m.scanProgress.Active
 	m.mu.Unlock()
 	if activeCount > 0 {
@@ -3581,7 +3874,7 @@ func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, l
 		AutomaticAcceptance:     autoAccept,
 		Concurrency:             settings.Concurrency,
 		MultipartThresholdBytes: MultipartThreshold,
-		PartAllocationRule:      "< 16 MiB 直传；>= 16 MiB 按 4~64 MiB（1 MiB 对齐）自适应分片并按分片数阶梯分配 1~12 路并发",
+		PartAllocationRule:      "< 16 MiB 直传；>= 16 MiB 采用 8 MiB 标准分片，按并发包数自动平摊总流数（单文件 1~12 路，总计约 24~32 路）",
 		NetWaitMinutes:          settings.NetWaitMinutes,
 		LastAuthorizedAt:        lastAuth.AuthorizedAt,
 		LastEpisodeID:           lastAuth.EpisodeID,
@@ -3838,8 +4131,11 @@ func (m *Manager) loadOrBuildSummaryBaseline(queueEpoch uint64) summaryBaseline 
 	// 缓存未命中时按当前队列与任务快照重建一次基线（仅在结构/队列/持久化任务状态变化时发生）
 	m.mu.Lock()
 	curQueueEpoch := m.queueEpoch
-	activeIDs := make(map[string]struct{}, len(m.active))
+	activeIDs := make(map[string]struct{}, len(m.active)+len(m.finalizing))
 	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	for id := range m.finalizing {
 		activeIDs[id] = struct{}{}
 	}
 	queueIDs := make(map[string]struct{}, len(m.queue))
@@ -3894,13 +4190,16 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
 
 	m.mu.Lock()
-	activeCount := len(m.active)
+	activeCount := len(m.active) + len(m.finalizing)
 	queuedCount := len(m.queue)
 	queueEpoch := m.queueEpoch
 	var activeIDs []string
 	if activeCount > 0 {
 		activeIDs = make([]string, 0, activeCount)
 		for id := range m.active {
+			activeIDs = append(activeIDs, id)
+		}
+		for id := range m.finalizing {
 			activeIDs = append(activeIDs, id)
 		}
 	}
@@ -4023,10 +4322,13 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	}
 
 	m.mu.Lock()
-	activeCount := len(m.active)
+	activeCount := len(m.active) + len(m.finalizing)
 	queuedCount := len(m.queue)
 	activeIDs := make(map[string]struct{}, activeCount)
 	for id := range m.active {
+		activeIDs[id] = struct{}{}
+	}
+	for id := range m.finalizing {
 		activeIDs[id] = struct{}{}
 	}
 	queueIDs := make(map[string]struct{}, queuedCount)

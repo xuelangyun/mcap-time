@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -143,6 +144,7 @@ type CloudClient struct {
 	inventorySyncing  bool
 	inventorySigs     map[string]string
 	progressReports   map[string]progressThrottleEntry
+	progressSem       chan struct{}
 }
 
 // NewCloudClient 创建并初始化云端客户端（优先从 SQLite upload_accounts 加载凭据与任务状态）
@@ -172,10 +174,16 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 				return http.ErrUseLastResponse
 			},
 			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     60 * time.Second,
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   5 * time.Second,
+					KeepAlive: 20 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout:   5 * time.Second,
+				ResponseHeaderTimeout: 60 * time.Second,
+				MaxIdleConns:          64,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       60 * time.Second,
 			},
 		}
 	}
@@ -196,6 +204,7 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		leaseMs:           25000,
 		inventorySigs:     make(map[string]string),
 		progressReports:   make(map[string]progressThrottleEntry),
+		progressSem:       make(chan struct{}, 4),
 		local: CloudLocalState{
 			Uploads:            make(map[string]UploadTaskState),
 			Reviews:            make(map[string]CloudReviewRecord),
@@ -1061,7 +1070,7 @@ func requestTimeoutForRoute(route string) time.Duration {
 		return 60 * time.Second
 	}
 	if route == "/api/policy" {
-		return 12 * time.Second
+		return 6 * time.Second
 	}
 	return 15 * time.Second
 }
@@ -1230,15 +1239,29 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	}()
 
 	var policy CloudPolicy
-	if err := c.doJSON(reqCtx, http.MethodGet, "/api/policy", nil, hasToken, &policy); err != nil {
+	policyErr := c.doJSON(reqCtx, http.MethodGet, "/api/policy", nil, hasToken, &policy)
+	if policyErr != nil && reqCtx.Err() == nil {
+		// 瞬时传输抖动时立即快速重试一次（仍严格遵守 25s 租约有效期，避免单次丢包白耗整轮心跳窗口）
+		if apiErr, ok := errors.AsType[*CloudAPIError](policyErr); ok && apiErr.Code == "SERVICE_UNAVAILABLE" {
+			timer := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-reqCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+				policy = CloudPolicy{}
+				policyErr = c.doJSON(reqCtx, http.MethodGet, "/api/policy", nil, hasToken, &policy)
+			}
+		}
+	}
+	if policyErr != nil {
 		c.mu.Lock()
 		if epoch == c.sessionEpoch && c.bootstrappedAt.IsZero() && !c.updateRequired && authority == c.authorityEpoch {
 			c.locked = true
-			c.lockReason = err.Error()
+			c.lockReason = policyErr.Error()
 		}
 		c.mu.Unlock()
 		c.emitChange()
-		return err
+		return policyErr
 	}
 
 	reqVer := policy.RequiredVersion
@@ -1803,8 +1826,14 @@ func (c *CloudClient) reportUploadProgressAsync(st UploadTaskState) {
 		TotalBytes:       st.TotalBytes,
 		Error:            errPtr,
 	}
+	select {
+	case c.progressSem <- struct{}{}:
+	default:
+		return
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer func() { <-c.progressSem }()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		_ = c.doJSON(ctx, http.MethodPost, "/api/uploads/progress", report, true, nil)
 	}()

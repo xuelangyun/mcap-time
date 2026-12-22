@@ -375,38 +375,60 @@ func fileIdentityString(info os.FileInfo) string {
 
 type hashGateAcquireFunc func(context.Context) (func(), error)
 
+// errHashYielded 表示后台预哈希在读块期间检测到活跃任务需要读盘并主动释放门控锁
+var errHashYielded = errors.New("后台预哈希主动让路")
+
+// fileHashOptions 描述单文件 SHA-256 计算时的磁盘门控、让路信号与限速参数
+type fileHashOptions struct {
+	acquire     hashGateAcquireFunc // 可选：按物理盘串行化的门控函数
+	shouldYield func() bool         // 可选：每读取一块前检测是否需要立刻中止并释放门控锁
+	chunkPause  time.Duration       // 可选：后台预哈希每块读取后的 I/O 礼让间隔（<=0 不休眠）
+}
+
 // ComputeFileSHA256 计算文件 SHA-256 并在读写前后校验证明文件未被修改
 func ComputeFileSHA256(ctx context.Context, filePath string, cache *HashCache) (string, error) {
-	return computeFileSHA256WithGate(ctx, filePath, cache, nil)
+	sum, _, err := computeFileSHA256WithOptions(ctx, filePath, cache, fileHashOptions{})
+	return sum, err
 }
 
 func computeFileSHA256WithGate(ctx context.Context, filePath string, cache *HashCache, acquire hashGateAcquireFunc) (string, error) {
+	sum, _, err := computeFileSHA256WithOptions(ctx, filePath, cache, fileHashOptions{acquire: acquire})
+	return sum, err
+}
+
+func computeFileSHA256WithOptions(ctx context.Context, filePath string, cache *HashCache, opts fileHashOptions) (string, bool, error) {
 	before, err := os.Lstat(filePath)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
-		return "", fmt.Errorf("不支持的文件类型: %s", filePath)
+		return "", false, fmt.Errorf("不支持的文件类型: %s", filePath)
 	}
 	identity := fileIdentityString(before)
 	if cached, ok := cache.get(filePath, identity); ok {
-		return cached, nil
+		return cached, true, nil
+	}
+	if opts.shouldYield != nil && opts.shouldYield() {
+		return "", false, errHashYielded
 	}
 
-	if acquire != nil {
-		release, err := acquire(ctx)
+	if opts.acquire != nil {
+		release, err := opts.acquire(ctx)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		defer release()
 		if cached, ok := cache.get(filePath, identity); ok {
-			return cached, nil
+			return cached, true, nil
+		}
+		if opts.shouldYield != nil && opts.shouldYield() {
+			return "", false, errHashYielded
 		}
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer f.Close()
 
@@ -417,8 +439,11 @@ func computeFileSHA256WithGate(ctx context.Context, filePath string, cache *Hash
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", false, err
 			}
+		}
+		if opts.shouldYield != nil && opts.shouldYield() {
+			return "", false, errHashYielded
 		}
 		n, rerr := f.Read(buf)
 		if n > 0 {
@@ -428,21 +453,37 @@ func computeFileSHA256WithGate(ctx context.Context, filePath string, cache *Hash
 			break
 		}
 		if rerr != nil {
-			return "", rerr
+			return "", false, rerr
+		}
+		if opts.chunkPause > 0 {
+			if opts.shouldYield != nil && opts.shouldYield() {
+				return "", false, errHashYielded
+			}
+			timer := time.NewTimer(opts.chunkPause)
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return "", false, ctx.Err()
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
 		}
 	}
 
 	after, err := os.Lstat(filePath)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if fileIdentityString(after) != identity {
-		return "", fmt.Errorf("读取期间文件发生变化，请重试")
+		return "", false, fmt.Errorf("读取期间文件发生变化，请重试")
 	}
 
 	sum := hex.EncodeToString(h.Sum(nil))
 	cache.put(filePath, identity, sum)
-	return sum, nil
+	return sum, false, nil
 }
 
 // isFinMcapName 判断文件名或相对路径是否为目标 *FIN.mcap 文件（不区分大小写）
@@ -475,10 +516,16 @@ func isIgnoredUploadEntry(name string) bool {
 
 // CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单（仅保留 *FIN.mcap，排除其他 .mcap 文件）
 func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]ManifestEntry, error) {
-	return createManifestWithGate(ctx, directory, cache, nil)
+	manifest, _, err := createManifestWithGateDetailed(ctx, directory, cache, nil)
+	return manifest, err
 }
 
 func createManifestWithGate(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, error) {
+	manifest, _, err := createManifestWithGateDetailed(ctx, directory, cache, acquire)
+	return manifest, err
+}
+
+func createManifestWithGateDetailed(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, bool, error) {
 	type pendingFile struct {
 		rel  string
 		full string
@@ -546,10 +593,11 @@ func createManifestWithGate(ctx context.Context, directory string, cache *HashCa
 	}
 
 	if err := walk(""); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	result := make([]ManifestEntry, len(pending))
+	allCached := len(pending) > 0
 	if len(pending) > 0 {
 		workers := min(len(pending), 4)
 		if acquire != nil {
@@ -574,7 +622,7 @@ func createManifestWithGate(ctx context.Context, directory string, cache *HashCa
 						return
 					}
 					item := pending[idx]
-					sum, err := computeFileSHA256WithGate(ctx, item.full, cache, acquire)
+					sum, hit, err := computeFileSHA256WithOptions(ctx, item.full, cache, fileHashOptions{acquire: acquire})
 					if err != nil {
 						errMu.Lock()
 						if firstErr == nil {
@@ -582,6 +630,11 @@ func createManifestWithGate(ctx context.Context, directory string, cache *HashCa
 						}
 						errMu.Unlock()
 						return
+					}
+					if !hit {
+						errMu.Lock()
+						allCached = false
+						errMu.Unlock()
 					}
 					result[idx] = ManifestEntry{
 						Path:   item.rel,
@@ -593,14 +646,14 @@ func createManifestWithGate(ctx context.Context, directory string, cache *HashCa
 		}
 		wg.Wait()
 		if firstErr != nil {
-			return nil, firstErr
+			return nil, false, firstErr
 		}
 	}
 
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].Path < result[j].Path
 	})
-	return result, nil
+	return result, allCached, nil
 }
 
 // ComputeRecordingIdentity 生成用于核对上传回执的录制身份指纹
