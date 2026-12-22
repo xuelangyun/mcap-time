@@ -29,7 +29,9 @@ const (
 	fastMessageProbeInitBytes   = 64 << 10  // 首帧试读窗口（64 KiB），单次命中绝大多数 P/I 帧
 	fastMessageProbeMaxBytes    = 128 << 10 // 自适应单帧试读上限（128 KiB），覆盖大分辨率关键帧避免二次补读
 	fastParallelMinChunks       = 64        // 超过 64 个 Chunk 时启用有界并发分批读盘（释放 NVMe 队列深度）
-	fastParallelBatchChunks     = 32        // 单批 Chunk 数，控制单批临时缓冲约 1–2 MiB
+	fastParallelMinBatchChunks  = 4         // 密集 Chunk（如无红外图、单 Chunk 多帧）最小批大小，保证 4 路均衡且缓冲不超 2 MiB
+	fastParallelMaxBatchChunks  = 32        // 稀疏 Chunk（如含红外图、单 Chunk ~1 帧）最大批大小
+	fastParallelTargetFrames    = 32        // 每批目标帧数（约 1 秒视频 / ~1–1.5 MiB），兼顾并发粒度与 bufPool 100% 复用
 	fastParallelMaxWorkers      = 4         // 单条流最多 4 路独立句柄并发 ReadAt，避免 Windows 句柄锁串行化
 )
 
@@ -614,8 +616,12 @@ func streamRemainingChunksParallel(
 	estFrames int,
 	firstChunkFrames []videoSample,
 ) (*mp4StreamMuxer, bool, error) {
+	// 按单 Chunk 平均帧数自适应每批 Chunk 数（目标约 32 帧/批），避免无红外图的高密度 Chunk 单批膨胀导致 bufPool 失效
+	avgFramesPerChunk := max(estFrames/max(len(chunks), 1), 1)
+	batchChunks := min(max(fastParallelTargetFrames/avgFramesPerChunk, fastParallelMinBatchChunks), fastParallelMaxBatchChunks)
+
 	workers := min(fastParallelMaxWorkers, max(runtime.NumCPU(), 1))
-	numBatches := (len(chunks) + fastParallelBatchChunks - 1) / fastParallelBatchChunks
+	numBatches := (len(chunks) + batchChunks - 1) / batchChunks
 	if workers > numBatches {
 		workers = numBatches
 	}
@@ -645,7 +651,7 @@ func streamRemainingChunksParallel(
 	results := make(chan fastBatchResult, windowSize)
 	bufPool := make(chan []byte, windowSize)
 	for i := 0; i < windowSize; i++ {
-		bufPool <- make([]byte, 0, fastParallelBatchChunks*(48<<10))
+		bufPool <- make([]byte, 0, fastParallelTargetFrames*(48<<10))
 	}
 
 	var wg sync.WaitGroup
@@ -660,19 +666,19 @@ func streamRemainingChunksParallel(
 				if workCtx.Err() != nil {
 					return
 				}
-				start := batchIdx * fastParallelBatchChunks
-				end := min(start+fastParallelBatchChunks, len(chunks))
+				start := batchIdx * batchChunks
+				end := min(start+batchChunks, len(chunks))
 				var batchBuf []byte
 				select {
 				case b := <-bufPool:
 					batchBuf = b[:0]
 				default:
-					batchBuf = make([]byte, 0, (end-start)*(48<<10))
+					batchBuf = make([]byte, 0, fastParallelTargetFrames*(48<<10))
 				}
 				res := fastBatchResult{
 					batchIdx: batchIdx,
 					buf:      batchBuf,
-					frames:   make([]fastBatchFrame, 0, end-start+4),
+					frames:   make([]fastBatchFrame, 0, fastParallelTargetFrames+8),
 				}
 				for i := start; i < end; i++ {
 					if workCtx.Err() != nil {
