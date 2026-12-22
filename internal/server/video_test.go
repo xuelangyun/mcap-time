@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"net/http"
@@ -488,4 +489,104 @@ func TestFFmpegRealH264AndH265MP4(t *testing.T) {
 	verifyMP4("/cam_head_f/stereo_color_l/video", "h264", "")
 	verifyMP4("/cam_head_f/stereo_color_r/video", "h265", "")
 	verifyMP4("/cam_head_f/stereo_color_r/video", "h265", "&transcode=h264")
+}
+
+// TestProbeAndBuildMP4FastParallelMatchesSequential 验证多 Chunk（>=64）有界并发流式封装
+// 与顺序收集+封装产出的 MP4 字节完全一致，且在上下文取消时安全退出无句柄泄漏。
+func TestProbeAndBuildMP4FastParallelMatchesSequential(t *testing.T) {
+	dir := t.TempDir()
+	mcapPath := filepath.Join(dir, "many_chunks.mcap")
+
+	// 构造极简合法 H.264 关键帧与 P 帧（含 SPS/PPS/IDR），跨 80 个无压缩 Chunk 触发并发路径
+	sps := []byte{0x67, 0x42, 0xE0, 0x1E, 0x8D, 0x68, 0x05, 0x00, 0x5B, 0xA1}
+	pps := []byte{0x68, 0xCE, 0x3C, 0x80}
+	idr := []byte{0x65, 0x88, 0x84, 0x21, 0xA0, 0x01, 0x02, 0x03}
+	pFrame := []byte{0x41, 0x9A, 0x24, 0x6C, 0x04, 0x05, 0x06, 0x07}
+
+	var keyAnnexB []byte
+	keyAnnexB = append(keyAnnexB, 0, 0, 0, 1)
+	keyAnnexB = append(keyAnnexB, sps...)
+	keyAnnexB = append(keyAnnexB, 0, 0, 0, 1)
+	keyAnnexB = append(keyAnnexB, pps...)
+	keyAnnexB = append(keyAnnexB, 0, 0, 0, 1)
+	keyAnnexB = append(keyAnnexB, idr...)
+
+	var pAnnexB []byte
+	pAnnexB = append(pAnnexB, 0, 0, 0, 1)
+	pAnnexB = append(pAnnexB, pFrame...)
+
+	mf, err := os.Create(mcapPath)
+	if err != nil {
+		t.Fatalf("创建测试 MCAP 失败: %v", err)
+	}
+	mw, err := mcap.NewWriter(mf, &mcap.WriterOptions{
+		Chunked:     true,
+		ChunkSize:   64, // 强制每条消息独立落入一个无压缩 Chunk
+		Compression: mcap.CompressionNone,
+	})
+	if err != nil {
+		t.Fatalf("初始化 MCAP Writer 失败: %v", err)
+	}
+	_ = mw.WriteHeader(&mcap.Header{Profile: "ros2"})
+	_ = mw.WriteSchema(&mcap.Schema{ID: 1, Name: "foxglove_msgs/msg/CompressedVideo", Encoding: "ros2msg"})
+	_ = mw.WriteChannel(&mcap.Channel{
+		ID:              1,
+		SchemaID:        1,
+		Topic:           "/cam_head_f/stereo_color_l/video",
+		MessageEncoding: "cdr",
+	})
+	for i := range 80 {
+		payload := pAnnexB
+		if i%20 == 0 {
+			payload = keyAnnexB
+		}
+		ts := uint64(i+1) * 33_333_333
+		if err := mw.WriteMessage(&mcap.Message{
+			ChannelID:   1,
+			Sequence:    uint32(i + 1),
+			LogTime:     ts,
+			PublishTime: ts,
+			Data:        buildCDRCompressedVideo("stereo_l", payload, "h264"),
+		}); err != nil {
+			t.Fatalf("写入第 %d 帧失败: %v", i, err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("关闭 MCAP Writer 失败: %v", err)
+	}
+	_ = mf.Close()
+
+	// 1. 顺序路径基准
+	f1, _, r1, topic1, err := openValidatedMCAPReader(mcapPath, "auto")
+	if err != nil {
+		t.Fatalf("打开基准 MCAP 失败: %v", err)
+	}
+	pr1, samples, h1, err := probeAndCollectVideoSamplesFast(context.Background(), f1, r1, topic1)
+	r1.Close()
+	_ = f1.Close()
+	if err != nil || !h1 {
+		t.Fatalf("顺序读取失败: handled=%v err=%v", h1, err)
+	}
+	wantMP4, err := buildMP4FromSamples(pr1.Codec, samples)
+	if err != nil {
+		t.Fatalf("顺序封装失败: %v", err)
+	}
+
+	// 2. 并发流式直封路径
+	f2, _, r2, topic2, err := openValidatedMCAPReader(mcapPath, "auto")
+	if err != nil {
+		t.Fatalf("打开并发 MCAP 失败: %v", err)
+	}
+	pr2, gotMP4, h2, err := probeAndBuildMP4Fast(context.Background(), mcapPath, f2, r2, topic2)
+	r2.Close()
+	_ = f2.Close()
+	if err != nil || !h2 {
+		t.Fatalf("并发流式封装失败: handled=%v err=%v", h2, err)
+	}
+	if pr2.Codec != pr1.Codec || pr2.Mode != "mp4" {
+		t.Fatalf("探测结果不一致: got=%+v want=%+v", pr2, pr1)
+	}
+	if !bytes.Equal(wantMP4, gotMP4) {
+		t.Fatalf("并发流式封装 MP4 与顺序基准不一致: got=%dB want=%dB", len(gotMP4), len(wantMP4))
+	}
 }

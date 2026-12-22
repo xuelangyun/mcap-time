@@ -623,10 +623,24 @@ func extractOrTranscodeMP4WithReader(
 		}
 	}
 
-	probe, samples, handled, err := probeAndCollectVideoSamplesFast(ctx, f, reader, resolvedTopic)
-	if !handled {
-		probe, samples, err = probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
+	probe, builtFast, handled, err := probeAndBuildMP4Fast(ctx, filePath, f, reader, resolvedTopic)
+	if handled {
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		probe.Topic = resolvedTopic
+		cacheProbeMeta(filePath, info, normalizeProbeTopicKey(topic), probe)
+		if probe.Mode != "mp4" {
+			return nil, time.Time{}, errNotMP4Stream
+		}
+		built, err := cacheAndMaybeTranscodeMP4(ctx, mp4Key, info.ModTime(), probe.Codec, transcode, builtFast)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		return built, info.ModTime(), nil
 	}
+
+	probe, samples, err := probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -642,11 +656,7 @@ func extractOrTranscodeMP4WithReader(
 	return built, info.ModTime(), nil
 }
 
-func finalizeMP4FromSamples(ctx context.Context, cacheKey qcmedia.MP4Key, modTime time.Time, codec string, transcode string, samples []videoSample) ([]byte, error) {
-	built, err := buildMP4FromSamples(codec, samples)
-	if err != nil {
-		return nil, fmt.Errorf("封装 MP4 视频失败: %w", err)
-	}
+func cacheAndMaybeTranscodeMP4(ctx context.Context, cacheKey qcmedia.MP4Key, modTime time.Time, codec string, transcode string, built []byte) ([]byte, error) {
 	rawKey := cacheKey
 	rawKey.Transcode = ""
 	globalQCMedia.PutMP4(rawKey, built, modTime)
@@ -660,6 +670,14 @@ func finalizeMP4FromSamples(ctx context.Context, cacheKey qcmedia.MP4Key, modTim
 		return converted, nil
 	}
 	return built, nil
+}
+
+func finalizeMP4FromSamples(ctx context.Context, cacheKey qcmedia.MP4Key, modTime time.Time, codec string, transcode string, samples []videoSample) ([]byte, error) {
+	built, err := buildMP4FromSamples(codec, samples)
+	if err != nil {
+		return nil, fmt.Errorf("封装 MP4 视频失败: %w", err)
+	}
+	return cacheAndMaybeTranscodeMP4(ctx, cacheKey, modTime, codec, transcode, built)
 }
 
 // streamMJPEG 以 multipart/x-mixed-replace 格式按采集间隔推送图像帧

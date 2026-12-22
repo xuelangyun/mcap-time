@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sort"
+	"sync"
 
 	"github.com/foxglove/mcap/go/mcap"
 )
@@ -22,14 +24,17 @@ const (
 	mcapMessageHeaderBytes      = 31 // op(1)+len(8)+chID(2)+seq(4)+logTime(8)+pubTime(8)
 	mcapMessageFixedBodyBytes   = 22 // chID(2)+seq(4)+logTime(8)+pubTime(8)
 	maxFastReadMessageIndexSize = 16 << 20
-	fastMsgIndexProbeBytes      = 1 << 10  // 单次试读 1 KiB 覆盖单 Chunk ≤ 63 帧的 MessageIndex，合并头+体为 1 次 ReadAt
-	fastMessageProbeMinBytes    = 8 << 10  // 自适应单帧试读下限（8 KiB）
-	fastMessageProbeInitBytes   = 32 << 10 // 首帧试读窗口（32 KiB），兼顾单次命中与冷盘低放大
-	fastMessageProbeMaxBytes    = 64 << 10 // 自适应单帧试读上限（64 KiB）
+	fastMsgIndexProbeBytes      = 1 << 10   // 单次试读 1 KiB 覆盖单 Chunk ≤ 63 帧的 MessageIndex，合并头+体为 1 次 ReadAt
+	fastMessageProbeMinBytes    = 16 << 10  // 自适应单帧试读下限（16 KiB）
+	fastMessageProbeInitBytes   = 64 << 10  // 首帧试读窗口（64 KiB），单次命中绝大多数 P/I 帧
+	fastMessageProbeMaxBytes    = 128 << 10 // 自适应单帧试读上限（128 KiB），覆盖大分辨率关键帧避免二次补读
+	fastParallelMinChunks       = 64        // 超过 64 个 Chunk 时启用有界并发分批读盘（释放 NVMe 队列深度）
+	fastParallelBatchChunks     = 32        // 单批 Chunk 数，控制单批临时缓冲约 1–2 MiB
+	fastParallelMaxWorkers      = 4         // 单条流最多 4 路独立句柄并发 ReadAt，避免 Windows 句柄锁串行化
 )
 
 func nextMessageProbeBytes(dataLen int) int {
-	need := mcapMessageHeaderBytes + dataLen + (4 << 10)
+	need := mcapMessageHeaderBytes + dataLen + (16 << 10)
 	aligned := (need + (4<<10 - 1)) &^ (4<<10 - 1)
 	return min(max(aligned, fastMessageProbeMinBytes), fastMessageProbeMaxBytes)
 }
@@ -413,6 +418,400 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 
 	samples := materializeVideoSamples(arena, ranges)
 	return probe, samples, true, nil
+}
+
+type fastBatchFrame struct {
+	logTimeNS uint64
+	offset    int
+	length    int
+}
+
+type fastBatchResult struct {
+	batchIdx int
+	buf      []byte
+	frames   []fastBatchFrame
+	fallback bool
+	err      error
+}
+
+// probeAndBuildMP4Fast 对无压缩 MCAP 边读盘边流式封装 MP4（省去 arena 二次拷贝），
+// 并在多 Chunk 大文件下用有界并发（最多 4 路独立只读句柄）分批 ReadAt，释放 NVMe 队列深度并严控峰值内存。
+func probeAndBuildMP4Fast(
+	ctx context.Context,
+	filePath string,
+	f *os.File,
+	reader *mcap.Reader,
+	topic string,
+) (videoProbeResponse, []byte, bool, error) {
+	if f == nil {
+		return videoProbeResponse{}, nil, false, nil
+	}
+	plan := buildUncompressedTopicPlan(reader, topic)
+	if plan == nil {
+		return videoProbeResponse{}, nil, false, nil
+	}
+
+	var hdrBuf [64]byte
+	var idxBuf []byte
+	var dataBuf []byte
+	var probe videoProbeResponse
+	var firstChunkFrames []videoSample
+	matchedMsgs := 0
+	probeBytes := fastMessageProbeInitBytes
+	var lastErr error
+	nextChunkIdx := 0
+
+	// 1. 先顺序读到首个可解码视频帧（同时校验 Chunk 0 为无压缩格式并确定编码）
+	for idx, ci := range plan.chunks {
+		select {
+		case <-ctx.Done():
+			return videoProbeResponse{}, nil, true, ctx.Err()
+		default:
+		}
+		var recordsStart int64
+		if idx == 0 {
+			var ok bool
+			recordsStart, ok = readUncompressedChunkRecordsStart(f, ci, hdrBuf[:])
+			if !ok {
+				return videoProbeResponse{}, nil, false, nil
+			}
+		} else {
+			recordsStart = int64(ci.ChunkStartOffset) + mcapChunkHeaderFixedBytes
+		}
+		idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, &idxBuf)
+		if !ok {
+			return videoProbeResponse{}, nil, false, nil
+		}
+		for pos := 0; pos+16 <= len(idxEntries); pos += 16 {
+			msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
+			logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, probeBytes, &dataBuf)
+			if !ok {
+				return videoProbeResponse{}, nil, false, nil
+			}
+			probeBytes = nextMessageProbeBytes(len(payload))
+			matchedMsgs++
+			frame, decodeErr := extractMediaFrame(payload, plan.schemaName, plan.encoding)
+			if decodeErr != nil {
+				lastErr = decodeErr
+				continue
+			}
+			if probe.Mode == "" {
+				if frame.kind != "video" {
+					return videoProbeResponse{
+						Mode:            "mjpeg",
+						Schema:          plan.schemaName,
+						Encoding:        plan.encoding,
+						Codec:           frame.codec,
+						FFmpegAvailable: detectFFmpeg() != "",
+					}, nil, true, nil
+				}
+				probe = videoProbeResponse{
+					Mode:            "mp4",
+					Schema:          plan.schemaName,
+					Encoding:        plan.encoding,
+					Codec:           frame.codec,
+					FFmpegAvailable: detectFFmpeg() != "",
+				}
+			}
+			if frame.kind == "video" && len(frame.data) > 0 {
+				firstChunkFrames = append(firstChunkFrames, videoSample{
+					logTimeNS: logTime,
+					data:      append([]byte(nil), frame.data...),
+				})
+			}
+		}
+		nextChunkIdx = idx + 1
+		if probe.Mode != "" {
+			break
+		}
+	}
+
+	if probe.Mode == "" || len(firstChunkFrames) == 0 {
+		if matchedMsgs == 0 {
+			return videoProbeResponse{}, nil, true, fmt.Errorf("Topic %s 中未找到任何视频消息", topic)
+		}
+		reason := "未识别到支持的视频/图像编码"
+		if lastErr != nil {
+			reason = lastErr.Error()
+		}
+		return videoProbeResponse{}, nil, true, fmt.Errorf("无法解析 Topic %s（schema: %s, encoding: %s）: %s", topic, plan.schemaName, plan.encoding, reason)
+	}
+
+	estFrames := int(plan.messageCount)
+	if estFrames <= 0 {
+		estFrames = max(len(plan.chunks)*max(len(firstChunkFrames), 1), 512)
+	}
+
+	remaining := plan.chunks[nextChunkIdx:]
+	var muxer *mp4StreamMuxer
+	var mErr error
+
+	// 2. 小文件直接单句柄顺序流式写入；大文件用有界并发分批读盘，并借首批实测帧均值一步精准预分配 mdatBuf 消除扩容拷贝
+	if filePath == "" || len(remaining) < fastParallelMinChunks {
+		estAvgFrame := min(max(len(firstChunkFrames[0].data), 24<<10), 64<<10)
+		estBytes := min(max(estFrames*estAvgFrame, 4<<20), 64<<20)
+		muxer, mErr = newMP4StreamMuxer(probe.Codec, estFrames, estBytes)
+		if mErr != nil {
+			return videoProbeResponse{}, nil, true, mErr
+		}
+		for _, s := range firstChunkFrames {
+			muxer.AddFrame(s.logTimeNS, s.data)
+		}
+		firstChunkFrames = nil
+		for _, ci := range remaining {
+			select {
+			case <-ctx.Done():
+				return videoProbeResponse{}, nil, true, ctx.Err()
+			default:
+			}
+			recordsStart := int64(ci.ChunkStartOffset) + mcapChunkHeaderFixedBytes
+			idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, &idxBuf)
+			if !ok {
+				return videoProbeResponse{}, nil, false, nil
+			}
+			for pos := 0; pos+16 <= len(idxEntries); pos += 16 {
+				msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
+				logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, probeBytes, &dataBuf)
+				if !ok {
+					return videoProbeResponse{}, nil, false, nil
+				}
+				probeBytes = nextMessageProbeBytes(len(payload))
+				frame, decodeErr := extractMediaFrame(payload, plan.schemaName, plan.encoding)
+				if decodeErr != nil {
+					continue
+				}
+				if frame.kind == "video" && len(frame.data) > 0 {
+					muxer.AddFrame(logTime, frame.data)
+				}
+			}
+		}
+	} else {
+		var handled bool
+		muxer, handled, mErr = streamRemainingChunksParallel(ctx, filePath, f, plan, remaining, probeBytes, probe.Codec, estFrames, firstChunkFrames)
+		if !handled || mErr != nil {
+			return videoProbeResponse{}, nil, handled, mErr
+		}
+	}
+
+	built, err := muxer.Finish()
+	if err != nil {
+		return videoProbeResponse{}, nil, true, fmt.Errorf("封装 MP4 视频失败: %w", err)
+	}
+	return probe, built, true, nil
+}
+
+// streamRemainingChunksParallel 以有界并发分批读取剩余 Chunk，并按严格顺序喂给 mp4StreamMuxer。
+// 每个工作协程持独立只读 *os.File 句柄，避免 Windows 下单句柄 ReadAt 锁串行化；
+// 任意时刻在途批次不超过 workers*2，单条流额外临时缓冲仅数 MiB。
+func streamRemainingChunksParallel(
+	ctx context.Context,
+	filePath string,
+	primaryFile *os.File,
+	plan *uncompressedTopicPlan,
+	chunks []*mcap.ChunkIndex,
+	initProbeBytes int,
+	codec string,
+	estFrames int,
+	firstChunkFrames []videoSample,
+) (*mp4StreamMuxer, bool, error) {
+	workers := min(fastParallelMaxWorkers, max(runtime.NumCPU(), 1))
+	numBatches := (len(chunks) + fastParallelBatchChunks - 1) / fastParallelBatchChunks
+	if workers > numBatches {
+		workers = numBatches
+	}
+
+	// 预先为额外工作协程打开只读句柄，确保返回前全部同步关闭（不阻塞 Windows 目录移动）
+	handles := make([]*os.File, 1, workers)
+	handles[0] = primaryFile
+	for i := 1; i < workers; i++ {
+		wf, err := os.Open(filePath)
+		if err != nil {
+			break
+		}
+		handles = append(handles, wf)
+	}
+	defer func() {
+		for i := 1; i < len(handles); i++ {
+			_ = handles[i].Close()
+		}
+	}()
+	workers = len(handles)
+
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	windowSize := workers * 2
+	jobs := make(chan int, windowSize)
+	results := make(chan fastBatchResult, windowSize)
+	bufPool := make(chan []byte, windowSize)
+	for i := 0; i < windowSize; i++ {
+		bufPool <- make([]byte, 0, fastParallelBatchChunks*(48<<10))
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wf *os.File) {
+			defer wg.Done()
+			var idxBuf []byte
+			var dataBuf []byte
+			pb := initProbeBytes
+			for batchIdx := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				start := batchIdx * fastParallelBatchChunks
+				end := min(start+fastParallelBatchChunks, len(chunks))
+				var batchBuf []byte
+				select {
+				case b := <-bufPool:
+					batchBuf = b[:0]
+				default:
+					batchBuf = make([]byte, 0, (end-start)*(48<<10))
+				}
+				res := fastBatchResult{
+					batchIdx: batchIdx,
+					buf:      batchBuf,
+					frames:   make([]fastBatchFrame, 0, end-start+4),
+				}
+				for i := start; i < end; i++ {
+					if workCtx.Err() != nil {
+						res.err = workCtx.Err()
+						break
+					}
+					ci := chunks[i]
+					recordsStart := int64(ci.ChunkStartOffset) + mcapChunkHeaderFixedBytes
+					idxEntries, ok := readChannelMessageIndex(wf, ci.MessageIndexOffsets[plan.channelID], plan.channelID, &idxBuf)
+					if !ok {
+						res.fallback = true
+						break
+					}
+					for pos := 0; pos+16 <= len(idxEntries); pos += 16 {
+						msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
+						logTime, payload, ok := readMessageRecordAt(wf, recordsStart+int64(msgOff), plan.channelID, pb, &dataBuf)
+						if !ok {
+							res.fallback = true
+							break
+						}
+						pb = nextMessageProbeBytes(len(payload))
+						frame, decodeErr := extractMediaFrame(payload, plan.schemaName, plan.encoding)
+						if decodeErr != nil {
+							continue
+						}
+						if frame.kind == "video" && len(frame.data) > 0 {
+							off := len(res.buf)
+							res.buf = append(res.buf, frame.data...)
+							res.frames = append(res.frames, fastBatchFrame{
+								logTimeNS: logTime,
+								offset:    off,
+								length:    len(frame.data),
+							})
+						}
+					}
+					if res.fallback || res.err != nil {
+						break
+					}
+				}
+				select {
+				case results <- res:
+				case <-workCtx.Done():
+					return
+				}
+			}
+		}(handles[w])
+	}
+
+	// 有界派发：仅保持 windowSize 个批次在途，避免读取过快堆积内存
+	nextDispatch := 0
+	pending := make(map[int]fastBatchResult, windowSize)
+	expected := 0
+	inFlight := 0
+	var muxer *mp4StreamMuxer
+	var retErr error
+	needFallback := false
+
+	for expected < numBatches {
+		for nextDispatch < numBatches && inFlight < windowSize {
+			jobs <- nextDispatch
+			nextDispatch++
+			inFlight++
+		}
+		select {
+		case <-ctx.Done():
+			retErr = ctx.Err()
+			cancelWork()
+			goto cleanup
+		case res := <-results:
+			if res.fallback {
+				needFallback = true
+				cancelWork()
+				goto cleanup
+			}
+			if res.err != nil {
+				retErr = res.err
+				cancelWork()
+				goto cleanup
+			}
+			pending[res.batchIdx] = res
+			for {
+				cur, ok := pending[expected]
+				if !ok {
+					break
+				}
+				delete(pending, expected)
+				if muxer == nil {
+					sampleBytes := len(cur.buf)
+					sampleCount := len(cur.frames)
+					for _, s := range firstChunkFrames {
+						sampleBytes += len(s.data)
+						sampleCount++
+					}
+					avgFrame := 32 << 10
+					if sampleCount > 0 {
+						avgFrame = sampleBytes / sampleCount
+					}
+					// 按首批实测均值 + 20% 裕量一步预分配 mdatBuf，避免大视频中途扩容拷贝
+					estBytes := int(int64(estFrames) * int64(avgFrame) * 120 / 100)
+					estBytes = min(max(estBytes, 4<<20), 256<<20)
+					var mErr error
+					muxer, mErr = newMP4StreamMuxer(codec, estFrames, estBytes)
+					if mErr != nil {
+						retErr = mErr
+						cancelWork()
+						goto cleanup
+					}
+					for _, s := range firstChunkFrames {
+						muxer.AddFrame(s.logTimeNS, s.data)
+					}
+					firstChunkFrames = nil
+				}
+				for _, fr := range cur.frames {
+					muxer.AddFrame(fr.logTimeNS, cur.buf[fr.offset:fr.offset+fr.length])
+				}
+				if cap(cur.buf) <= 8<<20 {
+					select {
+					case bufPool <- cur.buf[:0]:
+					default:
+					}
+				}
+				cur.buf = nil
+				cur.frames = nil
+				expected++
+				inFlight--
+			}
+		}
+	}
+
+cleanup:
+	close(jobs)
+	wg.Wait()
+	if needFallback {
+		return nil, false, nil
+	}
+	if retErr != nil {
+		return nil, true, retErr
+	}
+	return muxer, true, nil
 }
 
 // materializeVideoSamples 将连续 arena 缓冲区与偏移区间组装为零拷贝的 videoSample 切片。

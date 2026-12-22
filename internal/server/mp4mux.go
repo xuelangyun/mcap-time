@@ -258,137 +258,154 @@ func inferH26xCodecFromNALUs(nalus [][]byte) string {
 	return ""
 }
 
-// buildMP4FromSamples 将 H.264 或 H.265 视频样本封装为可直接在浏览器播放的标准 MP4 字节切片
-func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
-	if len(samples) == 0 {
-		return nil, errors.New("没有可封装的视频帧")
-	}
+type mp4ParsedFrame struct {
+	logTimeNS  uint64
+	mdatStart  int
+	size       uint32
+	isKeyframe bool
+}
 
+// mp4StreamMuxer 支持按帧增量写入 mdat，避免先聚合整份 arena 再二次拷贝封装，显著降低峰值内存与 GC 压力。
+type mp4StreamMuxer struct {
+	codec            string
+	spsList          [][]byte
+	ppsList          [][]byte
+	vpsList          [][]byte
+	seenParam        map[string]struct{}
+	mdatBuf          []byte
+	frames           []mp4ParsedFrame
+	nalusBuf         [][]byte
+	firstKeyframeIdx int
+}
+
+func newMP4StreamMuxer(codec string, estFrames int, estDataBytes int) (*mp4StreamMuxer, error) {
 	switch codec {
 	case "h264", "h265":
 	default:
 		return nil, fmt.Errorf("不支持封装为 MP4 的视频编码: %s", codec)
 	}
-
-	type parsedFrame struct {
-		logTimeNS  uint64
-		mdatStart  int
-		size       uint32
-		isKeyframe bool
+	if estFrames < 64 {
+		estFrames = 64
 	}
-
-	var spsList, ppsList, vpsList [][]byte
-	seenParam := make(map[string]struct{}, 8)
-	addParam := func(dst *[][]byte, nal []byte) {
-		key := string(nal)
-		if _, ok := seenParam[key]; ok {
-			return
-		}
-		seenParam[key] = struct{}{}
-		cp := append([]byte(nil), nal...)
-		*dst = append(*dst, cp)
+	if estDataBytes < 0 {
+		estDataBytes = 0
 	}
+	headerReserve := 4096 + estFrames*24
+	initCap := headerReserve + estDataBytes
+	return &mp4StreamMuxer{
+		codec:            codec,
+		seenParam:        make(map[string]struct{}, 8),
+		mdatBuf:          make([]byte, headerReserve, initCap),
+		frames:           make([]mp4ParsedFrame, 0, estFrames),
+		nalusBuf:         make([][]byte, 0, 8),
+		firstKeyframeIdx: -1,
+	}, nil
+}
 
-	headerReserve := 4096 + len(samples)*24
-	estMdatBytes := headerReserve
-	for _, s := range samples {
-		estMdatBytes += len(s.data) + 4
+func (m *mp4StreamMuxer) addParam(dst *[][]byte, nal []byte) {
+	key := string(nal)
+	if _, ok := m.seenParam[key]; ok {
+		return
 	}
-	mdatBuf := make([]byte, headerReserve, estMdatBytes)
-	frames := make([]parsedFrame, 0, len(samples))
-	nalusBuf := make([][]byte, 0, 8)
-	firstKeyframeIdx := -1
+	m.seenParam[key] = struct{}{}
+	cp := append([]byte(nil), nal...)
+	*dst = append(*dst, cp)
+}
 
-	for _, s := range samples {
-		nalus := splitNALUnitsInto(s.data, nalusBuf)
-		if len(nalus) == 0 {
+// AddFrame 将单帧原始视频载荷直接切分 NALU 并增量写入 mdat 缓冲区。
+func (m *mp4StreamMuxer) AddFrame(logTimeNS uint64, data []byte) {
+	nalus := splitNALUnitsInto(data, m.nalusBuf)
+	if len(nalus) == 0 {
+		return
+	}
+	m.nalusBuf = nalus
+	frameStart := len(m.mdatBuf)
+	isKey := false
+
+	for _, nal := range nalus {
+		if len(nal) == 0 {
 			continue
 		}
-		nalusBuf = nalus
-		frameStart := len(mdatBuf)
-		isKey := false
-
-		for _, nal := range nalus {
-			if len(nal) == 0 {
+		if m.codec == "h264" {
+			nalType := nal[0] & 0x1F
+			switch nalType {
+			case 7:
+				m.addParam(&m.spsList, nal)
 				continue
+			case 8:
+				m.addParam(&m.ppsList, nal)
+				continue
+			case 9: // AUD
+				continue
+			case 5:
+				isKey = true
 			}
-			if codec == "h264" {
-				nalType := nal[0] & 0x1F
-				switch nalType {
-				case 7:
-					addParam(&spsList, nal)
-					continue
-				case 8:
-					addParam(&ppsList, nal)
-					continue
-				case 9: // AUD
-					continue
-				case 5:
-					isKey = true
-				}
-			} else {
-				nalType := (nal[0] >> 1) & 0x3F
-				switch {
-				case nalType == 32:
-					addParam(&vpsList, nal)
-					continue
-				case nalType == 33:
-					addParam(&spsList, nal)
-					continue
-				case nalType == 34:
-					addParam(&ppsList, nal)
-					continue
-				case nalType == 35: // AUD
-					continue
-				case nalType >= 16 && nalType <= 21:
-					isKey = true
-				}
+		} else {
+			nalType := (nal[0] >> 1) & 0x3F
+			switch {
+			case nalType == 32:
+				m.addParam(&m.vpsList, nal)
+				continue
+			case nalType == 33:
+				m.addParam(&m.spsList, nal)
+				continue
+			case nalType == 34:
+				m.addParam(&m.ppsList, nal)
+				continue
+			case nalType == 35: // AUD
+				continue
+			case nalType >= 16 && nalType <= 21:
+				isKey = true
 			}
-			mdatBuf = binary.BigEndian.AppendUint32(mdatBuf, uint32(len(nal)))
-			mdatBuf = append(mdatBuf, nal...)
 		}
-
-		frameLen := len(mdatBuf) - frameStart
-		if frameLen == 0 {
-			continue
-		}
-		if isKey && firstKeyframeIdx < 0 {
-			firstKeyframeIdx = len(frames)
-		}
-		frames = append(frames, parsedFrame{
-			logTimeNS:  s.logTimeNS,
-			mdatStart:  frameStart,
-			size:       uint32(frameLen),
-			isKeyframe: isKey,
-		})
+		m.mdatBuf = binary.BigEndian.AppendUint32(m.mdatBuf, uint32(len(nal)))
+		m.mdatBuf = append(m.mdatBuf, nal...)
 	}
 
+	frameLen := len(m.mdatBuf) - frameStart
+	if frameLen == 0 {
+		return
+	}
+	if isKey && m.firstKeyframeIdx < 0 {
+		m.firstKeyframeIdx = len(m.frames)
+	}
+	m.frames = append(m.frames, mp4ParsedFrame{
+		logTimeNS:  logTimeNS,
+		mdatStart:  frameStart,
+		size:       uint32(frameLen),
+		isKeyframe: isKey,
+	})
+}
+
+// Finish 完成 ftyp/moov 封装并优先原地回填到 mdatBuf 预留区，返回完整 MP4 字节切片。
+func (m *mp4StreamMuxer) Finish() ([]byte, error) {
+	frames := m.frames
 	if len(frames) == 0 {
 		return nil, errors.New("未解析出有效的视频编码帧数据")
 	}
 	// 丢弃首个关键帧之前的非关键帧，避免解码器开屏花屏或阻塞
-	if firstKeyframeIdx > 0 {
-		frames = frames[firstKeyframeIdx:]
+	if m.firstKeyframeIdx > 0 {
+		frames = frames[m.firstKeyframeIdx:]
 	}
-	mdatPayload := mdatBuf[frames[0].mdatStart:]
+	mdatPayload := m.mdatBuf[frames[0].mdatStart:]
 	mdatPayloadSize := uint64(len(mdatPayload))
 
-	if len(spsList) == 0 {
-		return nil, fmt.Errorf("%s 码流中缺少 SPS 参数集，无法封装 MP4", stringsUpper(codec))
+	if len(m.spsList) == 0 {
+		return nil, fmt.Errorf("%s 码流中缺少 SPS 参数集，无法封装 MP4", stringsUpper(m.codec))
 	}
 
 	var trackInfo mp4TrackInfo
 	var err error
-	if codec == "h264" {
-		if len(ppsList) == 0 {
+	if m.codec == "h264" {
+		if len(m.ppsList) == 0 {
 			return nil, errors.New("H.264 码流中缺少 PPS 参数集，无法封装 MP4")
 		}
-		trackInfo, err = parseH264SPS(spsList[0])
+		trackInfo, err = parseH264SPS(m.spsList[0])
 	} else {
-		if len(ppsList) == 0 {
+		if len(m.ppsList) == 0 {
 			return nil, errors.New("H.265 码流中缺少 PPS 参数集，无法封装 MP4")
 		}
-		trackInfo, err = parseH265SPS(spsList[0])
+		trackInfo, err = parseH265SPS(m.spsList[0])
 	}
 	if err != nil {
 		return nil, err
@@ -411,12 +428,12 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 		sampleSizes[i] = f.size
 	}
 
-	ftypBox := buildFtypBox(codec)
+	ftypBox := buildFtypBox(m.codec)
 	var codecConfigBox []byte
-	if codec == "h264" {
-		codecConfigBox = buildAvcCBox(trackInfo, spsList, ppsList)
+	if m.codec == "h264" {
+		codecConfigBox = buildAvcCBox(trackInfo, m.spsList, m.ppsList)
 	} else {
-		codecConfigBox = buildHvcCBox(trackInfo, vpsList, spsList, ppsList)
+		codecConfigBox = buildHvcCBox(trackInfo, m.vpsList, m.spsList, m.ppsList)
 	}
 
 	// mdat 头部 8 字节（若总长超出 uint32 则用 64 位扩展头 16 字节）
@@ -437,17 +454,17 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	if prefixLen <= mdatStart && mdatStart-prefixLen <= 1<<20 {
 		start := mdatStart - prefixLen
 		pos := start
-		pos += copy(mdatBuf[pos:], ftypBox)
-		pos += copy(mdatBuf[pos:], moovBox)
+		pos += copy(m.mdatBuf[pos:], ftypBox)
+		pos += copy(m.mdatBuf[pos:], moovBox)
 		if use64Mdat {
-			binary.BigEndian.PutUint32(mdatBuf[pos:pos+4], 1)
-			copy(mdatBuf[pos+4:pos+8], "mdat")
-			binary.BigEndian.PutUint64(mdatBuf[pos+8:pos+16], mdatPayloadSize+16)
+			binary.BigEndian.PutUint32(m.mdatBuf[pos:pos+4], 1)
+			copy(m.mdatBuf[pos+4:pos+8], "mdat")
+			binary.BigEndian.PutUint64(m.mdatBuf[pos+8:pos+16], mdatPayloadSize+16)
 		} else {
-			binary.BigEndian.PutUint32(mdatBuf[pos:pos+4], uint32(mdatPayloadSize+8))
-			copy(mdatBuf[pos+4:pos+8], "mdat")
+			binary.BigEndian.PutUint32(m.mdatBuf[pos:pos+4], uint32(mdatPayloadSize+8))
+			copy(m.mdatBuf[pos+4:pos+8], "mdat")
 		}
-		return mdatBuf[start:], nil
+		return m.mdatBuf[start:], nil
 	}
 
 	totalSize := uint64(prefixLen) + mdatPayloadSize
@@ -469,6 +486,25 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	}
 	out = append(out, mdatPayload...)
 	return out, nil
+}
+
+// buildMP4FromSamples 将 H.264 或 H.265 视频样本封装为可直接在浏览器播放的标准 MP4 字节切片
+func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
+	if len(samples) == 0 {
+		return nil, errors.New("没有可封装的视频帧")
+	}
+	estDataBytes := 0
+	for _, s := range samples {
+		estDataBytes += len(s.data) + 4
+	}
+	muxer, err := newMP4StreamMuxer(codec, len(samples), estDataBytes)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range samples {
+		muxer.AddFrame(s.logTimeNS, s.data)
+	}
+	return muxer.Finish()
 }
 
 // stringsUpper 将短 ASCII 编码标识转为大写（避免引入额外依赖）
