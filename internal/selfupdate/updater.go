@@ -32,8 +32,8 @@ const (
 
 // DefaultMirrors 为默认 GitHub 加速代理前缀列表（按顺序自动回退，末尾空串表示直连 GitHub）
 var DefaultMirrors = []string{
-	"https://gh-proxy.com/",
 	"https://ghfast.top/",
+	"https://gh-proxy.com/",
 	"https://mirror.ghproxy.com/",
 	"",
 }
