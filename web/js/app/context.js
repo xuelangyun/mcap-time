@@ -286,6 +286,7 @@ export const el = {
   uploadQcTaskSelect: document.getElementById("uploadQcTaskSelect"),
   uploadQcPassRestBtn: document.getElementById("uploadQcPassRestBtn"),
   uploadQcTogglePlayBtn: document.getElementById("uploadQcTogglePlayBtn"),
+  uploadQcRestartBtn: document.getElementById("uploadQcRestartBtn"),
   uploadQcUndoBtn: document.getElementById("uploadQcUndoBtn"),
   uploadQcStats: document.getElementById("uploadQcStats"),
   uploadQcError: document.getElementById("uploadQcError"),

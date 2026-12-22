@@ -216,6 +216,13 @@ export function createUploadQCController({
     if (el.uploadQcTogglePlayBtn) {
       el.uploadQcTogglePlayBtn.textContent = allPaused ? "全部播放" : "全部暂停";
     }
+    if (el.uploadQcRestartBtn) {
+      const hasPlayableVideo = slots.some((s) =>
+        s.episode && !s.decision && s.videoEl && !s.videoEl.hidden &&
+        (focusedSlotIndex < 0 || s.index === focusedSlotIndex)
+      );
+      el.uploadQcRestartBtn.disabled = !hasPlayableVideo;
+    }
     if (el.uploadQcUndoBtn) {
       el.uploadQcUndoBtn.disabled = undoing || batchPassing || undoStack.length === 0;
       el.uploadQcUndoBtn.textContent = undoStack.length > 0
@@ -538,19 +545,23 @@ export function createUploadQCController({
   }
 
   function restartVideos() {
+    let restarted = false;
     for (const slot of slots) {
       if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
       if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
       try {
         slot.lastVideoTime = 0;
         slot.videoEl.currentTime = 0;
-        if (!allPaused) {
-          slot.videoEl.playbackRate = effectiveRateForSlot(slot);
-          slot.videoEl.play().catch(() => {});
-        }
+        slot.videoEl.playbackRate = effectiveRateForSlot(slot);
+        slot.videoEl.play().catch(() => {});
+        restarted = true;
       } catch (_) {
         // 忽略尚未就绪的媒体 seek 异常
       }
+    }
+    if (restarted && allPaused) {
+      allPaused = false;
+      updateToolbarUI();
     }
   }
 
@@ -640,6 +651,10 @@ export function createUploadQCController({
 
     el.uploadQcTogglePlayBtn?.addEventListener("click", () => {
       toggleAllPlayPause();
+    });
+
+    el.uploadQcRestartBtn?.addEventListener("click", () => {
+      restartVideos();
     });
 
     el.uploadQcUndoBtn?.addEventListener("click", () => {

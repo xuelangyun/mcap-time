@@ -3705,8 +3705,8 @@ dialog.qc-dialog::backdrop {
 }
 
 .qc-grid.is-focus-mode .qc-card.is-focused .qc-stage {
-  flex: 1 1 auto;
-  min-height: 200px;
+  flex: 1 1 0;
+  min-height: 0;
   aspect-ratio: auto;
   height: auto;
 }
@@ -3744,8 +3744,8 @@ dialog.qc-dialog::backdrop {
 .qc-grid[data-slots="1"]:not(.is-focus-mode) .qc-stage,
 .qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-stage,
 .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage {
-  flex: 1 1 auto;
-  min-height: 200px;
+  flex: 1 1 0;
+  min-height: 0;
   aspect-ratio: auto;
 }
 
@@ -3756,8 +3756,8 @@ dialog.qc-dialog::backdrop {
 }
 
 .qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-stage {
-  flex: 1 1 auto;
-  min-height: 140px;
+  flex: 1 1 0;
+  min-height: 0;
   aspect-ratio: auto;
 }
 
@@ -3785,6 +3785,7 @@ dialog.qc-dialog::backdrop {
 }
 
 .qc-card-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3862,11 +3863,13 @@ dialog.qc-dialog::backdrop {
 }
 
 .qc-card-status {
+  flex: 0 0 auto;
   font-size: 0.76rem;
+  line-height: 1.4;
+  min-height: 1.4em;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .qc-card.is-looped:not(.is-decided) .qc-card-status {
@@ -3874,6 +3877,7 @@ dialog.qc-dialog::backdrop {
 }
 
 .qc-card-actions {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: 1fr 1fr auto;
   gap: 0.5rem;
@@ -3908,7 +3912,7 @@ dialog.qc-dialog::backdrop {
   }
 
   .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage {
-    min-height: 140px;
+    min-height: 0;
   }
 }
 
