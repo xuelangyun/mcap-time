@@ -2094,6 +2094,25 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		return ManualReviewResult{}, err
 	}
 
+	var inspStartedAt, inspEndedAt string
+	if savedBundle.Inspection != nil {
+		inspStartedAt = strings.TrimSpace(savedBundle.Inspection.InspectionStartedAt)
+		if savedBundle.Inspection.InspectionEndedAt != nil {
+			inspEndedAt = strings.TrimSpace(*savedBundle.Inspection.InspectionEndedAt)
+		}
+	}
+	if inspStartedAt != "" || inspEndedAt != "" {
+		m.library.mutateEpisode(id, func(cur *EpisodeRow) bool {
+			if cur.InspectionStartedAt == inspStartedAt && cur.InspectionEndedAt == inspEndedAt {
+				return false
+			}
+			cur.InspectionStartedAt = inspStartedAt
+			cur.InspectionEndedAt = inspEndedAt
+			updatedRow = *cur
+			return true
+		})
+	}
+
 	// 清除旧的上传失败/暂停提示，避免误导界面
 	if status == "fail" {
 		m.cloud.UpdateUploadState(id, func(st *UploadTaskState) {
@@ -2153,6 +2172,14 @@ func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReview
 	if err != nil {
 		return ManualReviewResult{}, err
 	}
+	m.library.mutateEpisode(normID, func(cur *EpisodeRow) bool {
+		if cur.InspectionEndedAt == "" {
+			return false
+		}
+		cur.InspectionEndedAt = ""
+		updatedRow = *cur
+		return true
+	})
 	var warning string
 	if m.cloud.AssertAllowed() == nil {
 		sub := ReviewSubmission{

@@ -464,7 +464,7 @@ func (c *Coordinator) Prefetch(items []PrefetchItem, workerFn func(context.Conte
 	}()
 }
 
-// CancelPrefetch 立即取消当前正在排队的后台预热任务及无前台等待的纯预热单飞读盘（关闭质检弹窗、切换范围或退出服务时调用）
+// CancelPrefetch 立即取消当前正在排队的后台预热任务及无前台等待的纯预热单飞读盘（切换筛选或退出预热时调用）
 func (c *Coordinator) CancelPrefetch() {
 	c.prefetchMu.Lock()
 	if c.prefetchCancel != nil {
@@ -476,6 +476,25 @@ func (c *Coordinator) CancelPrefetch() {
 	c.sfMu.Lock()
 	for _, call := range c.sfInflight {
 		if call.prefetchOnly && call.cancel != nil {
+			call.cancel()
+		}
+	}
+	c.sfMu.Unlock()
+}
+
+// CancelAllInflight 立即取消后台预热队列以及所有在途的 MP4 构建任务（含前台），
+// 用于关闭批量质检弹窗、切换路数/筛选或页面卸载时快速止损 SSD 读盘并释放 Windows 文件句柄。
+func (c *Coordinator) CancelAllInflight() {
+	c.prefetchMu.Lock()
+	if c.prefetchCancel != nil {
+		c.prefetchCancel()
+		c.prefetchCancel = nil
+	}
+	c.prefetchMu.Unlock()
+
+	c.sfMu.Lock()
+	for _, call := range c.sfInflight {
+		if call.cancel != nil {
 			call.cancel()
 		}
 	}

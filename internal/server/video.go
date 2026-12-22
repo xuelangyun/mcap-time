@@ -27,7 +27,7 @@ import (
 const (
 	maxVideoFrameBytes    = 32 << 20 // 单帧图像最大允许字节数（32 MiB）
 	maxProtobufRecurseDep = 4        // Protobuf 嵌套消息最大递归深度
-	mcapReadAheadBytes    = 256 << 10
+	mcapReadAheadBytes    = 64 << 10 // 实测 64 KiB 兼顾 Summary 精准预读与顺序遍历效率
 )
 
 var (
@@ -253,7 +253,8 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 	matchedMsgs := 0
 	var lastSchema, lastEncoding string
 	var lastErr error
-	var samples []videoSample
+	var arena []byte
+	var ranges []videoSampleRange
 	var probe videoProbeResponse
 	collecting := false
 
@@ -298,12 +299,16 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 				Codec: frame.codec, FFmpegAvailable: detectFFmpeg() != "",
 			}
 			collecting = true
-			samples = make([]videoSample, 0, 512)
+			ranges = make([]videoSampleRange, 0, 512)
+			arena = make([]byte, 0, 4<<20)
 		}
 		if frame.kind == "video" && len(frame.data) > 0 {
-			samples = append(samples, videoSample{
+			start := len(arena)
+			arena = append(arena, frame.data...)
+			ranges = append(ranges, videoSampleRange{
 				logTimeNS: next.LogTime,
-				data:      append([]byte(nil), frame.data...),
+				offset:    start,
+				length:    len(frame.data),
 			})
 		}
 	}
@@ -318,7 +323,7 @@ func probeAndCollectVideoSamples(ctx context.Context, reader *mcap.Reader, topic
 		}
 		return videoProbeResponse{}, nil, fmt.Errorf("无法解析 Topic %s（schema: %s, encoding: %s）: %s", topic, lastSchema, lastEncoding, reason)
 	}
-	return probe, samples, nil
+	return probe, materializeVideoSamples(arena, ranges), nil
 }
 
 // probeMCAPVideo 探测指定 MCAP 文件内 Topic 的视频编码和推荐播放模式（命中预热/探测缓存时零磁盘读取）
@@ -374,7 +379,10 @@ func probeMCAPVideo(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	defer reader.Close()
 
-	probe, _, err := probeFirstTopicFrame(reader, resolvedTopic)
+	probe, _, handled, err := probeFirstTopicFrameFast(f, reader, resolvedTopic)
+	if !handled {
+		probe, _, err = probeFirstTopicFrame(reader, resolvedTopic)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, errorResponse{Error: err.Error()})
 		return
@@ -508,7 +516,10 @@ func playMCAPVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	probe, samples, err := probeAndCollectVideoSamples(r.Context(), reader, resolvedTopic)
+	probe, samples, handled, err := probeAndCollectVideoSamplesFast(r.Context(), f, reader, resolvedTopic)
+	if !handled {
+		probe, samples, err = probeAndCollectVideoSamples(r.Context(), reader, resolvedTopic)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -551,6 +562,27 @@ func serveCachedMP4Bytes(w http.ResponseWriter, r *http.Request, filePath string
 }
 
 func extractOrTranscodeMP4(ctx context.Context, filePath string, info os.FileInfo, topic string, transcode string) ([]byte, time.Time, error) {
+	return extractOrTranscodeMP4WithReader(ctx, filePath, info, topic, transcode, nil, nil)
+}
+
+func extractOrTranscodeMP4WithReader(
+	ctx context.Context,
+	filePath string,
+	info os.FileInfo,
+	topic string,
+	transcode string,
+	f *os.File,
+	reader *mcap.Reader,
+) ([]byte, time.Time, error) {
+	defer func() {
+		if reader != nil {
+			reader.Close()
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+
 	mp4Key := qcmedia.MP4Key{
 		FilePath:  filePath,
 		ModNano:   info.ModTime().UnixNano(),
@@ -571,14 +603,19 @@ func extractOrTranscodeMP4(ctx context.Context, filePath string, info os.FileInf
 		}
 	}
 
-	f, _, reader, resolvedTopic, err := openValidatedMCAPReader(filePath, topic)
-	if err != nil {
-		return nil, time.Time{}, err
+	resolvedTopic := topic
+	if f == nil || reader == nil {
+		var err error
+		f, _, reader, resolvedTopic, err = openValidatedMCAPReader(filePath, topic)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
 	}
-	defer f.Close()
-	defer reader.Close()
 
-	probe, samples, err := probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
+	probe, samples, handled, err := probeAndCollectVideoSamplesFast(ctx, f, reader, resolvedTopic)
+	if !handled {
+		probe, samples, err = probeAndCollectVideoSamples(ctx, reader, resolvedTopic)
+	}
 	if err != nil {
 		return nil, time.Time{}, err
 	}

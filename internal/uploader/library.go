@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -922,6 +923,25 @@ func readEpisodeStatusFromScan(item scanEpisodeWork) (string, error) {
 	return ReadEpisodeStatus(item.dir, "pending")
 }
 
+func readQCRecordInspectionTimes(dir string) (startedAt, endedAt string) {
+	raw, err := os.ReadFile(filepath.Join(dir, qcRecordFile))
+	if err != nil || len(raw) == 0 {
+		return "", ""
+	}
+	var doc struct {
+		InspectionStartedAt string  `json:"inspection_started_at"`
+		InspectionEndedAt   *string `json:"inspection_ended_at"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", ""
+	}
+	startedAt = strings.TrimSpace(doc.InspectionStartedAt)
+	if doc.InspectionEndedAt != nil {
+		endedAt = strings.TrimSpace(*doc.InspectionEndedAt)
+	}
+	return startedAt, endedAt
+}
+
 // scanRootState 单协程顺序扫描单个挂载目录及其同级 fail_data，将结果写入该目录状态（单盘异常不影响其他盘）；返回是否完整扫完（未取消）
 func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootState, agg *scanProgressAggregator, rebuildOnDone bool) bool {
 	root := state.path
@@ -1102,14 +1122,15 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 					sort.Strings(assets.finals)
 					seenWork[relID] = true
 					work = append(work, scanEpisodeWork{
-						relID:     relID,
-						taskName:  ftName,
-						uuid:      epName,
-						dir:       epDir,
-						files:     assets.finals,
-						finInfo:   assets.finInfos[assets.finals[0]],
-						totalSize: assets.totalSize,
-						isFail:    true,
+						relID:       relID,
+						taskName:    ftName,
+						uuid:        epName,
+						dir:         epDir,
+						files:       assets.finals,
+						finInfo:     assets.finInfos[assets.finals[0]],
+						totalSize:   assets.totalSize,
+						isFail:      true,
+						hasQCRecord: assets.hasQCRecord,
 					})
 				}
 				if agg != nil {
@@ -1168,6 +1189,11 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			relFile, _ = filepath.Rel(root, file)
 		}
 
+		var inspectionStartedAt, inspectionEndedAt string
+		if item.hasQCRecord {
+			inspectionStartedAt, inspectionEndedAt = readQCRecordInspectionTimes(item.dir)
+		}
+
 		timing, tErr := l.cachedTiming(item.uuid, file, fInfo)
 		var durSec float64
 		var startUnix, endUnix string
@@ -1181,23 +1207,25 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			displaySize = fInfo.Size()
 		}
 		episodes[item.relID] = EpisodeRow{
-			ID:                item.relID,
-			Root:              root,
-			Task:              item.taskName,
-			UUID:              item.uuid,
-			RelativeDirectory: item.relID,
-			Directory:         item.dir,
-			FileName:          filepath.Base(file),
-			RelativeFile:      filepath.ToSlash(relFile),
-			File:              file,
-			Size:              displaySize,
-			MtimeMs:           float64(fInfo.ModTime().UnixNano()) / 1e6,
-			Status:            status,
-			Uploaded:          uploaded,
-			DurationSeconds:   durSec,
-			StartTimeUnix:     startUnix,
-			EndTimeUnix:       endUnix,
-			Error:             stateErr,
+			ID:                  item.relID,
+			Root:                root,
+			Task:                item.taskName,
+			UUID:                item.uuid,
+			RelativeDirectory:   item.relID,
+			Directory:           item.dir,
+			FileName:            filepath.Base(file),
+			RelativeFile:        filepath.ToSlash(relFile),
+			File:                file,
+			Size:                displaySize,
+			MtimeMs:             float64(fInfo.ModTime().UnixNano()) / 1e6,
+			Status:              status,
+			Uploaded:            uploaded,
+			DurationSeconds:     durSec,
+			InspectionStartedAt: inspectionStartedAt,
+			InspectionEndedAt:   inspectionEndedAt,
+			StartTimeUnix:       startUnix,
+			EndTimeUnix:         endUnix,
+			Error:               stateErr,
 		}
 		if agg != nil {
 			agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)

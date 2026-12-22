@@ -6,8 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/foxglove/mcap/go/mcap"
 
 	"mcap-time/internal/qcmedia"
 )
@@ -50,13 +53,18 @@ func prefetchQCMedia(w http.ResponseWriter, r *http.Request) {
 	}{Accepted: len(items)})
 }
 
-// cancelQCPrefetch 取消当前排队的后台视频预热
+// cancelQCPrefetch 取消当前排队的后台视频预热；携带 all=1 时同时取消在途前台读盘以止损 SSD I/O
 func cancelQCPrefetch(w http.ResponseWriter, r *http.Request) {
 	if !isSameOriginLoopbackRequest(r) {
 		writeJSON(w, http.StatusForbidden, errorResponse{Error: "仅允许本机页面取消预热"})
 		return
 	}
-	globalQCMedia.CancelPrefetch()
+	allFlag := strings.TrimSpace(r.URL.Query().Get("all"))
+	if allFlag == "1" || strings.EqualFold(allFlag, "true") {
+		globalQCMedia.CancelAllInflight()
+	} else {
+		globalQCMedia.CancelPrefetch()
+	}
 	writeJSON(w, http.StatusOK, struct {
 		Cancelled bool `json:"cancelled"`
 	}{Cancelled: true})
@@ -95,16 +103,26 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 		}
 	}
 
-	// 仅读取 MCAP 尾部 Summary 快速定位左眼 Topic（零数据块遍历），随后立即进入 DoMP4 单飞读取
+	// 仅读取 MCAP 尾部 Summary 快速定位左眼 Topic，并复用同一文件句柄进入 DoMP4 单飞避免二次开盘
+	var openedFile *os.File
+	var openedReader *mcap.Reader
 	if resolvedTopic == "" {
 		f, _, reader, topic, openErr := openValidatedMCAPReader(item.FilePath, "auto")
 		if openErr != nil {
 			return openErr
 		}
 		resolvedTopic = topic
-		reader.Close()
-		_ = f.Close()
+		openedFile = f
+		openedReader = reader
 	}
+	defer func() {
+		if openedReader != nil {
+			openedReader.Close()
+		}
+		if openedFile != nil {
+			_ = openedFile.Close()
+		}
+	}()
 
 	// 将完整的 MCAP 数据块读取与封装放入 DoMP4 单飞中，避免预热与前台切批并发重复读盘
 	rawKey := qcmedia.MP4Key{
@@ -115,7 +133,11 @@ func prefetchSingleMCAP(ctx context.Context, item qcmedia.PrefetchItem) error {
 		Transcode: "",
 	}
 	_, _, err = globalQCMedia.DoMP4Prefetch(ctx, rawKey, func(buildCtx context.Context) ([]byte, time.Time, error) {
-		return extractOrTranscodeMP4(buildCtx, item.FilePath, info, resolvedTopic, "")
+		f := openedFile
+		r := openedReader
+		openedFile = nil
+		openedReader = nil
+		return extractOrTranscodeMP4WithReader(buildCtx, item.FilePath, info, resolvedTopic, "", f, r)
 	})
 	if err != nil {
 		if errors.Is(err, errNotMP4Stream) {

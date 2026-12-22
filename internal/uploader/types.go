@@ -207,10 +207,12 @@ type EpisodeRow struct {
 	MtimeMs           float64 `json:"-"`                         // 主 FIN 修改时间毫秒值（后端内部使用）
 	Status            string  `json:"status"`                    // 质检状态（pass/fail/pending）
 	Uploaded          bool    `json:"uploaded,omitempty"`        // 是否已存在有效上传回执
-	DurationSeconds   float64 `json:"durationSeconds,omitempty"` // 采集时长（秒）
-	StartTimeUnix     string  `json:"-"`                         // 开始时间字符串（后端内部使用）
-	EndTimeUnix       string  `json:"-"`                         // 结束时间字符串（后端内部使用）
-	Error             string  `json:"error,omitempty"`           // 目录/文件错误提示
+	DurationSeconds     float64 `json:"durationSeconds,omitempty"`     // 采集时长（秒）
+	InspectionStartedAt string  `json:"inspectionStartedAt,omitempty"` // 质检开始时间（ISO8601，来自 qc_record.json）
+	InspectionEndedAt   string  `json:"inspectionEndedAt,omitempty"`   // 质检结束时间（ISO8601，来自 qc_record.json）
+	StartTimeUnix       string  `json:"-"`                             // 开始时间字符串（后端内部使用）
+	EndTimeUnix         string  `json:"-"`                             // 结束时间字符串（后端内部使用）
+	Error               string  `json:"error,omitempty"`               // 目录/文件错误提示
 }
 
 // UploadTaskState 描述单条数据当前的上传任务状态

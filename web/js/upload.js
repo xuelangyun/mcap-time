@@ -1353,7 +1353,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const taskStruct = task
       ? `${task.status}|${task.error || ""}|${task.recoveryNote || ""}`
       : "";
-    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
+    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.inspectionStartedAt || ""}|${ep.inspectionEndedAt || ""}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
   }
 
   function computeRowLiveSig(task) {
@@ -1383,6 +1383,15 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         }
       }
     }
+  }
+
+  function formatInspectionTime(isoStr) {
+    const raw = String(isoStr || "").trim();
+    if (!raw) return "-";
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function buildEpisodeRow(ep, task, canAct, rootTag) {
@@ -1416,6 +1425,22 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
     const cSize = createTableCell(tr, "大小", "mono tabular upload-col-num");
     cSize.textContent = formatBytes(ep.size || 0);
+
+    const cInspTime = createTableCell(tr, "质检时间", "upload-col-insp-time mono tabular");
+    const startedText = formatInspectionTime(ep.inspectionStartedAt);
+    const endedText = formatInspectionTime(ep.inspectionEndedAt);
+    if (startedText === "-" && endedText === "-") {
+      cInspTime.textContent = "-";
+    } else {
+      const startLine = document.createElement("div");
+      startLine.className = "upload-row-time-line";
+      startLine.textContent = `起 ${startedText}`;
+      const endLine = document.createElement("div");
+      endLine.className = "upload-row-time-line";
+      endLine.textContent = `止 ${endedText}`;
+      cInspTime.append(startLine, endLine);
+      cInspTime.title = `质检开始：${ep.inspectionStartedAt || "-"}\n质检结束：${ep.inspectionEndedAt || "-"}`;
+    }
 
     const cStatus = createTableCell(tr, "上传状态", "upload-col-status");
     if (ep.uploaded) {
@@ -1624,6 +1649,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         "col-up-qc",
         "col-up-dur",
         "col-up-size",
+        "col-up-insp-time",
         "col-up-status",
         "col-up-actions"
       ]) {
@@ -1640,6 +1666,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         ["质检", "center-col"],
         ["采集时长", "num-col"],
         ["大小", "num-col"],
+        ["质检开始 / 结束时间", ""],
         ["上传状态与进度", ""],
         ["操作", "center-col"]
       ]) {

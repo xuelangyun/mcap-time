@@ -3156,27 +3156,38 @@ th[aria-sort="descending"] .sort-indicator::after {
 }
 
 .upload-data-table .col-up-id {
-  width: 38%;
+  width: 30%;
 }
 
 .upload-data-table .col-up-qc {
-  width: 8%;
+  width: 7%;
 }
 
 .upload-data-table .col-up-dur {
-  width: 9%;
-}
-
-.upload-data-table .col-up-size {
   width: 8%;
 }
 
+.upload-data-table .col-up-size {
+  width: 7%;
+}
+
+.upload-data-table .col-up-insp-time {
+  width: 16%;
+}
+
 .upload-data-table .col-up-status {
-  width: 23%;
+  width: 19%;
 }
 
 .upload-data-table .col-up-actions {
-  width: 14%;
+  width: 13%;
+}
+
+.upload-row-time-line {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .upload-data-table td {

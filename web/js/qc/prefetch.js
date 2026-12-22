@@ -60,7 +60,7 @@ export function createQCPrefetcher() {
     }, PREFETCH_DEBOUNCE_MS);
   }
 
-  function cancel({ beacon = false } = {}) {
+  function cancel({ beacon = false, all = false } = {}) {
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -70,16 +70,17 @@ export function createQCPrefetcher() {
       inFlightController.abort();
       inFlightController = null;
     }
+    const cancelUrl = all ? "/api/qc/prefetch/cancel?all=1" : "/api/qc/prefetch/cancel";
     if (beacon && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
       try {
-        if (navigator.sendBeacon("/api/qc/prefetch/cancel")) {
+        if (navigator.sendBeacon(cancelUrl)) {
           return;
         }
       } catch (_) {
         // 回退到 keepalive fetch
       }
     }
-    fetch("/api/qc/prefetch/cancel", {
+    fetch(cancelUrl, {
       method: "POST",
       keepalive: Boolean(beacon)
     }).catch(() => {});

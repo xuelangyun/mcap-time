@@ -173,7 +173,8 @@ export function createUploadQCController({
   function destroyAllSlots({ beacon = false } = {}) {
     sessionEpoch++;
     exitFocusSlot({ resumeOthers: false });
-    cancelPrefetchOnce({ beacon });
+    prefetchActive = false;
+    prefetcher.cancel({ beacon, all: true });
     for (const slot of slots) {
       slotPlayer.releaseSlotMedia(slot);
     }
