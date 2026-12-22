@@ -289,11 +289,12 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 		*dst = append(*dst, cp)
 	}
 
-	estMdatBytes := 0
+	headerReserve := 4096 + len(samples)*24
+	estMdatBytes := headerReserve
 	for _, s := range samples {
 		estMdatBytes += len(s.data) + 4
 	}
-	mdatBuf := make([]byte, 0, estMdatBytes)
+	mdatBuf := make([]byte, headerReserve, estMdatBytes)
 	frames := make([]parsedFrame, 0, len(samples))
 	nalusBuf := make([][]byte, 0, 8)
 	firstKeyframeIdx := -1
@@ -430,7 +431,26 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	chunkOffset := uint64(len(ftypBox)) + uint64(len(draftMoov)) + mdatHeaderLen
 	moovBox := buildMoovBox(trackInfo, codecConfigBox, totalTicks, durations, syncSamples, sampleSizes, chunkOffset)
 
-	totalSize := uint64(len(ftypBox)) + uint64(len(moovBox)) + mdatHeaderLen + mdatPayloadSize
+	prefixLen := len(ftypBox) + len(moovBox) + int(mdatHeaderLen)
+	mdatStart := frames[0].mdatStart
+	// 优先原地回填 ftyp/moov/mdat 头到预留区，省去整份 mdat 二次拷贝（若丢弃的前置非关键帧超 1 MiB 则回退紧凑拷贝）
+	if prefixLen <= mdatStart && mdatStart-prefixLen <= 1<<20 {
+		start := mdatStart - prefixLen
+		pos := start
+		pos += copy(mdatBuf[pos:], ftypBox)
+		pos += copy(mdatBuf[pos:], moovBox)
+		if use64Mdat {
+			binary.BigEndian.PutUint32(mdatBuf[pos:pos+4], 1)
+			copy(mdatBuf[pos+4:pos+8], "mdat")
+			binary.BigEndian.PutUint64(mdatBuf[pos+8:pos+16], mdatPayloadSize+16)
+		} else {
+			binary.BigEndian.PutUint32(mdatBuf[pos:pos+4], uint32(mdatPayloadSize+8))
+			copy(mdatBuf[pos+4:pos+8], "mdat")
+		}
+		return mdatBuf[start:], nil
+	}
+
+	totalSize := uint64(prefixLen) + mdatPayloadSize
 	out := make([]byte, 0, totalSize)
 	out = append(out, ftypBox...)
 	out = append(out, moovBox...)

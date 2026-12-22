@@ -22,15 +22,24 @@ const (
 	mcapMessageHeaderBytes      = 31 // op(1)+len(8)+chID(2)+seq(4)+logTime(8)+pubTime(8)
 	mcapMessageFixedBodyBytes   = 22 // chID(2)+seq(4)+logTime(8)+pubTime(8)
 	maxFastReadMessageIndexSize = 16 << 20
-	fastMsgIndexProbeBytes      = 4 << 10  // 单次试读 4 KiB 覆盖绝大多数 Chunk 的 MessageIndex，合并头+体 2 次系统调用为 1 次
-	fastMessageProbeBytes       = 64 << 10 // 单次试读 64 KiB 覆盖 90%+ 视频帧，合并头+体 2 次 ReadAt 为 1 次
+	fastMsgIndexProbeBytes      = 1 << 10  // 单次试读 1 KiB 覆盖单 Chunk ≤ 63 帧的 MessageIndex，合并头+体为 1 次 ReadAt
+	fastMessageProbeMinBytes    = 8 << 10  // 自适应单帧试读下限（8 KiB）
+	fastMessageProbeInitBytes   = 32 << 10 // 首帧试读窗口（32 KiB），兼顾单次命中与冷盘低放大
+	fastMessageProbeMaxBytes    = 64 << 10 // 自适应单帧试读上限（64 KiB）
 )
 
+func nextMessageProbeBytes(dataLen int) int {
+	need := mcapMessageHeaderBytes + dataLen + (4 << 10)
+	aligned := (need + (4<<10 - 1)) &^ (4<<10 - 1)
+	return min(max(aligned, fastMessageProbeMinBytes), fastMessageProbeMaxBytes)
+}
+
 type uncompressedTopicPlan struct {
-	channelID  uint16
-	schemaName string
-	encoding   string
-	chunks     []*mcap.ChunkIndex
+	channelID    uint16
+	schemaName   string
+	encoding     string
+	messageCount uint64
+	chunks       []*mcap.ChunkIndex
 }
 
 type videoSampleRange struct {
@@ -95,11 +104,16 @@ func buildUncompressedTopicPlan(reader *mcap.Reader, topic string) *uncompressed
 			schemaName = sc.Name
 		}
 	}
+	var msgCount uint64
+	if info.Statistics != nil {
+		msgCount = info.Statistics.ChannelMessageCounts[targetID]
+	}
 	return &uncompressedTopicPlan{
-		channelID:  targetID,
-		schemaName: schemaName,
-		encoding:   targetCh.MessageEncoding,
-		chunks:     selected,
+		channelID:    targetID,
+		schemaName:   schemaName,
+		encoding:     targetCh.MessageEncoding,
+		messageCount: msgCount,
+		chunks:       selected,
 	}
 }
 
@@ -163,12 +177,13 @@ func readChannelMessageIndex(f *os.File, idxOffset uint64, targetCh uint16, idxB
 }
 
 // readMessageRecordAt 从绝对文件偏移精准读取单条 Message 记录的 logTime 与 payload（复用调用方缓冲区）。
-// 采用单次 64 KiB 试读将 31B 头 + 帧体合并为 1 次 ReadAt，超长关键帧仅补读尾段。
-func readMessageRecordAt(f *os.File, absOffset int64, targetCh uint16, dataBuf *[]byte) (uint64, []byte, bool) {
-	if cap(*dataBuf) < fastMessageProbeBytes {
-		*dataBuf = make([]byte, fastMessageProbeBytes)
+// 采用自适应窗口试读将 31B 头 + 帧体合并为 1 次 ReadAt，超长关键帧仅补读尾段，同时抑制冷盘读放大。
+func readMessageRecordAt(f *os.File, absOffset int64, targetCh uint16, probeBytes int, dataBuf *[]byte) (uint64, []byte, bool) {
+	probeLen := min(max(probeBytes, fastMessageProbeMinBytes), fastMessageProbeMaxBytes)
+	if cap(*dataBuf) < probeLen {
+		*dataBuf = make([]byte, probeLen)
 	}
-	probe := (*dataBuf)[:fastMessageProbeBytes]
+	probe := (*dataBuf)[:probeLen]
 	n, err := f.ReadAt(probe, absOffset)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, nil, false
@@ -246,7 +261,7 @@ func probeFirstTopicFrameFast(f *os.File, reader *mcap.Reader, topic string) (vi
 		}
 		for pos := 0; pos+16 <= len(idxEntries); pos += 16 {
 			msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
-			_, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, &dataBuf)
+			_, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, fastMessageProbeInitBytes, &dataBuf)
 			if !ok {
 				return videoProbeResponse{}, mediaFrame{}, false, nil
 			}
@@ -301,6 +316,7 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 	var probe videoProbeResponse
 	collecting := false
 	matchedMsgs := 0
+	probeBytes := fastMessageProbeInitBytes
 	var lastErr error
 
 	for idx, ci := range plan.chunks {
@@ -332,10 +348,11 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 				}
 			}
 			msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
-			logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, &dataBuf)
+			logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, probeBytes, &dataBuf)
 			if !ok {
 				return videoProbeResponse{}, nil, false, nil
 			}
+			probeBytes = nextMessageProbeBytes(len(payload))
 			matchedMsgs++
 			frame, decodeErr := extractMediaFrame(payload, plan.schemaName, plan.encoding)
 			if decodeErr != nil {
@@ -361,9 +378,13 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 					FFmpegAvailable: detectFFmpeg() != "",
 				}
 				collecting = true
-				estFrames := max(len(plan.chunks)*max(len(idxEntries)/16, 1), 512)
+				estFrames := int(plan.messageCount)
+				if estFrames <= 0 {
+					estFrames = max(len(plan.chunks)*max(len(idxEntries)/16, 1), 512)
+				}
 				ranges = make([]videoSampleRange, 0, estFrames)
-				estBytes := min(max(estFrames*max(len(frame.data), 16<<10), 4<<20), 64<<20)
+				estAvgFrame := min(max(len(frame.data)/2, 16<<10), 32<<10)
+				estBytes := min(max(estFrames*estAvgFrame, 4<<20), 48<<20)
 				arena = make([]byte, 0, estBytes)
 			}
 
@@ -406,6 +427,3 @@ func materializeVideoSamples(arena []byte, ranges []videoSampleRange) []videoSam
 	}
 	return samples
 }
-
-// ignoreUnusedErrors 占位校验，确保 errors 包按需保留
-var _ = errors.Is
