@@ -417,17 +417,6 @@
             </div>
           </div>
         </div>
-
-        <div class="upload-log-panel" aria-label="实时上传日志">
-          <div class="upload-log-head">
-            <span class="upload-log-title">实时上传日志（<span id="uploadLogCount">0</span> 条）</span>
-            <span class="upload-log-actions">
-              <button type="button" id="uploadCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
-              <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
-            </span>
-          </div>
-          <div id="uploadLogBox" class="upload-log-box mono" role="log" aria-live="off"></div>
-        </div>
       </section>
 
       <section class="stats-section-card upload-list-card" aria-label="上传数据列表">
@@ -453,6 +442,23 @@
             <p>登录云端账号并添加采集根目录（如 <code>data_original</code>）后，即可核对状态并手动开始上传。</p>
           </div>
         </div>
+      </section>
+
+      <section class="stats-section-card upload-log-card" aria-label="实时上传日志">
+        <details class="upload-log-details" open>
+          <summary class="upload-log-head">
+            <span class="upload-log-title-wrap">
+              <span class="upload-log-chevron" aria-hidden="true">▾</span>
+              <span class="upload-log-title">实时上传日志</span>
+              <span class="upload-log-count tabular">（<span id="uploadLogCount">0</span> 条）</span>
+            </span>
+            <span class="upload-log-actions">
+              <button type="button" id="uploadCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
+              <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
+            </span>
+          </summary>
+          <div id="uploadLogBox" class="upload-log-box mono" role="log" aria-live="off"></div>
+        </details>
       </section>
     </div>
   </main>

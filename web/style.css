@@ -2960,7 +2960,7 @@ th[aria-sort="descending"] .sort-indicator::after {
   color: var(--err-text);
 }
 
-/* 上行：左紧凑进度条 + 右 5 个简洁 KPI；下行：全宽实时日志 */
+/* 左紧凑进度条 + 右 5 个简洁 KPI */
 .upload-status-row {
   display: grid;
   grid-template-columns: minmax(260px, 32%) minmax(0, 1fr);
@@ -3085,55 +3085,97 @@ th[aria-sort="descending"] .sort-indicator::after {
   background: linear-gradient(90deg, #d97706, #f59e0b);
 }
 
-.upload-log-panel {
+.upload-log-card {
+  padding-block: 0.65rem;
+}
+
+.upload-log-details {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding-top: 0.22rem;
-  border-top: 1px dashed var(--border);
 }
 
 .upload-log-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem;
+  gap: 0.5rem;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.3;
+}
+
+.upload-log-head::-webkit-details-marker {
+  display: none;
+}
+
+.upload-log-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.upload-log-chevron {
+  display: inline-block;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+}
+
+.upload-log-details:not([open]) .upload-log-chevron {
+  transform: rotate(-90deg);
+}
+
+.upload-log-title {
   font-weight: 600;
-  font-size: 0.74rem;
-  line-height: 1.2;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.upload-log-count {
+  font-size: 0.78rem;
   color: var(--text-muted);
 }
 
 .upload-log-actions {
   display: inline-flex;
-  gap: 0.2rem;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .upload-log-actions .btn-sm {
-  padding: 0.08rem 0.36rem;
-  font-size: 0.72rem;
-  line-height: 1.2;
+  padding: 0.14rem 0.45rem;
+  font-size: 0.75rem;
+  line-height: 1.25;
   min-height: auto;
 }
 
 .upload-log-box {
-  margin: 0.14rem 0 0;
-  padding: 0.24rem 0.52rem;
-  height: 86px;
+  margin: 0.5rem 0 0;
+  padding: 0.45rem 0.65rem;
+  height: 152px;
   overflow: auto;
   contain: strict;
-  border: 1px solid #1e293b;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: #0f172a;
-  color: #dbe7f8;
-  font-size: 0.71rem;
-  line-height: 1.32;
+  background: var(--surface-subtle);
+  color: #334155;
+  font-size: 0.76rem;
+  line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
+.upload-log-box:empty::before {
+  content: "暂无上传日志";
+  color: var(--text-muted);
+}
+
 .upload-log-line {
-  min-height: 1.32em;
+  min-height: 1.5em;
+  padding: 0.04rem 0;
 }
 
 /* 数据列表工具栏与筛选 */
