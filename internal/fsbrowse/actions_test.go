@@ -70,3 +70,48 @@ func TestDeleteDataDirectory_SafetyBoundaries(t *testing.T) {
 		t.Fatalf("item3 应已被删除")
 	}
 }
+
+func TestFindRosbagDataOriginal(t *testing.T) {
+	mountRoot := t.TempDir()
+	if _, ok := findRosbagDataOriginal(mountRoot); ok {
+		t.Fatalf("不存在 rosbagdata/data_original 时不应命中")
+	}
+
+	// 同名普通文件不应误判为目录
+	rosbagDir := filepath.Join(mountRoot, "rosbagdata")
+	if err := os.MkdirAll(rosbagDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(rosbagDir, "data_original")
+	if err := os.WriteFile(targetFile, []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findRosbagDataOriginal(mountRoot); ok {
+		t.Fatalf("data_original 为普通文件时不应命中")
+	}
+	if err := os.Remove(targetFile); err != nil {
+		t.Fatal(err)
+	}
+
+	// 正常目录应命中并返回完整路径
+	if err := os.MkdirAll(targetFile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotPath, ok := findRosbagDataOriginal(mountRoot)
+	if !ok {
+		t.Fatalf("存在 rosbagdata/data_original 目录时应命中")
+	}
+	if gotPath != targetFile {
+		t.Fatalf("命中路径不符: got %q, want %q", gotPath, targetFile)
+	}
+
+	// ListDirectoriesWithDetect 应正常列出指定目录
+	res, err := ListDirectoriesWithDetect(rosbagDir)
+	if err != nil {
+		t.Fatalf("ListDirectoriesWithDetect 失败: %v", err)
+	}
+	if len(res.Entries) != 1 || res.Entries[0].Name != "data_original" {
+		t.Fatalf("子目录列表异常: %+v", res.Entries)
+	}
+}
+

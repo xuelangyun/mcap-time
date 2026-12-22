@@ -217,7 +217,12 @@ function bindEvents() {
     el.dirConfirmBtn.textContent = "选择当前目录并添加";
     el.dirDialog.showModal();
     const startPath = state.paths[state.paths.length - 1] || "";
-    await loadDirectory(startPath, true);
+    await loadDirectory(startPath, true, {
+      autoSelectDetected: true,
+      existingPaths: state.paths,
+      multiSelect: true,
+      confirmLabel: "选择当前目录并添加"
+    });
   });
 
   el.dirDialog.addEventListener("close", () => {
@@ -225,24 +230,31 @@ function bindEvents() {
     el.dirDialog.returnValue = "";
   });
 
-  el.dirRootsBtn.addEventListener("click", () => loadDirectory("", false));
-  el.dirUpBtn.addEventListener("click", () => loadDirectory(state.dirBrowseParent, false));
+  el.dirRootsBtn.addEventListener("click", () => loadDirectory("", false, { clearSelectedDetected: true }));
+  el.dirUpBtn.addEventListener("click", () => loadDirectory(state.dirBrowseParent, false, { clearSelectedDetected: true }));
+  el.dirRedetectBtn?.addEventListener("click", () => directoryBrowser.redetect());
 
   el.dirConfirmBtn.addEventListener("click", async () => {
-    if (!state.dirBrowseCurrent) return;
-    const picked = state.dirBrowseCurrent;
+    const pickedList = directoryBrowser.getSelectedPaths();
+    if (!pickedList.length) return;
     el.dirDialog.close("confirm");
     if (state.dirBrowsePurpose === "stats_ingest") {
       const stats = await ensureStatsController();
-      await stats.runDirectIngest(picked);
+      await stats.runDirectIngest(pickedList[0]);
       return;
     }
     if (state.dirBrowsePurpose === "upload_root") {
       const upload = await ensureUploadController();
-      await upload.openRoot(picked);
+      if (typeof upload.openRoots === "function") {
+        await upload.openRoots(pickedList);
+      } else {
+        await upload.openRoot(pickedList[0]);
+      }
       return;
     }
-    addPath(picked);
+    for (const p of pickedList) {
+      addPath(p);
+    }
   });
 
   bindTabEvents();

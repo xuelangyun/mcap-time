@@ -243,8 +243,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       state.dirBrowsePurpose = "upload_root";
       el.dirConfirmBtn.textContent = "添加此目录到上传列表";
       el.dirDialog.showModal();
+      const existingRoots = (liveState?.library?.directories || [])
+        .map((d) => d.path)
+        .filter(Boolean);
+      if (!existingRoots.length && liveState?.library?.root) {
+        existingRoots.push(liveState.library.root);
+      }
       const startPath = liveState?.library?.root || "";
-      await loadDirectory(startPath, true);
+      await loadDirectory(startPath, true, {
+        autoSelectDetected: true,
+        existingPaths: existingRoots,
+        multiSelect: true,
+        confirmLabel: "添加此目录到上传列表"
+      });
     });
 
     el.uploadRootsList?.addEventListener("click", async (evt) => {
@@ -571,6 +582,46 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const snap = await apiJSON("/api/upload/state");
     applySnapshot(snap);
     connectEvents();
+  }
+
+  async function openRoots(dirPaths) {
+    const list = (Array.isArray(dirPaths) ? dirPaths : [dirPaths]).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!list.length) return;
+    if (list.length === 1) {
+      await openRoot(list[0]);
+      return;
+    }
+    showError("");
+    scanningRoots = true;
+    el.uploadChooseRootBtn.disabled = true;
+    el.uploadChooseRootBtn.textContent = "扫描中...";
+    el.uploadRefreshLibBtn.disabled = true;
+    const added = [];
+    const errors = [];
+    let lastSnap = null;
+    try {
+      for (const dirPath of list) {
+        try {
+          lastSnap = await apiJSON("/api/upload/roots/add", "POST", { path: dirPath });
+          applySnapshot(lastSnap);
+          added.push(dirPath);
+        } catch (err) {
+          errors.push(`${dirPath}: ${err.message || "添加失败"}`);
+        }
+      }
+      if (added.length > 0) {
+        const count = lastSnap?.library?.directories?.length || added.length;
+        showNotice(`已批量添加 ${added.length} 个上传目录（当前共 ${count} 个目录，未自动上传，请点击“开始上传全部合格数据”或单行“上传”）`);
+      }
+      if (errors.length > 0) {
+        showError(errors.join("；"));
+      }
+    } finally {
+      scanningRoots = false;
+      el.uploadChooseRootBtn.disabled = false;
+      el.uploadChooseRootBtn.textContent = "添加上传目录";
+      if (liveState) renderProgressAndKPIs(liveState);
+    }
   }
 
   async function openRoot(dirPath) {
@@ -1709,6 +1760,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   return {
     init,
     openRoot,
+    openRoots,
     closeEvents,
     closeQcDialog: () => qcController.close()
   };

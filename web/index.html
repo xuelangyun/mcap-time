@@ -606,10 +606,19 @@
       <div class="dialog-nav">
         <button type="button" id="dirRootsBtn" class="btn btn-secondary btn-sm">盘符 / 根目录</button>
         <button type="button" id="dirUpBtn" class="btn btn-secondary btn-sm">上级目录</button>
+        <button type="button" id="dirRedetectBtn" class="btn btn-secondary btn-sm" title="重新扫描外挂磁盘 rosbagdata/data_original 目录">重新检测</button>
         <code class="dialog-current-path" id="dirCurrentPath">根入口</code>
       </div>
 
       <p class="error-banner" id="dirError" role="alert" hidden></p>
+
+      <div class="dir-detected-wrap" id="dirDetectedWrap" hidden>
+        <div class="dir-detected-header">
+          <span class="dir-detected-title">自动识别外挂数据目录</span>
+          <span class="dir-detected-hint" id="dirDetectedHint">已自动选中，直接点击右下角确认即可</span>
+        </div>
+        <ul class="dir-detected-list" id="dirDetectedList"></ul>
+      </div>
 
       <div class="dir-list-wrap" tabindex="0" role="region" aria-label="子目录列表">
         <ul class="dir-list" id="dirList"></ul>

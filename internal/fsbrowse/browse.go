@@ -16,10 +16,36 @@ type DirEntry struct {
 
 // ListResult 描述目录浏览接口的响应结构
 type ListResult struct {
-	CurrentPath string     `json:"currentPath"` // 当前所在目录路径
-	ParentPath  string     `json:"parentPath"`  // 上级目录路径（空串表示回到根入口）
-	IsRootList  bool       `json:"isRootList"`  // 当前是否处于盘符/根入口列表
-	Entries     []DirEntry `json:"entries"`     // 子目录列表
+	CurrentPath      string     `json:"currentPath"`                // 当前所在目录路径
+	ParentPath       string     `json:"parentPath"`                 // 上级目录路径（空串表示回到根入口）
+	IsRootList       bool       `json:"isRootList"`                 // 当前是否处于盘符/根入口列表
+	Entries          []DirEntry `json:"entries"`                    // 子目录列表
+	DetectedDataDirs []DirEntry `json:"detectedDataDirs,omitempty"` // 自动识别到的外挂/磁盘 rosbagdata/data_original 目录
+}
+
+// findRosbagDataOriginal 检查指定挂载根目录下是否存在 rosbagdata/data_original 目录
+func findRosbagDataOriginal(mountRoot string) (string, bool) {
+	if strings.TrimSpace(mountRoot) == "" {
+		return "", false
+	}
+	candidate := filepath.Join(mountRoot, "rosbagdata", "data_original")
+	info, err := os.Stat(candidate)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return filepath.Clean(candidate), true
+}
+
+// ListDirectoriesWithDetect 列出目录并同时探测所有盘符/挂载点下的 rosbagdata/data_original 目录
+func ListDirectoriesWithDetect(targetPath string) (ListResult, error) {
+	res, err := ListDirectories(targetPath)
+	if err != nil {
+		return res, err
+	}
+	if len(res.DetectedDataDirs) == 0 {
+		res.DetectedDataDirs = detectExternalDataDirs()
+	}
+	return res, nil
 }
 
 // ListDirectories 列出指定路径下的所有子目录；传入空路径时返回系统根入口
@@ -27,8 +53,9 @@ func ListDirectories(targetPath string) (ListResult, error) {
 	trimmed := strings.TrimSpace(targetPath)
 	if trimmed == "" {
 		return ListResult{
-			IsRootList: true,
-			Entries:    listRoots(),
+			IsRootList:       true,
+			Entries:          listRoots(),
+			DetectedDataDirs: detectExternalDataDirs(),
 		}, nil
 	}
 

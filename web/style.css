@@ -915,6 +915,75 @@ dialog[open] .dialog-shell {
   white-space: nowrap;
 }
 
+.dir-detected-wrap {
+  margin: 0.45rem 0.65rem 0.1rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid #c9dbff;
+  border-radius: 6px;
+  background: var(--primary-soft);
+}
+
+.dir-detected-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.dir-detected-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.dir-detected-hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.dir-detected-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.dir-detected-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.32rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.75);
+  cursor: pointer;
+  font-size: 0.82rem;
+}
+
+.dir-detected-item.is-selected {
+  border-color: var(--primary);
+  background: #ffffff;
+}
+
+.dir-detected-path {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-detected-badge {
+  font-size: 0.72rem;
+  padding: 0.08rem 0.38rem;
+  border-radius: 999px;
+  background: #e5e7eb;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .dir-list-wrap {
   flex: 1 1 auto;
   min-height: 200px;

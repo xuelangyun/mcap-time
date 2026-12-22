@@ -228,7 +228,15 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	mux.HandleFunc("GET /api/fs/list", func(w http.ResponseWriter, r *http.Request) {
 		targetPath := r.URL.Query().Get("path")
-		res, err := fsbrowse.ListDirectories(targetPath)
+		var (
+			res fsbrowse.ListResult
+			err error
+		)
+		if r.URL.Query().Get("detect") == "1" {
+			res, err = fsbrowse.ListDirectoriesWithDetect(targetPath)
+		} else {
+			res, err = fsbrowse.ListDirectories(targetPath)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
