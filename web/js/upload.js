@@ -35,7 +35,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let liveTaskIndexMap = new Map();
   let liveEpisodeIndexMap = new Map();
   let supplierKeyCache = "";
-  let ossSummaryKeyCache = "__init__";
   let ossConfigDialogKeyCache = "__init__";
   let rootsListKeyCache = "__init__";
   let progressBoxEl = null;
@@ -850,14 +849,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadAuthForm.hidden = true;
       el.uploadLogoutBtn.hidden = false;
       el.uploadViewOssBtn.hidden = false;
-      renderOssSummaryBar(snap.ossConfig);
     } else {
       el.uploadAccountName.textContent = "未登录云端账号";
       el.uploadCloudMeta.textContent = c.lockReason || c.apiURL || "";
       el.uploadAuthForm.hidden = false;
       el.uploadLogoutBtn.hidden = true;
       el.uploadViewOssBtn.hidden = true;
-      el.uploadOssSummaryBar.hidden = true;
       syncAuthFormMode();
     }
 
@@ -871,51 +868,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     el.uploadWarnBanner.textContent = warnings.join(" | ");
     el.uploadWarnBanner.hidden = warnings.length === 0;
-  }
-
-  function renderOssSummaryBar(ossCfg) {
-    const cacheKey = !ossCfg || !ossCfg.loggedIn
-      ? ""
-      : `${ossCfg.useInternalEndpoint ? 1 : 0}|${ossCfg.bucket || ""}|${ossCfg.region || ""}|${ossCfg.effectiveEndpoint || ""}|${ossCfg.supplierAbbr || ""}|${ossCfg.concurrency || 0}|${ossCfg.lastPrefix || ""}`;
-    if (cacheKey === ossSummaryKeyCache) return;
-    ossSummaryKeyCache = cacheKey;
-
-    if (!ossCfg || !ossCfg.loggedIn) {
-      el.uploadOssSummaryBar.hidden = true;
-      el.uploadOssSummaryBar.replaceChildren();
-      return;
-    }
-    const modeLabel = ossCfg.useInternalEndpoint ? "内网" : "公网";
-    const items = [
-      ["OSS 桶", ossCfg.bucket || "-"],
-      ["区域", ossCfg.region || "-"],
-      [`端点 (${modeLabel})`, ossCfg.effectiveEndpoint || "-"],
-      ["供应商前缀", ossCfg.supplierAbbr || "未配置"],
-      ["并发策略", `${ossCfg.concurrency} 包 · 自适应分片 1~12 路`]
-    ];
-    if (ossCfg.lastPrefix) {
-      items.push(["最近授权前缀", ossCfg.lastPrefix]);
-    }
-
-    const frag = document.createDocumentFragment();
-    for (const [label, value] of items) {
-      const chip = document.createElement("span");
-      chip.className = "upload-oss-chip";
-      const keyEl = document.createElement("span");
-      keyEl.className = "upload-oss-chip-key";
-      keyEl.textContent = label;
-      const valEl = document.createElement("span");
-      valEl.className = "upload-oss-chip-val mono";
-      valEl.textContent = value;
-      valEl.title = `${label}: ${value}`;
-      chip.append(keyEl, valEl);
-      frag.appendChild(chip);
-    }
-
-    const titleText = items.map(([k, v]) => `${k}: ${v}`).join(" | ");
-    el.uploadOssSummaryBar.replaceChildren(frag);
-    el.uploadOssSummaryBar.title = titleText;
-    el.uploadOssSummaryBar.hidden = false;
   }
 
   function renderOssConfigDialog(snap) {

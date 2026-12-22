@@ -128,7 +128,7 @@ export function createUploadQCController({
         slot.videoEl.defaultPlaybackRate = playbackRate;
         slot.videoEl.playbackRate = playbackRate;
         slotPlayer.syncSlotRateLabel(slot, playbackRate);
-        if (resumeOthers && !allPaused) {
+        if (resumeOthers && !allPaused && !slot.videoEl.ended) {
           slot.videoEl.play().catch(() => {});
         }
       }
@@ -154,7 +154,7 @@ export function createUploadQCController({
         slot.videoEl.defaultPlaybackRate = focusedRate;
         slot.videoEl.playbackRate = focusedRate;
         slotPlayer.syncSlotRateLabel(slot, focusedRate);
-        if (!allPaused) {
+        if (!allPaused && !slot.videoEl.ended) {
           slot.videoEl.play().catch(() => {});
         }
       } else {
@@ -550,9 +550,13 @@ export function createUploadQCController({
       if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
       if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
       try {
+        slot.loopCompleted = false;
         slot.lastVideoTime = 0;
+        slot.card?.classList.remove("is-looped");
+        const rate = effectiveRateForSlot(slot);
         slot.videoEl.currentTime = 0;
-        slot.videoEl.playbackRate = effectiveRateForSlot(slot);
+        slot.videoEl.playbackRate = rate;
+        slotPlayer.syncSlotRateLabel(slot, rate);
         slot.videoEl.play().catch(() => {});
         restarted = true;
       } catch (_) {
@@ -572,7 +576,7 @@ export function createUploadQCController({
       if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
       if (allPaused) {
         slot.videoEl.pause();
-      } else {
+      } else if (!slot.videoEl.ended) {
         slot.videoEl.playbackRate = effectiveRateForSlot(slot);
         slot.videoEl.play().catch(() => {});
       }

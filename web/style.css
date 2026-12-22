@@ -2714,48 +2714,6 @@ th[aria-sort="descending"] .sort-indicator::after {
   gap: 0.4rem;
 }
 
-.upload-oss-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.38rem 0.48rem;
-  padding: 0.45rem 0.58rem;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-subtle);
-}
-
-.upload-oss-summary[hidden] {
-  display: none;
-}
-
-.upload-oss-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.32rem;
-  max-width: 100%;
-  padding: 0.16rem 0.48rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
-  font-size: 0.74rem;
-  line-height: 1.35;
-}
-
-.upload-oss-chip-key {
-  color: var(--text-muted);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.upload-oss-chip-val {
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 280px;
-}
-
 .upload-auth-form {
   padding: 0.7rem 0.85rem;
   border: 1px solid var(--border);

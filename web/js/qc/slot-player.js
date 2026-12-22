@@ -38,7 +38,7 @@ export function createSlotPlayerController({
   function formatPlayingStatus(slot, rateOverride = null) {
     const rateNow = rateOverride ?? getEffectiveRate(slot);
     const base = `左眼 · ${slot.codecLabel || "MP4"} · ${rateNow}x`;
-    return slot.loopCompleted ? `${base} · 已看1轮` : base;
+    return slot.loopCompleted ? `${base} · 已播完` : base;
   }
 
   function syncSlotRateLabel(slot, rate) {
@@ -68,6 +68,7 @@ export function createSlotPlayerController({
       slot.videoEl.onloadeddata = null;
       slot.videoEl.onplaying = null;
       slot.videoEl.ontimeupdate = null;
+      slot.videoEl.onended = null;
       slot.videoEl.onerror = null;
       slot.videoEl.pause();
       slot.videoEl.removeAttribute("src");
@@ -124,7 +125,7 @@ export function createSlotPlayerController({
     videoEl.className = "qc-video";
     videoEl.controls = true;
     videoEl.muted = true;
-    videoEl.loop = true;
+    videoEl.loop = false;
     videoEl.playsInline = true;
     videoEl.hidden = true;
 
@@ -350,22 +351,13 @@ export function createSlotPlayerController({
             slot.videoEl.playbackRate = rateNow;
             slot.statusBar.textContent = formatPlayingStatus(slot, rateNow);
           };
-          slot.videoEl.ontimeupdate = () => {
-            if (token !== slot.token || slot.loopCompleted) return;
-            const dur = slot.videoEl.duration;
-            const cur = slot.videoEl.currentTime || 0;
-            if (!Number.isFinite(dur) || dur <= 0) return;
-            const playing = !slot.videoEl.paused;
-            const wrapped = playing && slot.lastVideoTime >= dur * 0.7 && cur <= Math.min(1.5, dur * 0.25);
-            const nearEnd = playing && cur >= dur - Math.min(0.6, dur * 0.08);
-            slot.lastVideoTime = cur;
-            if (wrapped || nearEnd) {
-              slot.loopCompleted = true;
-              slot.videoEl.ontimeupdate = null;
-              slot.card?.classList.add("is-looped");
-              if (!slot.decision) {
-                slot.statusBar.textContent = formatPlayingStatus(slot);
-              }
+          slot.videoEl.ontimeupdate = null;
+          slot.videoEl.onended = () => {
+            if (token !== slot.token) return;
+            slot.loopCompleted = true;
+            slot.card?.classList.add("is-looped");
+            if (!slot.decision) {
+              slot.statusBar.textContent = formatPlayingStatus(slot);
             }
           };
           slot.videoEl.onerror = () => {

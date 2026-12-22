@@ -210,7 +210,6 @@ export const el = {
   uploadCloudMeta: document.getElementById("uploadCloudMeta"),
   uploadRefreshCloudBtn: document.getElementById("uploadRefreshCloudBtn"),
   uploadViewOssBtn: document.getElementById("uploadViewOssBtn"),
-  uploadOssSummaryBar: document.getElementById("uploadOssSummaryBar"),
   uploadOpenSettingsBtn: document.getElementById("uploadOpenSettingsBtn"),
   uploadLogoutBtn: document.getElementById("uploadLogoutBtn"),
   uploadAuthForm: document.getElementById("uploadAuthForm"),
