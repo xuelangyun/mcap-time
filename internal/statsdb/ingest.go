@@ -11,6 +11,120 @@ import (
 	"mcap-time/internal/qcmeta"
 )
 
+// McapCacheIndex 保存批量预加载的 MCAP 解析缓存索引，供单次目录扫描在内存中 O(1) 无锁并发查询
+type McapCacheIndex struct {
+	entries map[string]mcapCacheRecord
+}
+
+type mcapCacheRecord struct {
+	primaryFinFile string
+	finFileSize    int64
+	finMtimeNS     int64
+	result         CachedMcapResult
+}
+
+// Lookup 按 episode_id 及主 FIN.mcap 文件特征查询内存缓存（并发只读安全）
+func (idx *McapCacheIndex) Lookup(req CacheLookupRequest) (CachedMcapResult, bool) {
+	if idx == nil || req.EpisodeID == "" || req.PrimaryFinFile == "" || req.FinFileSize <= 0 {
+		return CachedMcapResult{}, false
+	}
+	rec, ok := idx.entries[req.EpisodeID]
+	if !ok {
+		return CachedMcapResult{}, false
+	}
+	if rec.primaryFinFile != req.PrimaryFinFile || rec.finFileSize != req.FinFileSize || rec.finMtimeNS != req.FinMtimeNS {
+		return CachedMcapResult{}, false
+	}
+	if len(rec.result.VideoTopics) == 0 {
+		return CachedMcapResult{}, false
+	}
+	return rec.result, true
+}
+
+// LoadMcapCacheIndex 一次性将全部 scan_status='ok' 的 MCAP 解析缓存加载到内存，避免扫描循环内产生 N+1 SQLite 查询与锁竞争
+func (s *Store) LoadMcapCacheIndex() (*McapCacheIndex, error) {
+	idx := &McapCacheIndex{
+		entries: make(map[string]mcapCacheRecord),
+	}
+	if s == nil || s.db == nil {
+		return idx, nil
+	}
+
+	rows, err := s.db.Query(`
+		SELECT episode_id, primary_fin_file, fin_file_size, fin_mtime_ns,
+		       global_start_ns, global_end_ns, global_duration_ns, total_messages
+		FROM episodes
+		WHERE scan_status = 'ok' AND primary_fin_file != '' AND fin_file_size > 0
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var epID, storedFile string
+		var storedSize, storedMtime int64
+		var gStart, gEnd, gDur, totalMsg int64
+		if err := rows.Scan(&epID, &storedFile, &storedSize, &storedMtime, &gStart, &gEnd, &gDur, &totalMsg); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		idx.entries[epID] = mcapCacheRecord{
+			primaryFinFile: storedFile,
+			finFileSize:    storedSize,
+			finMtimeNS:     storedMtime,
+			result: CachedMcapResult{
+				GlobalStartNS:    uint64(gStart),
+				GlobalEndNS:      uint64(gEnd),
+				GlobalDurationNS: uint64(gDur),
+				TotalMessages:    uint64(totalMsg),
+			},
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(idx.entries) == 0 {
+		return idx, nil
+	}
+
+	tRows, err := s.db.Query(`
+		SELECT episode_id, topic, channel_id, schema_name, first_frame_ns, end_frame_ns, duration_ns, frame_count
+		FROM episode_video_topics
+		ORDER BY episode_id ASC, topic ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer tRows.Close()
+
+	for tRows.Next() {
+		var epID string
+		var vt mcap.TopicDuration
+		var cid int
+		var firstNS, endNS, durNS, frames int64
+		if err := tRows.Scan(&epID, &vt.Topic, &cid, &vt.SchemaName, &firstNS, &endNS, &durNS, &frames); err != nil {
+			return nil, err
+		}
+		rec, ok := idx.entries[epID]
+		if !ok {
+			continue
+		}
+		vt.ChannelID = uint16(cid)
+		vt.FirstFrameNS = uint64(firstNS)
+		vt.EndFrameNS = uint64(endNS)
+		vt.DurationNS = uint64(durNS)
+		vt.FrameCount = uint64(frames)
+		rec.result.VideoTopics = append(rec.result.VideoTopics, vt)
+		idx.entries[epID] = rec
+	}
+	if err := tRows.Err(); err != nil {
+		return nil, err
+	}
+	return idx, nil
+}
+
 // LookupMcapCache 按 episode_id 及主 FIN.mcap 文件特征查询可复用的已解析结果
 func (s *Store) LookupMcapCache(req CacheLookupRequest) (CachedMcapResult, bool) {
 	if s == nil || s.db == nil || req.EpisodeID == "" || req.PrimaryFinFile == "" || req.FinFileSize <= 0 {
@@ -364,17 +478,20 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			return summary, err
 		}
 
-		if _, err := deleteTopicsStmt.Exec(ep.EpisodeID); err != nil {
-			return summary, err
-		}
-		for _, vt := range ep.VideoTopics {
-			isPrimary := vt.Topic == ep.PrimaryTopic && ep.PrimaryTopic != ""
-			if _, err := insertTopicStmt.Exec(
-				ep.EpisodeID, vt.Topic, int(vt.ChannelID), vt.SchemaName,
-				int64(vt.FirstFrameNS), int64(vt.EndFrameNS), int64(vt.DurationNS), int64(vt.FrameCount),
-				boolToInt(isPrimary),
-			); err != nil {
+		// 命中 MCAP 解析缓存且记录已存在时，episode_video_topics 内容与库内完全一致，跳过无意义的 DELETE+INSERT
+		if !(exists && ep.CacheHit) {
+			if _, err := deleteTopicsStmt.Exec(ep.EpisodeID); err != nil {
 				return summary, err
+			}
+			for _, vt := range ep.VideoTopics {
+				isPrimary := vt.Topic == ep.PrimaryTopic && ep.PrimaryTopic != ""
+				if _, err := insertTopicStmt.Exec(
+					ep.EpisodeID, vt.Topic, int(vt.ChannelID), vt.SchemaName,
+					int64(vt.FirstFrameNS), int64(vt.EndFrameNS), int64(vt.DurationNS), int64(vt.FrameCount),
+					boolToInt(isPrimary),
+				); err != nil {
+					return summary, err
+				}
 			}
 		}
 	}

@@ -344,6 +344,64 @@ function renderPathTags() {
   });
 }
 
+function renderScanProgress(prog) {
+  if (!el.scanProgressWrap) return;
+  if (!prog) {
+    el.scanProgressWrap.hidden = true;
+    return;
+  }
+  el.scanProgressWrap.hidden = false;
+  const targetPart = prog.targetTotal > 1 && prog.targetIndex > 0
+    ? `（目录 ${prog.targetIndex}/${prog.targetTotal}）`
+    : "";
+  const elapsedSec = prog.elapsedMs > 0 ? `${(prog.elapsedMs / 1000).toFixed(1)}s` : "";
+  const cachePart = prog.cacheHits > 0 ? `缓存命中 ${prog.cacheHits}` : "";
+
+  if (prog.phase === "saving") {
+    el.scanProgressLabel.textContent = `正在同步写入 SQLite 数据库…`;
+    const totalDone = prog.doneBefore || 0;
+    el.scanProgressStats.textContent = [
+      totalDone > 0 ? `共 ${totalDone} 条` : "",
+      cachePart,
+      elapsedSec
+    ].filter(Boolean).join(" · ");
+    el.scanProgressBar?.removeAttribute("value");
+    el.scanProgressDetail.textContent = prog.currentTarget || "正在写入扫描结果与质检状态";
+    el.scanBtn.textContent = "入库中...";
+    return;
+  }
+
+  if (prog.phase === "scanning" && prog.total > 0) {
+    const ratio = Math.max(0, Math.min(1, (prog.scanned || 0) / prog.total));
+    const pct = (ratio * 100).toFixed(1);
+    el.scanProgressLabel.textContent = `正在扫描 MCAP 时长与质检状态${targetPart}`;
+    const doneTotal = (prog.doneBefore || 0) + (prog.scanned || 0);
+    el.scanProgressStats.textContent = [
+      `${pct}%`,
+      `${prog.scanned || 0} / ${prog.total} 条`,
+      prog.doneBefore > 0 ? `累计 ${doneTotal} 条` : "",
+      cachePart,
+      elapsedSec
+    ].filter(Boolean).join(" · ");
+    if (el.scanProgressBar) el.scanProgressBar.value = ratio;
+    const itemPart = [prog.currentGroup, prog.currentItem].filter(Boolean).join(" / ");
+    el.scanProgressDetail.textContent = itemPart
+      ? `${prog.currentTarget ? `${prog.currentTarget} · ` : ""}${itemPart}`
+      : (prog.currentTarget || "正在读取目录…");
+    el.scanBtn.textContent = `扫描中 ${Math.round(ratio * 100)}%`;
+    return;
+  }
+
+  el.scanProgressLabel.textContent = `正在发现数据目录${targetPart}…`;
+  el.scanProgressStats.textContent = [
+    prog.doneBefore > 0 ? `前序已完成 ${prog.doneBefore} 条` : "",
+    elapsedSec
+  ].filter(Boolean).join(" · ");
+  el.scanProgressBar?.removeAttribute("value");
+  el.scanProgressDetail.textContent = prog.currentTarget || "正在遍历任务与数据子目录";
+  el.scanBtn.textContent = "扫描中...";
+}
+
 async function runScan() {
   const path = state.paths.join(";");
   if (!state.paths.length) {
@@ -351,12 +409,34 @@ async function runScan() {
     return;
   }
 
+  const scanId = `scan_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let pollStopped = false;
+  let pollTimer = null;
+
   showError("");
   showNotice("");
   renderScanScheduleWarnings(0, []);
   el.scanBtn.disabled = true;
   el.scanBtn.textContent = "扫描中...";
   el.browseBtn.disabled = true;
+  renderScanProgress({ phase: "discovering", targetIndex: 0, targetTotal: 0 });
+
+  const pollProgress = async () => {
+    if (pollStopped) return;
+    try {
+      const r = await fetch(`/api/scan/progress?id=${encodeURIComponent(scanId)}`, { cache: "no-store" });
+      if (!r.ok || pollStopped) return;
+      const p = await r.json();
+      if (!pollStopped && p && p.active) {
+        renderScanProgress(p);
+      }
+    } catch (_) {
+      // 忽略瞬时轮询异常
+    }
+  };
+  pollTimer = setInterval(() => {
+    void pollProgress();
+  }, 200);
 
   try {
     const resp = await fetch("/api/scan", {
@@ -364,6 +444,7 @@ async function runScan() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         path,
+        scanId,
         saveToDb: Boolean(el.saveToDbToggle?.checked),
         autoIncludeFail: Boolean(el.autoFailToggle?.checked)
       })
@@ -395,6 +476,12 @@ async function runScan() {
   } catch (err) {
     showError(err.message || "扫描失败");
   } finally {
+    pollStopped = true;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    renderScanProgress(null);
     el.scanBtn.disabled = false;
     el.scanBtn.textContent = "开始统计";
     el.browseBtn.disabled = false;

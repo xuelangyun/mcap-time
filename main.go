@@ -29,6 +29,18 @@ var appVersion = "dev"
 //go:embed web/*
 var webFS embed.FS
 
+// defaultScanWorkers 返回适配 SSD 的默认扫描并发度（按逻辑核心数钳位在 4~8）
+func defaultScanWorkers() int {
+	n := runtime.NumCPU()
+	if n < 4 {
+		return 4
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
 func main() {
 	// 启动时清理上一次 Windows 自我更新遗留的 .old 备份文件
 	selfupdate.CleanupOldBinary()
@@ -42,7 +54,7 @@ func main() {
 
 	addr := flag.String("addr", "127.0.0.1:0", "HTTP 服务监听地址（默认由操作系统自动分配空闲随机端口；局域网/服务器访问可设为 0.0.0.0:端口）")
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
-	workers := flag.Int("workers", 1, "MCAP 扫描并发协程数（默认 1 为顺序扫描，SSD 可适当调高）")
+	workers := flag.Int("workers", defaultScanWorkers(), "MCAP 扫描并发协程数（默认按 CPU 核心数取 4~8，适配 SSD 并发读取；设为 1 可切回顺序扫描）")
 	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
 	updateProxy := flag.String("update-proxy", os.Getenv("MCAP_TIME_UPDATE_PROXY"), "GitHub 自我更新优先使用的加速地址前缀（留空使用内置加速列表）")
 	flag.Parse()

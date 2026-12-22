@@ -173,6 +173,48 @@ code,
   background: var(--surface);
 }
 
+.scan-progress-wrap[hidden] {
+  display: none;
+}
+
+.scan-progress-wrap {
+  margin-top: 0.55rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
+.scan-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+}
+
+.scan-progress-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.scan-progress-stats {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.scan-progress-detail {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 input:focus-visible,
 select:focus-visible,
 .btn:focus-visible,

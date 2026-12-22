@@ -45,12 +45,23 @@ type McapCacheEntry struct {
 	VideoTopics      []mcap.TopicDuration // 视频 topic 列表
 }
 
+// ScanProgress 描述单次目录扫描过程中的实时进度快照
+type ScanProgress struct {
+	Phase        string `json:"phase"`                  // discovering | scanning
+	Total        int    `json:"total"`                  // 当前目标待扫描条目总数
+	Scanned      int    `json:"scanned"`                // 当前目标已扫描条数
+	CacheHits    int    `json:"cacheHits"`              // 当前目标命中缓存条数
+	CurrentGroup string `json:"currentGroup,omitempty"` // 当前扫描的任务分组名
+	CurrentItem  string `json:"currentItem,omitempty"`  // 当前扫描的单条目录名
+}
+
 // ScanOptions 定义扫描请求参数
 type ScanOptions struct {
 	Path         string                                        // 目标根目录路径
 	Workers      int                                           // 解析工作协程数（<=1 时采用单线程顺序扫描）
 	SourceBucket string                                        // 来源桶（data_original/fail_data/custom）
 	CacheLookup  func(req McapCacheLookup) (McapCacheEntry, bool) // 可选 MCAP 解析结果缓存查询回调
+	OnProgress   func(progress ScanProgress)                   // 可选实时进度回调（可能由工作协程并发调用）
 }
 
 // ItemResult 描述单条数据目录的扫描结果
@@ -157,32 +168,62 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		sourceBucket = inferBucketFromPath(cleanPath)
 	}
 
-	level, groups, tasks, preScanned, err := buildScanPlan(cleanPath, workers > 1)
+	if opts.OnProgress != nil {
+		opts.OnProgress(ScanProgress{Phase: "discovering"})
+	}
+
+	level, groups, tasks, preScanned, err := buildScanPlan(cleanPath, workers, workers > 1)
 	if err != nil {
 		return ScanResult{}, err
 	}
+	totalItems := 0
 	for i := range groups {
 		groups[i].RootPath = cleanPath
 		groups[i].Level = level
 		groups[i].SourceBucket = sourceBucket
+		totalItems += len(groups[i].Items)
+	}
+	if opts.OnProgress != nil {
+		opts.OnProgress(ScanProgress{
+			Phase: "scanning",
+			Total: totalItems,
+		})
 	}
 
 	if workers == 1 {
 		// 默认顺序扫描：直接遍历结果槽位，不额外构建 task 列表。
 		// 每个 Parser 只由当前 goroutine 使用，保持 SSD 顺序读取。
 		parser := mcap.NewParser()
+		scanned := 0
+		cacheHits := 0
 		for gi := range groups {
+			groupName := groups[gi].Name
 			for ii := range groups[gi].Items {
 				item := groups[gi].Items[ii]
 				var pre *dirListing
 				if gi < len(preScanned) && ii < len(preScanned[gi]) {
 					pre = preScanned[gi][ii]
 				}
-				groups[gi].Items[ii] = scanItemDir(parser, item.Name, item.Path, sourceBucket, opts.CacheLookup, pre)
+				res := scanItemDir(parser, item.Name, item.Path, sourceBucket, opts.CacheLookup, pre)
+				groups[gi].Items[ii] = res
+				scanned++
+				if res.CacheHit {
+					cacheHits++
+				}
+				if opts.OnProgress != nil {
+					opts.OnProgress(ScanProgress{
+						Phase:        "scanning",
+						Total:        totalItems,
+						Scanned:      scanned,
+						CacheHits:    cacheHits,
+						CurrentGroup: groupName,
+						CurrentItem:  item.Name,
+					})
+				}
 			}
 		}
 	} else if len(tasks) > 0 {
-		runWorkerPool(workers, tasks, groups, preScanned, sourceBucket, opts.CacheLookup)
+		runWorkerPool(workers, tasks, groups, preScanned, sourceBucket, opts.CacheLookup, totalItems, opts.OnProgress)
 	}
 
 	// 汇总所有出现过的视频 topic 并挑选默认主视频 topic
@@ -212,7 +253,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 }
 
 // runWorkerPool 启动固定数量协程并行处理扫描任务，每个协程独占一个 Parser
-func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScanned [][]*dirListing, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool)) {
+func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScanned [][]*dirListing, sourceBucket string, cacheLookup func(McapCacheLookup) (McapCacheEntry, bool), totalItems int, onProgress func(ScanProgress)) {
 	if workers > len(tasks) {
 		workers = len(tasks)
 	}
@@ -227,6 +268,10 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScann
 	}
 	taskCh := make(chan scanTask, queueSize)
 
+	var progressMu sync.Mutex
+	scanned := 0
+	cacheHits := 0
+
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -239,7 +284,25 @@ func runWorkerPool(workers int, tasks []scanTask, groups []GroupResult, preScann
 				if task.groupIdx < len(preScanned) && task.itemIdx < len(preScanned[task.groupIdx]) {
 					pre = preScanned[task.groupIdx][task.itemIdx]
 				}
-				groups[task.groupIdx].Items[task.itemIdx] = scanItemDir(parser, item.Name, item.Path, sourceBucket, cacheLookup, pre)
+				res := scanItemDir(parser, item.Name, item.Path, sourceBucket, cacheLookup, pre)
+				groups[task.groupIdx].Items[task.itemIdx] = res
+				if onProgress != nil {
+					progressMu.Lock()
+					scanned++
+					if res.CacheHit {
+						cacheHits++
+					}
+					snap := ScanProgress{
+						Phase:        "scanning",
+						Total:        totalItems,
+						Scanned:      scanned,
+						CacheHits:    cacheHits,
+						CurrentGroup: groups[task.groupIdx].Name,
+						CurrentItem:  item.Name,
+					}
+					progressMu.Unlock()
+					onProgress(snap)
+				}
 			}
 		}()
 	}
@@ -281,7 +344,7 @@ func recordQCFilePresence(p *qcmeta.DirFilePresence, name string) {
 }
 
 // buildScanPlan 自动识别目录层级并构建按名称升序排列的顺序扫描计划
-func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, []scanTask, [][]*dirListing, error) {
+func buildScanPlan(rootPath string, workers int, includeTasks bool) (string, []GroupResult, []scanTask, [][]*dirListing, error) {
 	rootRes, err := inspectDir(rootPath)
 	if err != nil {
 		return "", nil, nil, nil, err
@@ -324,18 +387,56 @@ func buildScanPlan(rootPath string, includeTasks bool) (string, []GroupResult, [
 	anyChildHasSubdir := false
 	childResults := make([]*dirListing, len(subDirs))
 
-	for i, childName := range subDirs {
-		childPath := filepath.Join(rootPath, childName)
-		res, err := inspectDir(childPath)
-		if err != nil {
-			continue
+	if workers > 1 && len(subDirs) > 1 {
+		poolSize := workers
+		if poolSize > len(subDirs) {
+			poolSize = len(subDirs)
 		}
-		childResults[i] = res
-		if len(res.finFiles) > 0 {
-			anyChildHasFin = true
+		idxCh := make(chan int, len(subDirs))
+		for i := range subDirs {
+			idxCh <- i
 		}
-		if len(res.subDirs) > 0 {
-			anyChildHasSubdir = true
+		close(idxCh)
+
+		var wg sync.WaitGroup
+		wg.Add(poolSize)
+		for w := 0; w < poolSize; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range idxCh {
+					res, err := inspectDir(filepath.Join(rootPath, subDirs[i]))
+					if err == nil {
+						childResults[i] = res
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, res := range childResults {
+			if res == nil {
+				continue
+			}
+			if len(res.finFiles) > 0 {
+				anyChildHasFin = true
+			}
+			if len(res.subDirs) > 0 {
+				anyChildHasSubdir = true
+			}
+		}
+	} else {
+		for i, childName := range subDirs {
+			childPath := filepath.Join(rootPath, childName)
+			res, err := inspectDir(childPath)
+			if err != nil {
+				continue
+			}
+			childResults[i] = res
+			if len(res.finFiles) > 0 {
+				anyChildHasFin = true
+			}
+			if len(res.subDirs) > 0 {
+				anyChildHasSubdir = true
+			}
 		}
 	}
 

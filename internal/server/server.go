@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"mcap-time/internal/fsbrowse"
 	"mcap-time/internal/scanner"
@@ -49,9 +51,83 @@ type configResponse struct {
 
 // scanRequest 描述 /api/scan 请求结构体
 type scanRequest struct {
-	Path            string `json:"path"`            // 待扫描的目录路径
-	SaveToDB        *bool  `json:"saveToDb"`        // 是否同步入库（nil 时只要配置了 Store 默认入库）
-	AutoIncludeFail *bool  `json:"autoIncludeFail"` // 选 data_original 时是否联动扫描同级 fail_data（默认 true）
+	Path            string `json:"path"`             // 待扫描的目录路径
+	SaveToDB        *bool  `json:"saveToDb"`         // 是否同步入库（nil 时只要配置了 Store 默认入库）
+	AutoIncludeFail *bool  `json:"autoIncludeFail"`  // 选 data_original 时是否联动扫描同级 fail_data（默认 true）
+	ScanID          string `json:"scanId,omitempty"` // 可选前端扫描会话 ID，用于轮询实时扫描进度
+}
+
+// scanProgressSnapshot 描述 /api/scan/progress 返回的实时扫描进度
+type scanProgressSnapshot struct {
+	Active        bool   `json:"active"`
+	ScanID        string `json:"scanId,omitempty"`
+	Phase         string `json:"phase"`                   // idle | discovering | scanning | saving | done
+	TargetIndex   int    `json:"targetIndex"`             // 当前目标序号（1-based）
+	TargetTotal   int    `json:"targetTotal"`             // 目标目录总数
+	CurrentTarget string `json:"currentTarget,omitempty"` // 当前目标目录路径
+	Total         int    `json:"total"`                   // 当前目标总条数
+	Scanned       int    `json:"scanned"`                 // 当前目标已扫条数
+	DoneBefore    int    `json:"doneBefore"`              // 前序目标累计已扫条数
+	CacheHits     int    `json:"cacheHits"`               // 累计命中缓存条数
+	CurrentGroup  string `json:"currentGroup,omitempty"`  // 当前任务分组名
+	CurrentItem   string `json:"currentItem,omitempty"`   // 当前单条目录名
+	ElapsedMS     int64  `json:"elapsedMs"`               // 已耗时（毫秒）
+}
+
+type scanProgressTracker struct {
+	mu      sync.RWMutex
+	started time.Time
+	cur     scanProgressSnapshot
+}
+
+func (t *scanProgressTracker) start(scanID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.started = time.Now()
+	t.cur = scanProgressSnapshot{
+		Active: true,
+		ScanID: scanID,
+		Phase:  "discovering",
+	}
+}
+
+func (t *scanProgressTracker) update(scanID string, fn func(*scanProgressSnapshot)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.cur.Active || (scanID != "" && t.cur.ScanID != scanID) {
+		return
+	}
+	fn(&t.cur)
+	t.cur.ElapsedMS = time.Since(t.started).Milliseconds()
+}
+
+func (t *scanProgressTracker) finish(scanID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if scanID != "" && t.cur.ScanID != scanID {
+		return
+	}
+	t.cur.Active = false
+	t.cur.Phase = "done"
+	if !t.started.IsZero() {
+		t.cur.ElapsedMS = time.Since(t.started).Milliseconds()
+	}
+}
+
+func (t *scanProgressTracker) snapshot(scanID string) scanProgressSnapshot {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.cur.Phase == "" {
+		return scanProgressSnapshot{Phase: "idle"}
+	}
+	if scanID != "" && t.cur.ScanID != scanID {
+		return scanProgressSnapshot{Phase: "idle", ScanID: scanID}
+	}
+	snap := t.cur
+	if snap.Active && !t.started.IsZero() {
+		snap.ElapsedMS = time.Since(t.started).Milliseconds()
+	}
+	return snap
 }
 
 // scheduleWarningItem 描述操作时间未落入排班范围的单条提醒摘要
@@ -103,7 +179,12 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	workers := cfg.DefaultWorkers
 	if workers <= 0 {
-		workers = 1
+		workers = runtime.NumCPU()
+		if workers < 4 {
+			workers = 4
+		} else if workers > 8 {
+			workers = 8
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -155,6 +236,13 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	scanTracker := &scanProgressTracker{}
+
+	mux.HandleFunc("GET /api/scan/progress", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		writeJSON(w, http.StatusOK, scanTracker.snapshot(id))
+	})
+
 	mux.HandleFunc("POST /api/scan", func(w http.ResponseWriter, r *http.Request) {
 		var req scanRequest
 		if err := decodeJSONBody(r, &req); err != nil {
@@ -171,6 +259,13 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请填写有效的目录路径"})
 			return
 		}
+
+		scanID := strings.TrimSpace(req.ScanID)
+		if scanID == "" {
+			scanID = fmt.Sprintf("scan_%d", time.Now().UnixNano())
+		}
+		scanTracker.start(scanID)
+		defer scanTracker.finish(scanID)
 
 		autoIncludeFail := true
 		if req.AutoIncludeFail != nil {
@@ -195,23 +290,45 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		var cacheLookup func(scanner.McapCacheLookup) (scanner.McapCacheEntry, bool)
 		if cfg.Store != nil {
 			dbRules, _ = cfg.Store.ListSchedules()
-			cacheLookup = func(look scanner.McapCacheLookup) (scanner.McapCacheEntry, bool) {
-				cached, ok := cfg.Store.LookupMcapCache(statsdb.CacheLookupRequest{
-					EpisodeID:      look.EpisodeID,
-					PrimaryFinFile: look.PrimaryFinFile,
-					FinFileSize:    look.FinFileSize,
-					FinMtimeNS:     look.FinMtimeNS,
-				})
-				if !ok {
-					return scanner.McapCacheEntry{}, false
+			cacheIndex, indexErr := cfg.Store.LoadMcapCacheIndex()
+			if indexErr == nil && cacheIndex != nil {
+				cacheLookup = func(look scanner.McapCacheLookup) (scanner.McapCacheEntry, bool) {
+					cached, ok := cacheIndex.Lookup(statsdb.CacheLookupRequest{
+						EpisodeID:      look.EpisodeID,
+						PrimaryFinFile: look.PrimaryFinFile,
+						FinFileSize:    look.FinFileSize,
+						FinMtimeNS:     look.FinMtimeNS,
+					})
+					if !ok {
+						return scanner.McapCacheEntry{}, false
+					}
+					return scanner.McapCacheEntry{
+						GlobalStartNS:    cached.GlobalStartNS,
+						GlobalEndNS:      cached.GlobalEndNS,
+						GlobalDurationNS: cached.GlobalDurationNS,
+						TotalMessages:    cached.TotalMessages,
+						VideoTopics:      cached.VideoTopics,
+					}, true
 				}
-				return scanner.McapCacheEntry{
-					GlobalStartNS:    cached.GlobalStartNS,
-					GlobalEndNS:      cached.GlobalEndNS,
-					GlobalDurationNS: cached.GlobalDurationNS,
-					TotalMessages:    cached.TotalMessages,
-					VideoTopics:      cached.VideoTopics,
-				}, true
+			} else {
+				cacheLookup = func(look scanner.McapCacheLookup) (scanner.McapCacheEntry, bool) {
+					cached, ok := cfg.Store.LookupMcapCache(statsdb.CacheLookupRequest{
+						EpisodeID:      look.EpisodeID,
+						PrimaryFinFile: look.PrimaryFinFile,
+						FinFileSize:    look.FinFileSize,
+						FinMtimeNS:     look.FinMtimeNS,
+					})
+					if !ok {
+						return scanner.McapCacheEntry{}, false
+					}
+					return scanner.McapCacheEntry{
+						GlobalStartNS:    cached.GlobalStartNS,
+						GlobalEndNS:      cached.GlobalEndNS,
+						GlobalDurationNS: cached.GlobalDurationNS,
+						TotalMessages:    cached.TotalMessages,
+						VideoTopics:      cached.VideoTopics,
+					}, true
+				}
 			}
 		}
 
@@ -232,7 +349,25 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			batch.ScanRelativePath = strings.Join(relTargets, "; ")
 		}
 
-		for _, target := range targets {
+		scanTracker.update(scanID, func(s *scanProgressSnapshot) {
+			s.TargetTotal = len(targets)
+		})
+
+		doneBefore := 0
+		prevCacheHits := 0
+		for targetIdx, target := range targets {
+			scanTracker.update(scanID, func(s *scanProgressSnapshot) {
+				s.Phase = "discovering"
+				s.TargetIndex = targetIdx + 1
+				s.TargetTotal = len(targets)
+				s.CurrentTarget = target.Path
+				s.Total = 0
+				s.Scanned = 0
+				s.DoneBefore = doneBefore
+				s.CacheHits = prevCacheHits
+				s.CurrentGroup = ""
+				s.CurrentItem = ""
+			})
 			diskRules, diskSchedFile, _, foundDiskSched, schedErr := schedule.LoadDiskSchedule(target.Path)
 
 			schedLabel := "目录后缀/未分配"
@@ -260,10 +395,29 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				Workers:      workers,
 				SourceBucket: target.SourceBucket,
 				CacheLookup:  cacheLookup,
+				OnProgress: func(p scanner.ScanProgress) {
+					scanTracker.update(scanID, func(s *scanProgressSnapshot) {
+						s.Phase = p.Phase
+						s.Total = p.Total
+						s.Scanned = p.Scanned
+						s.DoneBefore = doneBefore
+						s.CacheHits = prevCacheHits + p.CacheHits
+						s.CurrentGroup = p.CurrentGroup
+						s.CurrentItem = p.CurrentItem
+					})
+				},
 			})
 			if scanErr != nil {
 				writeJSON(w, http.StatusBadRequest, errorResponse{Error: fmt.Sprintf("扫描路径 %s 失败: %v", target.Path, scanErr)})
 				return
+			}
+			for gi := range res.Groups {
+				for ii := range res.Groups[gi].Items {
+					doneBefore++
+					if res.Groups[gi].Items[ii].CacheHit {
+						prevCacheHits++
+					}
+				}
 			}
 
 			combined.ElapsedMS += res.ElapsedMS
@@ -324,6 +478,13 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		combined.ScheduleInfo = strings.Join(scheduleSources, "；")
 
 		if saveToDB && len(batch.Episodes) > 0 {
+			scanTracker.update(scanID, func(s *scanProgressSnapshot) {
+				s.Phase = "saving"
+				s.DoneBefore = doneBefore
+				s.Scanned = 0
+				s.Total = 0
+				s.CacheHits = prevCacheHits
+			})
 			ingestSum, saveErr := cfg.Store.SaveScanBatch(batch)
 			if saveErr != nil {
 				writeJSON(w, http.StatusInternalServerError, errorResponse{Error: fmt.Sprintf("保存统计数据到 SQLite 失败: %v", saveErr)})

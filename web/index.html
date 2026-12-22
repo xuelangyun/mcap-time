@@ -63,6 +63,15 @@
 
 
 
+      <div id="scanProgressWrap" class="scan-progress-wrap" role="status" aria-live="polite" hidden>
+        <div class="scan-progress-head">
+          <span id="scanProgressLabel" class="scan-progress-label">正在准备扫描…</span>
+          <span id="scanProgressStats" class="scan-progress-stats mono tabular"></span>
+        </div>
+        <progress id="scanProgressBar" class="upload-progress-bar" max="1" aria-label="目录扫描进度"></progress>
+        <div id="scanProgressDetail" class="scan-progress-detail mono"></div>
+      </div>
+
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
       <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>
       <div class="warning-banner" id="scheduleWarningBanner" role="status" hidden></div>
