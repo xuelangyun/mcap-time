@@ -389,4 +389,12 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 		}
 		writeJSON(w, http.StatusOK, res)
 	})
+
+	mux.HandleFunc("GET /api/upload/tasks", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.CloudTaskHints())
+	})
 }

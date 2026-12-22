@@ -3449,6 +3449,70 @@ func (m *Manager) State() LiveStateSnapshot {
 	return snap
 }
 
+func cloudTaskStandardOf(t CloudTask) CloudTaskStandard {
+	instruction := strings.TrimSpace(t.Instruction)
+	if instruction == "" {
+		instruction = strings.TrimSpace(t.TaskInstruction)
+	}
+	if instruction == "" {
+		instruction = strings.TrimSpace(t.TaskInstructionAlt)
+	}
+	if instruction == "" {
+		instruction = strings.TrimSpace(t.Description)
+	}
+	sceneName := strings.TrimSpace(t.SceneName)
+	if sceneName == "" {
+		sceneName = strings.TrimSpace(t.SceneNameAlt)
+	}
+	return CloudTaskStandard{
+		ID:                taskIdent(t),
+		Name:              taskLabel(t),
+		Instruction:       instruction,
+		SceneName:         sceneName,
+		SuggestedDuration: strings.TrimSpace(t.SuggestedDuration),
+		ReviewStatus:      strings.TrimSpace(t.ReviewStatus),
+		ReviewNotes:       strings.TrimSpace(t.ReviewNotes),
+	}
+}
+
+// CloudTaskHints 按当前本地目录中的任务目录名匹配云端任务清单标准（仅返回已加载目录涉及的任务，保持低开销）
+func (m *Manager) CloudTaskHints() CloudTaskHintsResponse {
+	cSnap := m.cloud.Snapshot()
+	tasks, _, _ := m.cloud.TasksAndDefaults()
+	libSnap := m.library.Snapshot()
+	byTaskDir := make(map[string]CloudTaskStandard)
+	if len(tasks) > 0 {
+		taskIndex := make(map[string]CloudTask, len(tasks))
+		for _, t := range tasks {
+			if id := taskIdent(t); id != "" {
+				taskIndex[id] = t
+			}
+		}
+		seen := make(map[string]struct{})
+		for _, ep := range libSnap.Episodes {
+			dir := strings.TrimSpace(ep.Task)
+			if dir == "" {
+				continue
+			}
+			if _, ok := seen[dir]; ok {
+				continue
+			}
+			seen[dir] = struct{}{}
+			inferred := InferCollection(dir, tasks)
+			if inferred.TaskID != "" {
+				if matched, ok := taskIndex[inferred.TaskID]; ok {
+					byTaskDir[dir] = cloudTaskStandardOf(matched)
+				}
+			}
+		}
+	}
+	return CloudTaskHintsResponse{
+		LoggedIn:   cSnap.LoggedIn,
+		TasksCount: len(tasks),
+		ByTaskDir:  byTaskDir,
+	}
+}
+
 func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, lastAuth lastOSSAuthSummary) OSSConfigSnapshot {
 	effEndpoint := PublicOSSEndpoint
 	if settings.UseInternalEndpoint {

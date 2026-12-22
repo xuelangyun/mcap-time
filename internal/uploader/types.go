@@ -83,17 +83,38 @@ type CloudUser struct {
 
 // CloudTask 描述云端标准采集任务条目
 type CloudTask struct {
-	ID                string `json:"id"`                          // 标准任务 ID（如 PRT-544）
-	TaskID            string `json:"taskId,omitempty"`            // 兼容字段 taskId
-	Name              string `json:"name,omitempty"`              // 任务名称
-	TaskName          string `json:"taskName,omitempty"`          // 兼容字段 taskName
-	Instruction       string `json:"instruction,omitempty"`       // 任务操作指引
-	SceneName         string `json:"sceneName,omitempty"`         // 场景名称
-	SceneNameAlt      string `json:"scene_name,omitempty"`        // 兼容蛇形字段 scene_name
-	SuggestedDuration string `json:"suggestedDuration,omitempty"` // 建议时长
-	ReviewStatus      string `json:"reviewStatus,omitempty"`      // 审核状态
-	ReviewNotes       string `json:"reviewNotes,omitempty"`       // 审核意见
-	TaskListVersion   string `json:"taskListVersion,omitempty"`   // 任务清单版本
+	ID                 string `json:"id"`                           // 标准任务 ID（如 PRT-544）
+	TaskID             string `json:"taskId,omitempty"`             // 兼容字段 taskId
+	Name               string `json:"name,omitempty"`               // 任务名称
+	TaskName           string `json:"taskName,omitempty"`           // 兼容字段 taskName
+	Instruction        string `json:"instruction,omitempty"`        // 任务操作指引
+	TaskInstruction    string `json:"taskInstruction,omitempty"`    // 兼容字段 taskInstruction
+	TaskInstructionAlt string `json:"task_instruction,omitempty"`   // 兼容蛇形字段 task_instruction
+	Description        string `json:"description,omitempty"`        // 兼容字段 description
+	SceneName          string `json:"sceneName,omitempty"`          // 场景名称
+	SceneNameAlt       string `json:"scene_name,omitempty"`         // 兼容蛇形字段 scene_name
+	SuggestedDuration  string `json:"suggestedDuration,omitempty"`  // 建议时长
+	ReviewStatus       string `json:"reviewStatus,omitempty"`       // 审核状态
+	ReviewNotes        string `json:"reviewNotes,omitempty"`        // 审核意见
+	TaskListVersion    string `json:"taskListVersion,omitempty"`    // 任务清单版本
+}
+
+// CloudTaskStandard 描述向质检前端展示的云端任务标准提示（对齐 exe 头部「云端任务清单」）
+type CloudTaskStandard struct {
+	ID                string `json:"id"`
+	Name              string `json:"name,omitempty"`
+	Instruction       string `json:"instruction,omitempty"`
+	SceneName         string `json:"sceneName,omitempty"`
+	SuggestedDuration string `json:"suggestedDuration,omitempty"`
+	ReviewStatus      string `json:"reviewStatus,omitempty"`
+	ReviewNotes       string `json:"reviewNotes,omitempty"`
+}
+
+// CloudTaskHintsResponse 描述 GET /api/upload/tasks 返回的当前目录云端任务标准映射
+type CloudTaskHintsResponse struct {
+	LoggedIn   bool                         `json:"loggedIn"`
+	TasksCount int                          `json:"tasksCount"`
+	ByTaskDir  map[string]CloudTaskStandard `json:"byTaskDir"`
 }
 
 // CloudItem 描述云端已登记采集物品

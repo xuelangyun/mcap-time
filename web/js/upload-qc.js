@@ -55,6 +55,150 @@ export function createUploadQCController({
   let noticeTimer = null;
   let syncWaitSlots = new Set();
   let syncWaitTimer = null;
+  let cloudTaskHints = { loggedIn: false, tasksCount: 0, byTaskDir: {} };
+  let selectedStandardTaskDir = "";
+  let taskHintsLoaded = false;
+
+  async function fetchCloudTaskHints() {
+    try {
+      const data = await apiJSON("/api/upload/tasks", "GET");
+      if (data && typeof data === "object") {
+        cloudTaskHints = {
+          loggedIn: Boolean(data.loggedIn),
+          tasksCount: Number(data.tasksCount) || 0,
+          byTaskDir: data.byTaskDir && typeof data.byTaskDir === "object" ? data.byTaskDir : {}
+        };
+        taskHintsLoaded = true;
+        renderTaskStandard();
+      }
+    } catch (_) {
+      // 忽略瞬时拉取异常，不影响质检播放
+    }
+  }
+
+  function renderTaskStandard() {
+    if (!el.uploadQcTaskStandard) return;
+    const dirs = [];
+    const seen = new Set();
+    const pushEp = (ep) => {
+      if (!ep) return;
+      const dir = String(ep.task || extractTaskName(ep) || "").trim();
+      if (dir && !seen.has(dir)) {
+        seen.add(dir);
+        dirs.push(dir);
+      }
+    };
+    if (focusedSlotIndex >= 0 && slots[focusedSlotIndex]?.episode) {
+      pushEp(slots[focusedSlotIndex].episode);
+    } else {
+      for (const s of slots) {
+        if (s.episode && !s.decision) pushEp(s.episode);
+      }
+      if (dirs.length === 0) {
+        for (const s of slots) {
+          if (s.episode) pushEp(s.episode);
+        }
+      }
+      if (dirs.length === 0 && taskFilter) {
+        dirs.push(taskFilter);
+      }
+    }
+
+    if (dirs.length === 0) {
+      el.uploadQcTaskStandard.hidden = true;
+      return;
+    }
+
+    if (!selectedStandardTaskDir || !dirs.includes(selectedStandardTaskDir)) {
+      selectedStandardTaskDir = dirs[0];
+    }
+    const activeDir = selectedStandardTaskDir;
+    const std = cloudTaskHints.byTaskDir?.[activeDir] || null;
+
+    if (el.uploadQcTaskStandardTabs) {
+      if (dirs.length > 1) {
+        const frag = document.createDocumentFragment();
+        for (const dir of dirs) {
+          const itemStd = cloudTaskHints.byTaskDir?.[dir];
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `chip-btn qc-task-tab${dir === activeDir ? " is-active" : ""}`;
+          btn.dataset.qcStandardTask = dir;
+          btn.setAttribute("role", "tab");
+          btn.setAttribute("aria-selected", String(dir === activeDir));
+          btn.textContent = itemStd?.id || dir;
+          btn.title = itemStd ? `${itemStd.id}${itemStd.name ? ` · ${itemStd.name}` : ""}` : dir;
+          frag.appendChild(btn);
+        }
+        el.uploadQcTaskStandardTabs.replaceChildren(frag);
+        el.uploadQcTaskStandardTabs.hidden = false;
+      } else {
+        el.uploadQcTaskStandardTabs.hidden = true;
+        el.uploadQcTaskStandardTabs.replaceChildren();
+      }
+    }
+
+    if (std) {
+      if (el.uploadQcTaskStandardTitle) {
+        el.uploadQcTaskStandardTitle.textContent = std.name ? `${std.id} · ${std.name}` : (std.id || activeDir);
+      }
+      if (el.uploadQcTaskStandardMeta) {
+        const parts = [];
+        if (std.sceneName) parts.push(std.sceneName);
+        if (std.suggestedDuration) parts.push(`建议时长：${std.suggestedDuration}`);
+        el.uploadQcTaskStandardMeta.textContent = parts.join(" · ");
+      }
+      if (el.uploadQcTaskStandardText) {
+        const hasInstr = Boolean(std.instruction);
+        el.uploadQcTaskStandardText.textContent = hasInstr
+          ? std.instruction
+          : "云端清单暂未提供此任务的任务指令，请联系管理员补充。";
+        el.uploadQcTaskStandardText.classList.toggle("is-muted", !hasInstr);
+      }
+      if (el.uploadQcTaskStandardReview) {
+        if (std.reviewStatus || std.reviewNotes) {
+          const frag = document.createDocumentFragment();
+          if (std.reviewStatus) {
+            const strong = document.createElement("strong");
+            strong.textContent = `审核：${std.reviewStatus}`;
+            frag.appendChild(strong);
+          }
+          if (std.reviewNotes) {
+            const span = document.createElement("span");
+            span.textContent = std.reviewNotes;
+            frag.appendChild(span);
+          }
+          el.uploadQcTaskStandardReview.replaceChildren(frag);
+          el.uploadQcTaskStandardReview.hidden = false;
+        } else {
+          el.uploadQcTaskStandardReview.hidden = true;
+          el.uploadQcTaskStandardReview.replaceChildren();
+        }
+      }
+    } else {
+      if (el.uploadQcTaskStandardTitle) {
+        el.uploadQcTaskStandardTitle.textContent = activeDir || "任务描述与操作要求";
+      }
+      if (el.uploadQcTaskStandardMeta) {
+        el.uploadQcTaskStandardMeta.textContent = "";
+      }
+      if (el.uploadQcTaskStandardText) {
+        el.uploadQcTaskStandardText.textContent = !taskHintsLoaded
+          ? "正在加载云端任务清单…"
+          : !cloudTaskHints.loggedIn
+            ? "未登录云端账号，登录后可同步显示任务描述与操作要求。"
+            : cloudTaskHints.tasksCount === 0
+              ? "云端任务清单为空，请先在数据上传页点击「刷新云端」。"
+              : "当前任务目录未匹配到云端任务清单，请核对目录编号或刷新云端。";
+        el.uploadQcTaskStandardText.classList.add("is-muted");
+      }
+      if (el.uploadQcTaskStandardReview) {
+        el.uploadQcTaskStandardReview.hidden = true;
+        el.uploadQcTaskStandardReview.replaceChildren();
+      }
+    }
+    el.uploadQcTaskStandard.hidden = false;
+  }
 
   function clearSyncWait() {
     syncWaitSlots.clear();
@@ -264,6 +408,7 @@ export function createUploadQCController({
     if (el.uploadQcGrid) {
       el.uploadQcGrid.dataset.slots = String(slotCount);
     }
+    renderTaskStandard();
   }
 
   function popNextEpisode() {
@@ -737,6 +882,13 @@ export function createUploadQCController({
       void handleUndo();
     });
 
+    el.uploadQcTaskStandardTabs?.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-qc-standard-task]");
+      if (!btn) return;
+      selectedStandardTaskDir = btn.dataset.qcStandardTask || "";
+      renderTaskStandard();
+    });
+
     el.uploadQcGrid?.addEventListener("click", (evt) => {
       const btn = evt.target.closest("[data-qc-action]");
       if (!btn) return;
@@ -861,7 +1013,9 @@ export function createUploadQCController({
     if (!el.uploadQcDialog.open) {
       el.uploadQcDialog.showModal();
     }
+    selectedStandardTaskDir = "";
     rebuildGridAndQueue(startEpisodeId);
+    void fetchCloudTaskHints();
   }
 
   function close({ beacon = false } = {}) {
