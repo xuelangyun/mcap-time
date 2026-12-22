@@ -115,6 +115,9 @@ type Manager struct {
 	lastReconcile        *ReconcileResult
 	lastAuth             lastOSSAuthSummary
 	netWaitNotice        string
+	cloudStateObserved   bool
+	lastCloudLocked      bool
+	lastCloudHardLock    bool
 	reconcileMu          sync.Mutex
 	bgWG                 sync.WaitGroup
 	prehashRunning       atomic.Bool
@@ -1329,11 +1332,52 @@ func (m *Manager) selectQueuedRowsBalancedLocked(opts queuedSelectionOptions) []
 
 func (m *Manager) onCloudStateChanged() {
 	snap := m.cloud.Snapshot()
+
+	m.mu.Lock()
+	prevObserved := m.cloudStateObserved
+	prevLocked := m.lastCloudLocked
+	prevHardLock := m.lastCloudHardLock
+	m.cloudStateObserved = true
+	m.lastCloudLocked = snap.Locked
+	m.lastCloudHardLock = snap.HardLocked
+	activeCount := len(m.active)
+	inFlightCount := activeCount + len(m.finalizing)
+	m.mu.Unlock()
+
 	if snap.Locked {
-		// 仅异步取消在途上传，不在回调里同步等待 <-h.done：
-		// 若本回调由上传协程内部 AssertAllowed -> CheckLease 触发，同步等待自身 done 会导致永久死锁。
-		m.cancelActiveTasks()
+		if snap.HardLocked {
+			// 硬锁定（401/426/设备停用/登出或宽限期届满）：立即异步中止全部在途传输并保留断点；
+			// 不在回调里同步等待 <-h.done，防止由上传协程内部 AssertAllowed -> CheckLease 触发时自锁。
+			if prevObserved && (!prevLocked || !prevHardLock) {
+				if snap.LeaseGraceExpired {
+					if inFlightCount > 0 {
+						m.appendLog(fmt.Sprintf("⛔ 云端租约持续超时已超过 %ds 宽限期，已安全中止 %d 个在途任务并保留断点", int(m.cloud.LeaseGrace().Seconds()), inFlightCount))
+					} else {
+						m.appendLog(fmt.Sprintf("⛔ 云端租约持续超时已超过 %ds 宽限期，已锁定上传调度并等待自动重连", int(m.cloud.LeaseGrace().Seconds())))
+					}
+				} else if snap.LockReason != "" {
+					if inFlightCount > 0 {
+						m.appendLog(fmt.Sprintf("⛔ 云端强制锁定，已立即中止 %d 个在途任务并保留断点：%s", inFlightCount, snap.LockReason))
+					} else if snap.LoggedIn {
+						m.appendLog(fmt.Sprintf("⛔ 云端强制锁定：%s", snap.LockReason))
+					}
+				}
+			}
+			m.cancelActiveTasks()
+		} else {
+			// 仅控制面网络超时导致的软租约过期：阻止新包调度，但在宽限期内不误杀已在传 OSS 的任务。
+			if !prevObserved || !prevLocked {
+				if activeCount > 0 {
+					m.appendLog(fmt.Sprintf("⚠ 云端租约校验暂时超时，已暂停新包调度；%d 个在途 OSS 传输进入 %ds 网络抖动宽限期（不断流）", activeCount, int(m.cloud.LeaseGrace().Seconds())))
+				} else if snap.LoggedIn {
+					m.appendLog(fmt.Sprintf("⚠ 云端租约校验暂时超时，正在自动重连：%s", snap.LockReason))
+				}
+			}
+		}
 	} else {
+		if prevObserved && prevLocked {
+			m.appendLog("✔ 云端租约连接已恢复，自动继续上传调度")
+		}
 		m.wake()
 	}
 	m.sse.Notify()
@@ -1669,6 +1713,8 @@ func (m *Manager) backgroundLoop() {
 		case <-m.ctx.Done():
 			return
 		case <-wakeTicker.C:
+			// 独立定时推进本地租约与宽限期状态，避免 /api/policy 网络挂起时延迟进入软锁或延迟触发 120s 宽限升级
+			m.cloud.CheckLease()
 			m.wake()
 		case <-syncTicker.C:
 			// 扫描进行中或目录尚未就绪时跳过，避免把占位空目录上报给云端或叠加外接盘 IO
@@ -2484,6 +2530,21 @@ func (m *Manager) checkEpisodeActive(ctx context.Context, episodeID string) erro
 	return m.cloud.AssertAllowed()
 }
 
+// checkEpisodeTransferActive 校验已授权进入 OSS 传输阶段的数据包是否允许继续上传：
+// 硬锁定或主动撤销立即中止，仅控制面网络抖动引起的软租约过期在宽限期内放行。
+func (m *Manager) checkEpisodeTransferActive(ctx context.Context, episodeID string) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("上传已暂停，将在恢复后继续")
+	}
+	m.mu.Lock()
+	isCancelled := m.cancelled[episodeID]
+	m.mu.Unlock()
+	if isCancelled {
+		return fmt.Errorf("此条数据已撤销，传输已取消")
+	}
+	return m.cloud.AssertTransferAllowed()
+}
+
 func (m *Manager) handleEpisodeFailure(row EpisodeRow, err error) {
 	if err == nil {
 		return
@@ -2850,14 +2911,18 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		}
 	}
 
-	// 包内文件并行受全局 DynamicLimiter 控制，按文件大小自动计算分片与并发计划
+	// 包内文件并行受全局 DynamicLimiter 控制，按文件大小自动计算分片与并发计划；
+	// 已拿到 STS 授权进入 OSS 直传阶段后采用 checkTransferActive，避免控制面短时网络抖动误杀在途分片。
+	checkTransferActive := func() error {
+		return m.checkEpisodeTransferActive(ctx, row.ID)
+	}
 	fileLimiter := m.fileLimiter
 	var errMu sync.Mutex
 	var firstErr error
 	var wg sync.WaitGroup
 
 	for _, entry := range diskManifest {
-		if err := checkActive(); err != nil {
+		if err := checkTransferActive(); err != nil {
 			errMu.Lock()
 			if firstErr == nil {
 				firstErr = err
@@ -2886,7 +2951,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 			defer wg.Done()
 			defer fileLimiter.Release()
 
-			if err := checkActive(); err != nil {
+			if err := checkTransferActive(); err != nil {
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -3015,7 +3080,7 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "error", firstErr.Error(), totalBytes, startedAt, "")
 		return nil, firstErr
 	}
-	if err := checkActive(); err != nil {
+	if err := checkTransferActive(); err != nil {
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, nil, "paused", err.Error(), totalBytes, startedAt, "")
 		return nil, err
 	}

@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1744,5 +1746,342 @@ func TestSelectQueuedRowsBalancedAcrossRoots(t *testing.T) {
 	}
 	if picked[0].Root == picked[1].Root {
 		t.Fatalf("多盘排队时前 2 条应跨盘交错调度，实际都落在 %s: %+v", picked[0].Root, picked)
+	}
+}
+
+func TestCloudSilentProgressReportThrottleAndIsolation(t *testing.T) {
+	var progressHits atomic.Int32
+	var progressStatus atomic.Int32
+	progressStatus.Store(http.StatusInternalServerError)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/uploads/progress" {
+			progressHits.Add(1)
+			w.WriteHeader(int(progressStatus.Load()))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:   t.TempDir(),
+		APIURL:     srv.URL,
+		AppVersion: "1.2.19",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.progressInterval != 15*time.Second {
+		t.Fatalf("默认进度上报节流间隔期望 15s，实际 %v", cc.progressInterval)
+	}
+
+	// 故意将 lastVerified 设为已过期：若进度上报误走 doJSON 触发 CheckLease，将立刻导致客户端锁定
+	cc.mu.Lock()
+	cc.device = &DeviceCredential{Token: "tok-silent", User: CloudUser{ID: "u-1", Username: "tester"}}
+	cc.locked = false
+	cc.hardLocked = false
+	cc.online = true
+	cc.leaseMs = 5000
+	cc.lastVerified = time.Now().Add(-10 * time.Second)
+	cc.progressInterval = 180 * time.Millisecond
+	cc.mu.Unlock()
+
+	cc.UpdateUploadState("PRT-001/ep-1", func(st *UploadTaskState) {
+		st.UploadID = "up-1"
+		st.Status = "uploading"
+		st.Progress = 0.2
+	}, false)
+	cc.UpdateUploadState("PRT-001/ep-1", func(st *UploadTaskState) {
+		st.UploadID = "up-1"
+		st.Status = "uploading"
+		st.Progress = 0.5
+	}, false)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && progressHits.Load() < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := progressHits.Load(); got != 1 {
+		t.Fatalf("同状态节流窗口内期望仅上报 1 次，实际 %d 次", got)
+	}
+
+	// 状态变更应立即绕过同状态节流上报
+	cc.UpdateUploadState("PRT-001/ep-1", func(st *UploadTaskState) {
+		st.UploadID = "up-1"
+		st.Status = "verifying"
+		st.Progress = 1
+	}, false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && progressHits.Load() < 2 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := progressHits.Load(); got != 2 {
+		t.Fatalf("状态变化后应立即触发第 2 次上报，实际 %d 次", got)
+	}
+
+	// 超过节流窗口后同状态应允许再次上报
+	time.Sleep(210 * time.Millisecond)
+	cc.UpdateUploadState("PRT-001/ep-1", func(st *UploadTaskState) {
+		st.UploadID = "up-1"
+		st.Status = "verifying"
+		st.Progress = 1
+	}, false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && progressHits.Load() < 3 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := progressHits.Load(); got != 3 {
+		t.Fatalf("超过节流间隔后应触发第 3 次上报，实际 %d 次", got)
+	}
+
+	snap := cc.Snapshot()
+	if snap.Locked || snap.ConnectionWarning != "" {
+		t.Fatalf("静默进度上报遇 500 不应触发锁定或告警: locked=%v warn=%q", snap.Locked, snap.ConnectionWarning)
+	}
+}
+
+func TestCloudLeaseSoftGraceAndHardLockUpgrade(t *testing.T) {
+	newTestMgr := func(t *testing.T, handler http.HandlerFunc) (*Manager, *httptest.Server) {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		mgr, err := NewManager(ManagerOptions{
+			StateDir:        t.TempDir(),
+			CloudHTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mgr.Close)
+		if _, err := mgr.UpdateSettings(UploadSettings{
+			APIURL:        srv.URL,
+			ClientVersion: "1.2.19",
+			Concurrency:   2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return mgr, srv
+	}
+
+	attachFakeActive := func(t *testing.T, mgr *Manager, epID string) context.Context {
+		t.Helper()
+		taskCtx, rawCancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		cancel := func() {
+			rawCancel()
+			closeOnce.Do(func() { close(done) })
+		}
+		mgr.mu.Lock()
+		mgr.active[epID] = &activeTaskHandle{cancel: cancel, done: done}
+		mgr.mu.Unlock()
+		t.Cleanup(func() {
+			cancel()
+			mgr.mu.Lock()
+			delete(mgr.active, epID)
+			mgr.mu.Unlock()
+		})
+		return taskCtx
+	}
+
+	// 1. 未经过首次验证的会话（lastVerified 为零值）调用 CheckLease 必须直接硬锁，不进入软锁宽限
+	ccUnverified, err := NewCloudClient(CloudClientOptions{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccUnverified.mu.Lock()
+	ccUnverified.device = &DeviceCredential{Token: "tok-0", User: CloudUser{ID: "u-0"}}
+	ccUnverified.locked = false
+	ccUnverified.hardLocked = false
+	ccUnverified.lastVerified = time.Time{}
+	ccUnverified.mu.Unlock()
+	ccUnverified.CheckLease()
+	unvSnap := ccUnverified.Snapshot()
+	if !unvSnap.Locked || !unvSnap.HardLocked || unvSnap.LeaseGraceExpired {
+		t.Fatalf("未验证会话应直接硬锁且非宽限到期: %+v", unvSnap)
+	}
+
+	// 2. 已验证会话网络超时 -> 软锁放行在途 OSS 传输但阻止新包 -> 软锁期间遇 401 立刻硬锁且日志归因「云端强制锁定」而非「宽限期」
+	var return401 atomic.Bool
+	var initPolicyOnce sync.Once
+	initPolicyDone := make(chan struct{})
+	mgr1, _ := newTestMgr(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/policy" {
+			if return401.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"token expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"requiredVersion":"1.2.19","latestVersion":"1.2.19","leaseSeconds":25,"locked":false}`))
+			initPolicyOnce.Do(func() { close(initPolicyDone) })
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	select {
+	case <-initPolicyDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("等待 mgr1 初始策略刷新超时")
+	}
+	// 等待 UpdateSettings 异步发起的首次 Refresh 完全退出，避免与后续测试主动 Refresh 发生去重竞态
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		mgr1.cloud.mu.Lock()
+		busy := mgr1.cloud.refreshing
+		mgr1.cloud.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	taskCtx1 := attachFakeActive(t, mgr1, "PRT-001/ep-1")
+	mgr1.mu.Lock()
+	mgr1.cloudStateObserved = true
+	mgr1.lastCloudLocked = false
+	mgr1.lastCloudHardLock = false
+	mgr1.mu.Unlock()
+
+	mgr1.cloud.mu.Lock()
+	mgr1.cloud.sessionEpoch++
+	mgr1.cloud.device = &DeviceCredential{Token: "tok-1", User: CloudUser{ID: "u-1", Username: "op1"}}
+	mgr1.cloud.bootstrappedAt = time.Now()
+	mgr1.cloud.locked = false
+	mgr1.cloud.hardLocked = false
+	mgr1.cloud.online = true
+	mgr1.cloud.leaseMs = 1000
+	mgr1.cloud.leaseGrace = 120 * time.Second
+	mgr1.cloud.lastVerified = time.Now().Add(-5 * time.Second)
+	mgr1.cloud.mu.Unlock()
+
+	mgr1.cloud.CheckLease()
+	snapSoft := mgr1.cloud.Snapshot()
+	if !snapSoft.Locked || snapSoft.HardLocked || snapSoft.LeaseGraceExpired {
+		t.Fatalf("首次租约超时应进入软锁宽限: %+v", snapSoft)
+	}
+	if err := mgr1.cloud.AssertAllowed(); err == nil {
+		t.Fatalf("软锁期间 AssertAllowed 应阻止新包调度")
+	}
+	if err := mgr1.cloud.AssertTransferAllowed(); err != nil {
+		t.Fatalf("软锁宽限期内 AssertTransferAllowed 应放行在途 OSS 传输，实际报错: %v", err)
+	}
+	if taskCtx1.Err() != nil {
+		t.Fatalf("软锁宽限期内不应误杀在途 OSS 传输")
+	}
+
+	// 软锁期间控制面返回 401 -> 必须立即硬锁并取消在途任务，日志归因应为「云端强制锁定」而非「宽限期」
+	return401.Store(true)
+	if err := mgr1.cloud.Refresh(context.Background()); err == nil {
+		t.Fatalf("401 策略响应应返回错误")
+	}
+	snapHard401 := mgr1.cloud.Snapshot()
+	if !snapHard401.Locked || !snapHard401.HardLocked || snapHard401.LeaseGraceExpired {
+		t.Fatalf("401 应触发非宽限到期硬锁: %+v", snapHard401)
+	}
+	if taskCtx1.Err() == nil {
+		t.Fatalf("401 硬锁必须立即中止在途 OSS 传输")
+	}
+	logs1, _ := mgr1.logBuf.Tail(20)
+	joined1 := strings.Join(logs1, "\n")
+	if !strings.Contains(joined1, "进入 120s 网络抖动宽限期") {
+		t.Fatalf("缺少软锁宽限日志: %s", joined1)
+	}
+	if !strings.Contains(joined1, "云端强制锁定") || strings.Contains(joined1, "超过 120s 宽限期") {
+		t.Fatalf("软锁期间 401 应记录「云端强制锁定」而非误报宽限期届满: %s", joined1)
+	}
+
+	// 3. 软锁持续超过宽限期 -> 自动升级为硬锁并中止在途传输，随后策略恢复时自动解锁并写恢复日志
+	var allowPolicy atomic.Bool
+	allowPolicy.Store(true)
+	var initPolicy2Once sync.Once
+	initPolicy2Done := make(chan struct{})
+	mgr2, _ := newTestMgr(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/policy" && allowPolicy.Load() {
+			_, _ = w.Write([]byte(`{"requiredVersion":"1.2.19","latestVersion":"1.2.19","leaseSeconds":25,"locked":false}`))
+			initPolicy2Once.Do(func() { close(initPolicy2Done) })
+			return
+		}
+		if r.URL.Path == "/api/bootstrap" {
+			_, _ = w.Write([]byte(`{"user":{"id":"u-2","username":"op2","supplier":"s"},"tasks":[],"items":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	select {
+	case <-initPolicy2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("等待 mgr2 初始策略刷新超时")
+	}
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		mgr2.cloud.mu.Lock()
+		busy := mgr2.cloud.refreshing
+		mgr2.cloud.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	allowPolicy.Store(false)
+
+	taskCtx2 := attachFakeActive(t, mgr2, "PRT-001/ep-2")
+	mgr2.mu.Lock()
+	mgr2.cloudStateObserved = true
+	mgr2.lastCloudLocked = false
+	mgr2.lastCloudHardLock = false
+	mgr2.mu.Unlock()
+
+	mgr2.cloud.mu.Lock()
+	mgr2.cloud.sessionEpoch++
+	mgr2.cloud.device = &DeviceCredential{Token: "tok-2", User: CloudUser{ID: "u-2", Username: "op2"}}
+	mgr2.cloud.bootstrappedAt = time.Now()
+	mgr2.cloud.locked = false
+	mgr2.cloud.hardLocked = false
+	mgr2.cloud.online = true
+	mgr2.cloud.leaseMs = 1000
+	mgr2.cloud.leaseGrace = 100 * time.Millisecond
+	mgr2.cloud.lastVerified = time.Now().Add(-5 * time.Second)
+	mgr2.cloud.mu.Unlock()
+
+	mgr2.cloud.CheckLease()
+	if taskCtx2.Err() != nil {
+		t.Fatalf("宽限未届满时不应取消在途任务")
+	}
+
+	mgr2.cloud.mu.Lock()
+	mgr2.cloud.leaseExpiredAt = time.Now().Add(-200 * time.Millisecond)
+	mgr2.cloud.mu.Unlock()
+	mgr2.cloud.CheckLease()
+
+	snapGraceExp := mgr2.cloud.Snapshot()
+	if !snapGraceExp.Locked || !snapGraceExp.HardLocked || !snapGraceExp.LeaseGraceExpired {
+		t.Fatalf("宽限期届满应升级为 LeaseGraceExpired 硬锁: %+v", snapGraceExp)
+	}
+	if err := mgr2.cloud.AssertTransferAllowed(); err == nil {
+		t.Fatalf("宽限期届满后 AssertTransferAllowed 应拒绝继续传输")
+	}
+	if taskCtx2.Err() == nil {
+		t.Fatalf("宽限期届满后应立即中止在途任务")
+	}
+
+	allowPolicy.Store(true)
+	if err := mgr2.cloud.Refresh(context.Background()); err != nil {
+		t.Fatalf("网络恢复后 Refresh 失败: %v", err)
+	}
+	snapRecovered := mgr2.cloud.Snapshot()
+	if snapRecovered.Locked || snapRecovered.HardLocked || snapRecovered.LeaseGraceExpired {
+		t.Fatalf("策略恢复后应清除全部锁定标记: %+v", snapRecovered)
+	}
+	logs2, _ := mgr2.logBuf.Tail(20)
+	joined2 := strings.Join(logs2, "\n")
+	if !strings.Contains(joined2, "已安全中止 1 个在途任务并保留断点") {
+		t.Fatalf("缺少宽限期届满中止日志: %s", joined2)
+	}
+	if !strings.Contains(joined2, "云端租约连接已恢复") {
+		t.Fatalf("缺少租约恢复日志: %s", joined2)
 	}
 }

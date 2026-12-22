@@ -155,13 +155,22 @@ type deadlineConn struct {
 	lastWriteDeadline atomic.Int64
 }
 
+// deadlineRefreshStep 计算连接超时续期节流步长（生产 90s/30s 场景固定 500ms 减少系统调用，短超时测试自动按 1/4 缩放）
+func deadlineRefreshStep(timeout time.Duration) int64 {
+	step := 500 * time.Millisecond
+	if quarter := timeout / 4; quarter > 0 && quarter < step {
+		step = quarter
+	}
+	return int64(step)
+}
+
 func (c *deadlineConn) refreshReadDeadline() {
 	if c.readTimeout <= 0 {
 		return
 	}
 	nowNs := time.Now().UnixNano()
 	prev := c.lastReadDeadline.Load()
-	if nowNs-prev >= int64(500*time.Millisecond) && c.lastReadDeadline.CompareAndSwap(prev, nowNs) {
+	if nowNs-prev >= deadlineRefreshStep(c.readTimeout) && c.lastReadDeadline.CompareAndSwap(prev, nowNs) {
 		_ = c.Conn.SetReadDeadline(time.Unix(0, nowNs).Add(c.readTimeout))
 	}
 }
@@ -172,7 +181,7 @@ func (c *deadlineConn) refreshWriteDeadline() {
 	}
 	nowNs := time.Now().UnixNano()
 	prev := c.lastWriteDeadline.Load()
-	if nowNs-prev >= int64(500*time.Millisecond) && c.lastWriteDeadline.CompareAndSwap(prev, nowNs) {
+	if nowNs-prev >= deadlineRefreshStep(c.writeTimeout) && c.lastWriteDeadline.CompareAndSwap(prev, nowNs) {
 		_ = c.Conn.SetWriteDeadline(time.Unix(0, nowNs).Add(c.writeTimeout))
 	}
 }
@@ -187,10 +196,14 @@ func (c *deadlineConn) Read(b []byte) (int, error) {
 }
 
 func (c *deadlineConn) Write(b []byte) (int, error) {
+	// HTTP/1.1 Keep-Alive 复用连接在持续上传大分片期间，readLoop 处于阻塞等待响应态；
+	// 活跃写入时同步续期读超时，避免复用连接误触发读超时打断正在上传的分片。
 	c.refreshWriteDeadline()
+	c.refreshReadDeadline()
 	n, err := c.Conn.Write(b)
 	if err == nil && n > 0 {
 		c.refreshWriteDeadline()
+		c.refreshReadDeadline()
 	}
 	return n, err
 }
@@ -386,7 +399,7 @@ func sharedUploadTransport() *http.Transport {
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			ResponseHeaderTimeout: 45 * time.Second,
+			ResponseHeaderTimeout: OSSReadWriteTimeout,
 			WriteBufferSize:       128 * 1024,
 			ReadBufferSize:        32 * 1024,
 			DisableCompression:    true,
@@ -404,7 +417,7 @@ type OSSClientOptions struct {
 	AccessKeySecret string        // SK
 	SecurityToken   string        // 可选 STS 安全令牌
 	NetWaitMinutes  float64       // 断网等待恢复分钟预算（0 表示不等待）
-	StallTimeout    time.Duration // 无字节进展超时（<=0 使用默认 180s）
+	StallTimeout    time.Duration // 无字节进展超时（<=0 使用默认 60s）
 	UsePathStyle    bool          // 测试自定义 mock 端点时可启用路径风格
 	HTTPClient      *http.Client  // 可选自定义 HTTP 客户端（供测试注入）
 	NetWaitCallback func(ev string, waited float64, errText string)
@@ -503,7 +516,7 @@ func NewOSSTransferClient(opts OSSClientOptions) (*OSSTransferClient, error) {
 	return &OSSTransferClient{
 		opts:      opts,
 		endpoint:  ep,
-		client:    oss.NewClient(buildCfg(4, SocketReadTimeout, mainHTTP)),
+		client:    oss.NewClient(buildCfg(4, OSSReadWriteTimeout, mainHTTP)),
 		probeHTTP: probeHTTP,
 	}, nil
 }

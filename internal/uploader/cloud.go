@@ -120,11 +120,15 @@ type CloudClient struct {
 	metaDefaults      json.RawMessage
 	online            bool
 	locked            bool
+	hardLocked        bool
+	leaseGraceExpired bool
 	lockReason        string
 	connectionWarning string
 	syncError         string
 	updateRequired    bool
 	leaseMs           int64
+	leaseGrace        time.Duration
+	leaseExpiredAt    time.Time
 	lastVerified      time.Time
 	bootstrappedAt    time.Time
 	sessionEpoch      uint64
@@ -144,6 +148,7 @@ type CloudClient struct {
 	inventorySyncing  bool
 	inventorySigs     map[string]string
 	progressReports   map[string]progressThrottleEntry
+	progressInterval  time.Duration
 	progressSem       chan struct{}
 }
 
@@ -200,10 +205,13 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		onVersionFollow:   opts.OnVersionFollow,
 		tasksVersion:      1,
 		locked:            true,
+		hardLocked:        true,
 		lockReason:        "正在连接云端…",
 		leaseMs:           25000,
+		leaseGrace:        LeaseNetworkGrace,
 		inventorySigs:     make(map[string]string),
 		progressReports:   make(map[string]progressThrottleEntry),
+		progressInterval:  ProgressReportInterval,
 		progressSem:       make(chan struct{}, 4),
 		local: CloudLocalState{
 			Uploads:            make(map[string]UploadTaskState),
@@ -751,6 +759,10 @@ func (c *CloudClient) SetAPIURL(raw string) error {
 	c.policy = nil
 	c.online = false
 	c.locked = true
+	c.hardLocked = true
+	c.leaseGraceExpired = false
+	c.leaseExpiredAt = time.Time{}
+	c.progressReports = make(map[string]progressThrottleEntry)
 	if norm == "" {
 		c.lockReason = "尚未配置云端服务地址。"
 	} else {
@@ -795,6 +807,8 @@ func (c *CloudClient) Snapshot() CloudStateSnapshot {
 		Online:            c.online,
 		LoggedIn:          c.device != nil && c.device.Token != "",
 		Locked:            c.locked,
+		HardLocked:        c.hardLocked,
+		LeaseGraceExpired: c.leaseGraceExpired,
 		LockReason:        c.lockReason,
 		ConnectionWarning: c.connectionWarning,
 		SyncError:         c.syncError,
@@ -829,18 +843,69 @@ func (c *CloudClient) TasksAndDefaults() ([]CloudTask, []CloudItem, json.RawMess
 	return tasks, items, defs
 }
 
-// CheckLease 检查当前租约是否仍在有效期内；若已过期则锁定客户端
+// LeaseGrace 返回当前生效的租约网络抖动宽限时长（默认 120s）
+func (c *CloudClient) LeaseGrace() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.leaseGrace <= 0 {
+		return LeaseNetworkGrace
+	}
+	return c.leaseGrace
+}
+
+// CheckLease 检查当前租约是否仍在有效期内；
+// 仅网络超时导致租约过期时先进入软锁定并开启 120s 宽限期（阻止新包调度但不误杀在途 OSS 传输），
+// 超过宽限期仍未恢复则自动升级为硬锁定以安全中止在途任务并保留断点。
 func (c *CloudClient) CheckLease() {
 	c.mu.Lock()
-	if c.signedOut || c.loggingOut || c.device == nil || c.locked {
+	if c.signedOut || c.loggingOut || c.device == nil {
+		c.mu.Unlock()
+		return
+	}
+	if c.locked && c.hardLocked {
 		c.mu.Unlock()
 		return
 	}
 	valid := !c.lastVerified.IsZero() && time.Since(c.lastVerified) < time.Duration(c.leaseMs)*time.Millisecond
-	if !valid {
+	if valid {
+		c.mu.Unlock()
+		return
+	}
+	// 尚未完成首次云端策略校验的会话直接硬锁定，不进入在途传输软锁宽限期
+	if c.lastVerified.IsZero() {
 		c.locked = true
+		c.hardLocked = true
+		c.leaseGraceExpired = false
 		c.online = false
+		c.leaseExpiredAt = time.Time{}
+		if c.lockReason == "" {
+			c.lockReason = "与云端的连接尚未校验完成，正在自动重新连接。"
+		}
+		c.mu.Unlock()
+		c.emitChange()
+		return
+	}
+	now := time.Now()
+	if !c.locked {
+		c.locked = true
+		c.hardLocked = false
+		c.leaseGraceExpired = false
+		c.online = false
+		c.leaseExpiredAt = now
 		c.lockReason = "云端连接校验已过期，正在自动重新连接。本地数据和传输断点均已保留。"
+		c.mu.Unlock()
+		c.emitChange()
+		return
+	}
+	grace := c.leaseGrace
+	if grace <= 0 {
+		grace = LeaseNetworkGrace
+	}
+	if !c.leaseExpiredAt.IsZero() && now.Sub(c.leaseExpiredAt) >= grace {
+		c.hardLocked = true
+		c.leaseGraceExpired = true
+		c.online = false
+		c.lockReason = "云端连接校验持续超时已超过宽限期，已暂停在途传输并保留断点，正在自动重新连接。"
 		c.mu.Unlock()
 		c.emitChange()
 		return
@@ -848,7 +913,7 @@ func (c *CloudClient) CheckLease() {
 	c.mu.Unlock()
 }
 
-// AssertAllowed 验证当前账号与云端租约是否处于允许执行操作的状态
+// AssertAllowed 验证当前账号与云端租约是否处于允许发起新操作的状态（软/硬锁定均阻止）
 func (c *CloudClient) AssertAllowed() error {
 	c.CheckLease()
 	c.mu.Lock()
@@ -861,6 +926,27 @@ func (c *CloudClient) AssertAllowed() error {
 			return errors.New(c.lockReason)
 		}
 		return fmt.Errorf("云端连接暂不可用，请稍后重试")
+	}
+	return nil
+}
+
+// AssertTransferAllowed 验证已授权的在途 OSS 传输是否允许继续：
+// 硬锁定（401/426/设备停用/登出或宽限期届满）立即拒绝，仅网络抖动引起的软租约过期在宽限期内放行。
+func (c *CloudClient) AssertTransferAllowed() error {
+	c.CheckLease()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signedOut || c.loggingOut {
+		return fmt.Errorf("账号已退出登录，传输已暂停")
+	}
+	if c.device == nil || c.device.Token == "" {
+		return fmt.Errorf("请先登录 MCAP Inspector 云端账号")
+	}
+	if c.locked && c.hardLocked {
+		if c.lockReason != "" {
+			return errors.New(c.lockReason)
+		}
+		return fmt.Errorf("云端已强制锁定，传输已暂停")
 	}
 	return nil
 }
@@ -1128,6 +1214,8 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 		c.connectionWarning = "云端请求暂时中断，已保留本地数据、传输断点和队列，将自动重试。"
 		if c.lastVerified.IsZero() && !c.updateRequired {
 			c.locked = true
+			c.hardLocked = true
+			c.leaseGraceExpired = false
 			c.online = false
 			c.lockReason = "与云端的连接已中断，请恢复网络。所有本地数据和传输断点均已保留。"
 		}
@@ -1168,6 +1256,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 		if resp.StatusCode == http.StatusUnauthorized && authenticated {
 			c.authorityEpoch++
 			c.locked = true
+			c.hardLocked = true
+			c.leaseGraceExpired = false
+			c.leaseExpiredAt = time.Time{}
 			c.online = true
 			c.lockReason = "设备账号验证失败，请重新登录或联系管理员恢复设备凭据。"
 		}
@@ -1175,6 +1266,9 @@ func (c *CloudClient) doJSON(ctx context.Context, method, route string, reqBody 
 			c.authorityEpoch++
 			c.updateRequired = true
 			c.locked = true
+			c.hardLocked = true
+			c.leaseGraceExpired = false
+			c.leaseExpiredAt = time.Time{}
 			c.online = true
 			c.lockReason = "当前版本已停用，请升级或配置兼容客户端版本。"
 		}
@@ -1257,9 +1351,12 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 		c.mu.Lock()
 		if epoch == c.sessionEpoch && c.bootstrappedAt.IsZero() && !c.updateRequired && authority == c.authorityEpoch {
 			c.locked = true
+			c.hardLocked = true
+			c.leaseGraceExpired = false
 			c.lockReason = policyErr.Error()
 		}
 		c.mu.Unlock()
+		c.CheckLease()
 		c.emitChange()
 		return policyErr
 	}
@@ -1269,6 +1366,7 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 		reqVer = policy.MinimumVersion
 	}
 	if reqVer == "" {
+		c.CheckLease()
 		return fmt.Errorf("云端策略响应无效，将自动重试。")
 	}
 	latestVer := policy.LatestVersion
@@ -1315,6 +1413,9 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	if policy.Locked || outdated {
 		c.updateRequired = outdated || policy.Reason == "UPDATE_REQUIRED"
 		c.locked = true
+		c.hardLocked = true
+		c.leaseGraceExpired = false
+		c.leaseExpiredAt = time.Time{}
 		if c.updateRequired {
 			c.lockReason = fmt.Sprintf("当前版本(%s)低于云端要求(%s)，请更新客户端版本。", ver, latestVer)
 		} else {
@@ -1338,9 +1439,13 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	}
 	c.leaseMs = int64(leaseSec * 1000)
 	c.lastVerified = time.Now()
+	c.leaseExpiredAt = time.Time{}
+	c.leaseGraceExpired = false
 	c.connectionWarning = ""
 	if c.device == nil {
 		c.locked = true
+		c.hardLocked = true
+		c.leaseGraceExpired = false
 		c.lockReason = "请登录或注册质检账号后继续。"
 		c.mu.Unlock()
 		if onFollow != nil {
@@ -1372,6 +1477,9 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	c.mu.Lock()
 	if epoch == c.sessionEpoch && authority == c.authorityEpoch && !c.signedOut && !c.loggingOut {
 		c.locked = false
+		c.hardLocked = false
+		c.leaseGraceExpired = false
+		c.leaseExpiredAt = time.Time{}
 		c.lockReason = ""
 	}
 	c.mu.Unlock()
@@ -1503,8 +1611,11 @@ func (c *CloudClient) Login(ctx context.Context, req LoginRequest) error {
 	c.sessionEpoch++
 	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
+	c.leaseExpiredAt = time.Time{}
+	c.leaseGraceExpired = false
 	c.bootstrappedAt = time.Time{}
 	c.inventorySigs = make(map[string]string)
+	c.progressReports = make(map[string]progressThrottleEntry)
 	c.signedOut = false
 	c.device = &dev
 	c.local = restored
@@ -1561,8 +1672,11 @@ func (c *CloudClient) Register(ctx context.Context, req RegisterRequest) error {
 	c.sessionEpoch++
 	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
+	c.leaseExpiredAt = time.Time{}
+	c.leaseGraceExpired = false
 	c.bootstrappedAt = time.Time{}
 	c.inventorySigs = make(map[string]string)
+	c.progressReports = make(map[string]progressThrottleEntry)
 	c.signedOut = false
 	c.device = &dev
 	c.local = CloudLocalState{OwnerID: resp.User.ID}
@@ -1632,8 +1746,11 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.sessionEpoch++
 	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
+	c.leaseExpiredAt = time.Time{}
+	c.leaseGraceExpired = false
 	c.bootstrappedAt = time.Time{}
 	c.inventorySigs = make(map[string]string)
+	c.progressReports = make(map[string]progressThrottleEntry)
 	c.device = nil
 	c.tasks = nil
 	c.items = nil
@@ -1643,6 +1760,7 @@ func (c *CloudClient) Logout(ctx context.Context) error {
 	c.normalizeLocalMapsLocked()
 	c.updateSyncWarningLocked()
 	c.locked = true
+	c.hardLocked = true
 	c.online = true
 	c.lockReason = "已退出登录，请输入账号和密码。"
 	c.mu.Unlock()
@@ -1785,6 +1903,53 @@ func (c *CloudClient) SyncPackages(ctx context.Context, root string, episodes []
 	return nil
 }
 
+// doJSONSilent 以静默方式发送展示性上报请求：
+// 网络抖动或超时不写入 connectionWarning，也不触发 CheckLease 或锁定状态变更，避免干扰主传输链路。
+func (c *CloudClient) doJSONSilent(ctx context.Context, method, route string, reqBody any, authenticated bool) error {
+	c.mu.Lock()
+	baseURL := c.apiURL
+	var token string
+	if c.device != nil {
+		token = c.device.Token
+	}
+	ver := c.appVersion
+	c.mu.Unlock()
+
+	if baseURL == "" || (authenticated && token == "") {
+		return nil
+	}
+
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+route, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	req.Header.Set("X-Client-Version", ver)
+	req.Header.Set("X-Client-Platform", clientPlatformHeader())
+	req.Header.Set("X-Client-Arch", clientArchHeader())
+	if authenticated {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return nil
+}
+
 func (c *CloudClient) reportUploadProgressAsync(st UploadTaskState) {
 	normID := strings.ReplaceAll(st.ID, "\\", "/")
 	if !strings.Contains(normID, "/") || st.UploadID == "" {
@@ -1795,8 +1960,12 @@ func (c *CloudClient) reportUploadProgressAsync(st UploadTaskState) {
 		c.mu.Unlock()
 		return
 	}
+	interval := c.progressInterval
+	if interval <= 0 {
+		interval = ProgressReportInterval
+	}
 	prev, ok := c.progressReports[st.ID]
-	if ok && prev.status == st.Status && time.Since(prev.at) < 5*time.Second {
+	if ok && prev.status == st.Status && time.Since(prev.at) < interval {
 		c.mu.Unlock()
 		return
 	}
@@ -1835,6 +2004,6 @@ func (c *CloudClient) reportUploadProgressAsync(st UploadTaskState) {
 		defer func() { <-c.progressSem }()
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		_ = c.doJSON(ctx, http.MethodPost, "/api/uploads/progress", report, true, nil)
+		_ = c.doJSONSilent(ctx, http.MethodPost, "/api/uploads/progress", report, true)
 	}()
 }

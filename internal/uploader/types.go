@@ -37,12 +37,18 @@ const (
 	DefaultPartSize int64 = 8 * 1024 * 1024
 	// MultipartThreshold 触发分片上传的文件大小阈值（16 MiB）
 	MultipartThreshold int64 = 16 * 1024 * 1024
-	// SocketReadTimeout 单条 OSS 连接空闲读超时（防半开死连接久挂）
-	SocketReadTimeout = 35 * time.Second
+	// OSSReadWriteTimeout OSS SDK 客户端层与响应头读写超时（90s，对齐原版 --read-timeout 90）
+	OSSReadWriteTimeout = 90 * time.Second
+	// SocketReadTimeout 单条 OSS 连接空闲读超时（与 OSSReadWriteTimeout 保持 90s 一致，大于 IdleConnTimeout 60s 避免池内复用连接误断）
+	SocketReadTimeout = OSSReadWriteTimeout
 	// SocketWriteTimeout 单条 OSS 连接空闲写超时（防单分片写卡死拖慢整包）
 	SocketWriteTimeout = 30 * time.Second
 	// StallTimeout 单文件无真实字节进展看门狗超时（接入流式进度后可快速识别真卡死）
 	StallTimeout = 60 * time.Second
+	// ProgressReportInterval 业务云端 /api/uploads/progress 同状态静默上报节流间隔
+	ProgressReportInterval = 15 * time.Second
+	// LeaseNetworkGrace 仅因控制面网络超时触发租约过期时，允许在途 OSS 传输不断流的宽限时长
+	LeaseNetworkGrace = 120 * time.Second
 )
 
 // UploadSettings 描述上传模块的持久化设置
@@ -166,6 +172,8 @@ type CloudStateSnapshot struct {
 	Online            bool             `json:"online"`                      // 云端是否连通
 	LoggedIn          bool             `json:"loggedIn"`                    // 是否已登录
 	Locked            bool             `json:"locked"`                      // 是否处于锁定状态
+	HardLocked        bool             `json:"hardLocked,omitempty"`        // 是否为硬锁定（401/426/设备停用/登出或宽限期届满，需立即中止在途传输）
+	LeaseGraceExpired bool             `json:"leaseGraceExpired,omitempty"` // 是否因网络抖动租约软锁超出宽限期而升级为硬锁定
 	LockReason        string           `json:"lockReason"`                  // 锁定原因说明
 	ConnectionWarning string           `json:"connectionWarning,omitempty"` // 连接告警
 	SyncError         string           `json:"syncError,omitempty"`         // 质检同步异常汇总

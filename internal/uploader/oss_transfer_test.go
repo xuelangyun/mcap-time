@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type mockOSSServer struct {
@@ -322,5 +324,77 @@ func TestOSSTransferStreamingProgressRollbackAndHeadProbe(t *testing.T) {
 	probeStatus.Store(http.StatusServiceUnavailable)
 	if err := probeCli.testBucket(context.Background()); err == nil {
 		t.Fatalf("HEAD 返回 503 时应判定 OSS 端点暂不可用")
+	}
+}
+
+func TestDeadlineConnWriteExtendsReadDeadline(t *testing.T) {
+	if SocketReadTimeout != 90*time.Second || OSSReadWriteTimeout != 90*time.Second {
+		t.Fatalf("期望 SocketReadTimeout 与 OSSReadWriteTimeout 对齐 90s，实际 %v / %v", SocketReadTimeout, OSSReadWriteTimeout)
+	}
+	if StallTimeout != 60*time.Second {
+		t.Fatalf("期望 StallTimeout 为 60s，实际 %v", StallTimeout)
+	}
+
+	clientRaw, serverRaw := net.Pipe()
+	defer clientRaw.Close()
+	defer serverRaw.Close()
+
+	dc := &deadlineConn{
+		Conn:         clientRaw,
+		readTimeout:  120 * time.Millisecond,
+		writeTimeout: 120 * time.Millisecond,
+	}
+
+	// 模拟复用连接在活跃分片写入期间 readLoop 阻塞等待响应：总写入时长 240ms > readTimeout(120ms)，不应误触读超时
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 8)
+		n, err := dc.Read(buf)
+		if err != nil {
+			readDone <- err
+			return
+		}
+		if string(buf[:n]) != "OK" {
+			readDone <- fmt.Errorf("意外响应: %q", string(buf[:n]))
+			return
+		}
+		readDone <- nil
+	}()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		buf := make([]byte, 64)
+		for i := 0; i < 6; i++ {
+			if _, err := serverRaw.Read(buf); err != nil {
+				return
+			}
+		}
+		_, _ = serverRaw.Write([]byte("OK"))
+	}()
+
+	for i := 0; i < 6; i++ {
+		if _, err := dc.Write([]byte("chunk")); err != nil {
+			t.Fatalf("第 %d 次写入失败: %v", i+1, err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	<-serverDone
+	if err := <-readDone; err != nil {
+		t.Fatalf("活跃写入期间不应触发读超时，实际错误: %v", err)
+	}
+
+	// 停止写入且对端无响应时，应在 120ms 读超时后及时返回 timeout 错误
+	buf := make([]byte, 8)
+	start := time.Now()
+	_, err := dc.Read(buf)
+	if err == nil {
+		t.Fatalf("空闲读超过 readTimeout 应返回超时错误")
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("期望超时类型 net.Error，实际: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("空闲读超时耗时异常过长: %v", elapsed)
 	}
 }
