@@ -3822,6 +3822,10 @@ dialog.qc-dialog::backdrop {
   justify-content: center;
 }
 
+.qc-stage [hidden] {
+  display: none !important;
+}
+
 .qc-video,
 .qc-image {
   width: 100%;
