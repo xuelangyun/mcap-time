@@ -919,16 +919,19 @@ dialog[open] .dialog-shell {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.45rem;
-  padding: 0.34rem 0.45rem 0.34rem 0.55rem;
-  border: 1px solid #c9dbff;
-  border-radius: 6px;
-  background: var(--primary-soft);
+  gap: 0.5rem;
+  padding: 0.38rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.84rem;
 }
 
-.dir-root-detected.is-selected {
-  border-color: var(--primary);
-  background: #edf4ff;
+.dir-root-detected:hover {
+  background: var(--primary-soft);
+  border-color: #c9dbff;
+  color: var(--primary);
 }
 
 .dir-root-check {
@@ -936,68 +939,34 @@ dialog[open] .dialog-shell {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 0.48rem;
+  gap: 0.45rem;
   cursor: pointer;
-  font-size: 0.84rem;
 }
 
-.dir-root-info {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  flex-wrap: wrap;
+.dir-root-check input[type="checkbox"] {
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--primary);
 }
 
 .dir-root-path {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.dir-root-tags {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  flex-shrink: 0;
-}
-
-.dir-tag-auto,
-.dir-tag-added {
-  font-size: 0.72rem;
-  padding: 0.06rem 0.4rem;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-.dir-tag-auto {
-  background: rgba(37, 99, 235, 0.12);
-  color: var(--primary);
-  font-weight: 500;
-}
-
-.dir-tag-added {
-  background: #e5e7eb;
-  color: var(--text-muted);
 }
 
 .dir-browse-btn {
   flex: 0 0 auto;
-  padding: 0.2rem 0.48rem;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--surface);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .dir-browse-btn:hover {
-  border-color: var(--primary);
   color: var(--primary);
 }
 
