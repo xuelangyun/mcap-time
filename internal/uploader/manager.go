@@ -1971,9 +1971,10 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 
 // ManualReviewRequest 描述单条数据手动质检的请求参数
 type ManualReviewRequest struct {
-	ID        string `json:"id"`                  // 条目两级 ID（task/uuid）
-	Status    string `json:"status"`              // 质检结论：pass 或 fail
-	StartedAt string `json:"startedAt,omitempty"` // 可选：前端开始播放质检时间（ISO8601）
+	ID            string  `json:"id"`                      // 条目两级 ID（task/uuid）
+	Status        string  `json:"status"`                  // 质检结论：pass 或 fail
+	StartedAt     string  `json:"startedAt,omitempty"`     // 可选：前端开始播放质检时间（ISO8601）
+	TaskVariation *string `json:"taskVariation,omitempty"` // 可选：任务变化与采集物品说明（仅合格时写入 meta.json 的 task_variation；nil 表示保留原值）
 }
 
 // ManualReviewResult 描述手动质检完成后的响应
@@ -2006,6 +2007,14 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 	if status != "pass" && status != "fail" {
 		return ManualReviewResult{}, fmt.Errorf("无效的质检结果：%s（仅支持 pass / fail）", req.Status)
+	}
+	var taskVariationPtr *string
+	if status == "pass" && req.TaskVariation != nil {
+		normalizedVar, verr := normalizeTaskVariation(*req.TaskVariation)
+		if verr != nil {
+			return ManualReviewResult{}, verr
+		}
+		taskVariationPtr = &normalizedVar
 	}
 	if m.isReserved(id) {
 		return ManualReviewResult{}, fmt.Errorf("该条数据已在上传队列中，请先撤销上传后再修改质检结果")
@@ -2063,17 +2072,18 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	canWriteFullMeta := hasSession && (status == "fail" || (matchedTask != nil && envID != "" && opID != "" && timingPtr != nil))
 	if canWriteFullMeta {
 		bundle, serr := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
-			Store:        m.store,
-			RecoveryRoot: recRoot,
-			Row:          row,
-			Decision:     status,
-			Task:         matchedTask,
-			EnvID:        envID,
-			OperatorID:   opID,
-			User:         session.User,
-			Timing:       timingPtr,
-			Defaults:     defaults,
-			StartedAt:    req.StartedAt,
+			Store:         m.store,
+			RecoveryRoot:  recRoot,
+			Row:           row,
+			Decision:      status,
+			Task:          matchedTask,
+			EnvID:         envID,
+			OperatorID:    opID,
+			User:          session.User,
+			Timing:        timingPtr,
+			Defaults:      defaults,
+			StartedAt:     req.StartedAt,
+			TaskVariation: taskVariationPtr,
 		})
 		if serr != nil {
 			return ManualReviewResult{}, serr
@@ -2082,6 +2092,9 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	} else {
 		// 未登录或元信息不完整时仍允许先完成本地质检落盘，避免阻塞人工审片
 		_ = RestoreEpisodeStatus(row.Directory, status)
+		if status == "pass" && taskVariationPtr != nil {
+			_ = SaveEpisodeTaskVariation(m.store, recRoot, row.Directory, *taskVariationPtr)
+		}
 		if !hasSession {
 			warning = "未登录云端账号，已保存本机质检标记；登录后可继续同步与上传。"
 		} else if status == "pass" {

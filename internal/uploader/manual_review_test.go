@@ -1,8 +1,10 @@
 package uploader
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +71,140 @@ func TestUploadLibraryManualReviewAndUndo(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(epDir, ".qc_pass")); !os.IsNotExist(err) {
 		t.Fatalf("expected .qc_pass removed, err=%v", err)
+	}
+}
+
+func TestSaveManualReviewMetadataTaskVariation(t *testing.T) {
+	baseDir := t.TempDir()
+	epDir := filepath.Join(baseDir, "PRT-001", "ep_var_001")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatalf("mkdir episode: %v", err)
+	}
+	row := EpisodeRow{
+		ID:           "PRT-001/ep_var_001",
+		Task:         "PRT-001",
+		UUID:         "ep_var_001",
+		Directory:    epDir,
+		RelativeFile: "PRT-001/ep_var_001/FIN.mcap",
+	}
+	task := &CloudTask{
+		ID:          "PRT-001",
+		TaskName:    "抓取杯子",
+		SceneName:   "客厅",
+		Instruction: "拿起杯子放到托盘",
+	}
+	timing := &RecordingTiming{
+		StartTimeNs:     "1700000000000000000",
+		EndTimeNs:       "1700000010000000000",
+		StartTimeUnix:   "1700000000",
+		EndTimeUnix:     "1700000010",
+		DurationSeconds: 10,
+		Source:          "mcap",
+	}
+	user := CloudUser{Username: "qc_tester", Supplier: "wxtq"}
+
+	readVariation := func() string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(epDir, "meta.json"))
+		if err != nil {
+			t.Fatalf("read meta.json: %v", err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal meta.json: %v", err)
+		}
+		v, _ := obj["task_variation"].(string)
+		return v
+	}
+
+	// 1. 合格时写入变化说明（自动去除首尾空白）
+	v1 := "  将蓝色马克杯替换为透明玻璃杯  "
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:           row,
+		Decision:      "pass",
+		Task:          task,
+		EnvID:         "site_01",
+		OperatorID:    "op01",
+		User:          user,
+		Timing:        timing,
+		TaskVariation: &v1,
+	}); err != nil {
+		t.Fatalf("save with taskVariation: %v", err)
+	}
+	if got := readVariation(); got != "将蓝色马克杯替换为透明玻璃杯" {
+		t.Fatalf("expected trimmed variation, got %q", got)
+	}
+
+	// 2. 未传 TaskVariation (nil) 时保留已有 task_variation
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:        row,
+		Decision:   "pass",
+		Task:       task,
+		EnvID:      "site_01",
+		OperatorID: "op01",
+		User:       user,
+		Timing:     timing,
+	}); err != nil {
+		t.Fatalf("save preserving taskVariation: %v", err)
+	}
+	if got := readVariation(); got != "将蓝色马克杯替换为透明玻璃杯" {
+		t.Fatalf("expected preserved variation, got %q", got)
+	}
+
+	// 3. 显式传入空字符串时清空 task_variation
+	empty := ""
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:           row,
+		Decision:      "pass",
+		Task:          task,
+		EnvID:         "site_01",
+		OperatorID:    "op01",
+		User:          user,
+		Timing:        timing,
+		TaskVariation: &empty,
+	}); err != nil {
+		t.Fatalf("save clearing taskVariation: %v", err)
+	}
+	if got := readVariation(); got != "" {
+		t.Fatalf("expected empty variation, got %q", got)
+	}
+
+	// 4. 超过 2048 字符时拒绝写入
+	tooLong := strings.Repeat("变", 2049)
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:           row,
+		Decision:      "pass",
+		Task:          task,
+		EnvID:         "site_01",
+		OperatorID:    "op01",
+		User:          user,
+		Timing:        timing,
+		TaskVariation: &tooLong,
+	}); err == nil {
+		t.Fatalf("expected error for >2048 rune variation, got nil")
+	}
+
+	// 5. 离线兜底写入与清空 task_variation（无 meta.json 时传空不凭空建文件）
+	emptyEpDir := filepath.Join(baseDir, "PRT-001", "ep_var_empty")
+	if err := os.MkdirAll(emptyEpDir, 0o755); err != nil {
+		t.Fatalf("mkdir empty episode: %v", err)
+	}
+	if err := SaveEpisodeTaskVariation(nil, "", emptyEpDir, ""); err != nil {
+		t.Fatalf("SaveEpisodeTaskVariation empty noop: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyEpDir, "meta.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no meta.json created for empty offline variation, err=%v", err)
+	}
+	if err := SaveEpisodeTaskVariation(nil, "", epDir, "离线新增物品说明"); err != nil {
+		t.Fatalf("SaveEpisodeTaskVariation: %v", err)
+	}
+	if got := readVariation(); got != "离线新增物品说明" {
+		t.Fatalf("expected offline variation, got %q", got)
+	}
+	if err := SaveEpisodeTaskVariation(nil, "", epDir, ""); err != nil {
+		t.Fatalf("SaveEpisodeTaskVariation clear: %v", err)
+	}
+	if got := readVariation(); got != "" {
+		t.Fatalf("expected cleared offline variation, got %q", got)
 	}
 }

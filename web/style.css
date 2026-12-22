@@ -3727,6 +3727,110 @@ dialog.qc-dialog::backdrop {
   line-height: 1.4;
 }
 
+.qc-variation-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.36rem 0.9rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.qc-variation-bar[hidden],
+.qc-variation-clear[hidden],
+.qc-variation-chips[hidden] {
+  display: none;
+}
+
+.qc-variation-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.qc-variation-bar.has-value {
+  background: var(--primary-soft, rgba(37, 99, 235, 0.06));
+}
+
+.qc-variation-label {
+  flex: 0 0 auto;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.qc-variation-bar.has-value .qc-variation-label {
+  color: var(--primary);
+}
+
+.qc-variation-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 0.28rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.qc-variation-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft, rgba(37, 99, 235, 0.14));
+}
+
+.qc-variation-bar.has-value .qc-variation-input {
+  border-color: var(--primary);
+}
+
+.qc-variation-pin {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.qc-variation-pin input {
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.qc-variation-clear {
+  flex: 0 0 auto;
+}
+
+.qc-variation-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.qc-variation-chip {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.73rem;
+  padding: 0.12rem 0.48rem;
+}
+
+#uploadQcVariationToggleBtn.is-armed {
+  border-color: var(--primary);
+  background: var(--primary-soft, rgba(37, 99, 235, 0.12));
+  color: var(--primary);
+  font-weight: 600;
+}
+
 .qc-banner {
   margin: 0.45rem 0.9rem 0;
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -837,19 +838,62 @@ func RestoreEpisodeStatus(directory, status string) error {
 	return WriteEpisodeStatus(directory, status)
 }
 
+const maxTaskVariationLength = 2048
+
+func normalizeTaskVariation(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(v) > maxTaskVariationLength {
+		return "", fmt.Errorf("任务变化与采集物品说明不能超过 %d 个字符。", maxTaskVariationLength)
+	}
+	return v, nil
+}
+
+// SaveEpisodeTaskVariation 在未登录或元信息不完整时，仅把合格时填写的 task_variation 写入本机 meta.json，避免离线质检丢失说明
+func SaveEpisodeTaskVariation(store *statsdb.Store, recoveryRoot, directory, taskVariation string) error {
+	variation, err := normalizeTaskVariation(taskVariation)
+	if err != nil {
+		return err
+	}
+	return exclusiveEpisodeMeta(directory, func() error {
+		if err := restoreMetadataJournal(store, recoveryRoot, directory); err != nil {
+			return err
+		}
+		metaPath := filepath.Join(directory, metaJSONFile)
+		prevMetaRaw, err := readJSONObjectBytes(metaPath)
+		if err != nil {
+			return err
+		}
+		if variation == "" && len(prevMetaRaw) == 0 {
+			return nil
+		}
+		metaObj := make(map[string]any)
+		if len(prevMetaRaw) > 0 {
+			_ = json.Unmarshal(prevMetaRaw, &metaObj)
+		}
+		metaObj["task_variation"] = variation
+		metaBytes, err := jsonMarshalNoEscapeIndent(metaObj)
+		if err != nil {
+			return err
+		}
+		metaBytes = append(metaBytes, '\n')
+		return AtomicWriteFile(metaPath, metaBytes, 0o600)
+	})
+}
+
 // SaveManualReviewMetadataRequest 描述手动质检写入本地 meta.json 与 qc_record.json 的参数（对齐 exe metadata.cjs）
 type SaveManualReviewMetadataRequest struct {
-	Store        *statsdb.Store
-	RecoveryRoot string
-	Row          EpisodeRow
-	Decision     string           // pass 或 fail
-	Task         *CloudTask       // 可选：匹配到的云端任务（fail 时允许为 nil）
-	EnvID        string           // 可选：场景编号（fail 时允许为空）
-	OperatorID   string           // 采集员编号
-	User         CloudUser        // 当前质检员账号
-	Timing       *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
-	Defaults     json.RawMessage  // 可选：云端固定元数据默认值
-	StartedAt    string           // 可选：前端开始质检时间 ISO8601
+	Store         *statsdb.Store
+	RecoveryRoot  string
+	Row           EpisodeRow
+	Decision      string           // pass 或 fail
+	Task          *CloudTask       // 可选：匹配到的云端任务（fail 时允许为 nil）
+	EnvID         string           // 可选：场景编号（fail 时允许为空）
+	OperatorID    string           // 采集员编号
+	User          CloudUser        // 当前质检员账号
+	Timing        *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
+	Defaults      json.RawMessage  // 可选：云端固定元数据默认值
+	StartedAt     string           // 可选：前端开始质检时间 ISO8601
+	TaskVariation *string          // 可选：任务变化与采集物品说明（pass 时覆盖写入 meta.json；nil 表示保留原值）
 }
 
 // SaveManualReviewMetadata 在手动质检流程中备份并原子写入 meta.json 与 qc_record.json
@@ -925,7 +969,13 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			metaObj["end_time_unix"] = req.Timing.EndTimeUnix
 			metaObj["collection_duration_seconds"] = req.Timing.DurationSeconds
 		}
-		if _, exists := metaObj["task_variation"]; !exists {
+		if req.Decision == "pass" && req.TaskVariation != nil {
+			variation, verr := normalizeTaskVariation(*req.TaskVariation)
+			if verr != nil {
+				return verr
+			}
+			metaObj["task_variation"] = variation
+		} else if _, exists := metaObj["task_variation"]; !exists {
 			metaObj["task_variation"] = ""
 		}
 		if lbl != "" {

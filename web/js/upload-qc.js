@@ -21,6 +21,66 @@ import {
 } from "./qc/queue.js";
 import { createSlotPlayerController } from "./qc/slot-player.js";
 
+const STORAGE_VARIATION_MEMORY_KEY = "mcap_time_qc_variation_memory_v1";
+const MAX_VARIATION_HISTORY = 100;
+const MAX_VARIATION_TASKS = 200;
+const MAX_VARIATION_LENGTH = 2048;
+const MAX_VARIATION_CHIPS = 5;
+
+function normalizeVariationKey(text) {
+  const s = String(text ?? "").trim();
+  return (typeof s.normalize === "function" ? s.normalize("NFKC") : s).toLowerCase();
+}
+
+function readVariationMemory() {
+  try {
+    const raw = localStorage.getItem(STORAGE_VARIATION_MEMORY_KEY);
+    if (!raw) return { variations: [], lastByTask: {} };
+    const parsed = JSON.parse(raw);
+    const variations = Array.isArray(parsed?.variations)
+      ? parsed.variations.map((v) => String(v ?? "").trim()).filter(Boolean)
+      : [];
+    const lastByTask = {};
+    if (parsed?.lastByTask && typeof parsed.lastByTask === "object") {
+      for (const [k, v] of Object.entries(parsed.lastByTask)) {
+        const val = String(v ?? "").trim();
+        if (k && val) lastByTask[k] = val;
+      }
+    }
+    return { variations, lastByTask };
+  } catch (_) {
+    return { variations: [], lastByTask: {} };
+  }
+}
+
+function writeVariationMemory(mem) {
+  try {
+    localStorage.setItem(STORAGE_VARIATION_MEMORY_KEY, JSON.stringify(mem));
+  } catch (_) {
+    // 忽略隐私模式或配额限制
+  }
+}
+
+function getVariationHistory(mem, taskKey = "") {
+  const seen = new Set();
+  const out = [];
+  const push = (raw) => {
+    const val = String(raw ?? "").trim();
+    if (!val) return;
+    const key = normalizeVariationKey(val);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(val);
+  };
+  if (taskKey && mem?.lastByTask?.[taskKey]) {
+    push(mem.lastByTask[taskKey]);
+  }
+  for (const v of mem?.variations || []) {
+    push(v);
+  }
+  return out;
+}
+
 export function createUploadQCController({
   el,
   apiJSON,
@@ -58,6 +118,134 @@ export function createUploadQCController({
   let cloudTaskHints = { loggedIn: false, tasksCount: 0, byTaskDir: {} };
   let selectedStandardTaskDir = "";
   let taskHintsLoaded = false;
+  let variationMemory = readVariationMemory();
+  let lastVariationTaskKey = "";
+  let lastVariationTaskDir = "";
+  let variationOpen = false;
+  let variationPinned = false;
+
+  function resetVariationState({ keepOpen = false } = {}) {
+    if (el.uploadQcVariationInput) {
+      el.uploadQcVariationInput.value = "";
+    }
+    variationPinned = false;
+    if (el.uploadQcVariationPin) {
+      el.uploadQcVariationPin.checked = false;
+    }
+    variationOpen = Boolean(keepOpen);
+    syncVariationUI(lastVariationTaskKey);
+  }
+
+  function openVariationBar({ focus = true } = {}) {
+    variationOpen = true;
+    syncVariationUI(lastVariationTaskKey);
+    if (focus && el.uploadQcVariationInput) {
+      el.uploadQcVariationInput.focus();
+      el.uploadQcVariationInput.select();
+    }
+  }
+
+  function toggleVariationBar() {
+    const val = String(el.uploadQcVariationInput?.value || "").trim();
+    if (!variationOpen) {
+      openVariationBar({ focus: true });
+      return;
+    }
+    if (val.length === 0) {
+      variationOpen = false;
+      el.uploadQcVariationInput?.blur();
+      syncVariationUI(lastVariationTaskKey);
+      return;
+    }
+    el.uploadQcVariationInput?.focus();
+    el.uploadQcVariationInput?.select();
+  }
+
+  function syncVariationUI(taskKey = lastVariationTaskKey) {
+    lastVariationTaskKey = taskKey || "";
+    const val = String(el.uploadQcVariationInput?.value || "").trim();
+    const hasVal = val.length > 0;
+    const shouldShow = variationOpen || hasVal;
+    if (el.uploadQcVariationBar) {
+      el.uploadQcVariationBar.hidden = !shouldShow;
+      el.uploadQcVariationBar.classList.toggle("has-value", hasVal);
+    }
+    if (el.uploadQcVariationToggleBtn) {
+      el.uploadQcVariationToggleBtn.classList.toggle("is-armed", hasVal);
+      el.uploadQcVariationToggleBtn.setAttribute("aria-expanded", String(shouldShow));
+      el.uploadQcVariationToggleBtn.textContent = hasVal
+        ? (variationPinned ? "变化说明（沿用）" : "变化说明（已填）")
+        : "变化说明";
+    }
+    if (el.uploadQcVariationClearBtn) {
+      el.uploadQcVariationClearBtn.hidden = !hasVal;
+    }
+    if (el.uploadQcVariationPin) {
+      el.uploadQcVariationPin.checked = variationPinned;
+    }
+    const history = getVariationHistory(variationMemory, lastVariationTaskKey);
+    if (el.uploadQcVariationHistory) {
+      const frag = document.createDocumentFragment();
+      for (const item of history) {
+        const opt = document.createElement("option");
+        opt.value = item;
+        frag.appendChild(opt);
+      }
+      el.uploadQcVariationHistory.replaceChildren(frag);
+    }
+    if (el.uploadQcVariationChips) {
+      const quickItems = history.slice(0, MAX_VARIATION_CHIPS);
+      if (quickItems.length > 0) {
+        const frag = document.createDocumentFragment();
+        for (const item of quickItems) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `chip-btn qc-variation-chip${item === val ? " is-active" : ""}`;
+          btn.dataset.qcVariationPreset = item;
+          btn.textContent = item;
+          btn.title = item;
+          frag.appendChild(btn);
+        }
+        el.uploadQcVariationChips.replaceChildren(frag);
+        el.uploadQcVariationChips.hidden = false;
+      } else {
+        el.uploadQcVariationChips.hidden = true;
+        el.uploadQcVariationChips.replaceChildren();
+      }
+    }
+  }
+
+  function rememberVariation(taskKey, rawText) {
+    const val = String(rawText ?? "").trim();
+    if (!val) return;
+    const seen = new Set();
+    const nextVariations = [];
+    const push = (v) => {
+      const s = String(v ?? "").trim();
+      if (!s) return;
+      const k = normalizeVariationKey(s);
+      if (seen.has(k)) return;
+      seen.add(k);
+      nextVariations.push(s);
+    };
+    push(val);
+    for (const prev of variationMemory.variations || []) {
+      push(prev);
+      if (nextVariations.length >= MAX_VARIATION_HISTORY) break;
+    }
+    const nextLastByTask = { ...(variationMemory.lastByTask || {}) };
+    if (taskKey) {
+      delete nextLastByTask[taskKey];
+      nextLastByTask[taskKey] = val;
+      const keys = Object.keys(nextLastByTask);
+      while (keys.length > MAX_VARIATION_TASKS) {
+        delete nextLastByTask[keys.shift()];
+      }
+    }
+    variationMemory = { variations: nextVariations, lastByTask: nextLastByTask };
+    writeVariationMemory(variationMemory);
+    syncVariationUI(lastVariationTaskKey);
+  }
 
   async function fetchCloudTaskHints() {
     try {
@@ -106,6 +294,8 @@ export function createUploadQCController({
 
     if (dirs.length === 0) {
       el.uploadQcTaskStandard.hidden = true;
+      lastVariationTaskDir = "";
+      syncVariationUI("");
       return;
     }
 
@@ -198,6 +388,13 @@ export function createUploadQCController({
       }
     }
     el.uploadQcTaskStandard.hidden = false;
+    const switchedTaskDir = Boolean(lastVariationTaskDir && activeDir && lastVariationTaskDir !== activeDir);
+    lastVariationTaskDir = activeDir;
+    if (switchedTaskDir && String(el.uploadQcVariationInput?.value || "").trim()) {
+      resetVariationState({ keepOpen: false });
+      showNotice(`已切换任务（${std?.id || activeDir}），已自动清空上一任务的变化说明`);
+    }
+    syncVariationUI(std?.id || activeDir);
   }
 
   function clearSyncWait() {
@@ -606,19 +803,27 @@ export function createUploadQCController({
     updateToolbarUI();
   }
 
-  async function handleSlotAction(slotIndex, action) {
+  async function handleSlotAction(slotIndex, action, { skipAutoClear = false } = {}) {
     const slot = slots[slotIndex];
-    if (!slot || slot.busy || undoing || !slot.episode || slot.decision) return;
+    if (!slot || slot.busy || undoing || !slot.episode || slot.decision) return false;
     const ep = slot.episode;
     showError("");
 
     if (action === "skip") {
       skippedIds.add(ep.id);
       markSlotDecided(slot, "skip");
-      return;
+      return true;
     }
 
-    if (action !== "pass" && action !== "fail") return;
+    if (action !== "pass" && action !== "fail") return false;
+    let taskVariation;
+    if (action === "pass") {
+      taskVariation = String(el.uploadQcVariationInput?.value || "").trim();
+      if (Array.from(taskVariation).length > MAX_VARIATION_LENGTH) {
+        showError(`任务变化与采集物品说明不能超过 ${MAX_VARIATION_LENGTH} 个字符。`);
+        return false;
+      }
+    }
     const myEpoch = sessionEpoch;
     slot.busy = true;
     slotPlayer.setSlotButtonsDisabled(slot, true);
@@ -632,11 +837,15 @@ export function createUploadQCController({
     }
 
     try {
-      const res = await apiJSON("/api/upload/review", "POST", {
+      const payload = {
         id: ep.id,
         status: action,
         startedAt: slot.startedAt || undefined
-      });
+      };
+      if (action === "pass") {
+        payload.taskVariation = taskVariation;
+      }
+      const res = await apiJSON("/api/upload/review", "POST", payload);
       if (res.patch) {
         onPatchUpdated?.(res.patch);
       } else if (res.state) {
@@ -647,6 +856,14 @@ export function createUploadQCController({
       }
       if (action === "pass") {
         sessionStats.pass++;
+        if (taskVariation) {
+          const epDir = String(ep.task || extractTaskName(ep) || "").trim();
+          const epTaskKey = cloudTaskHints.byTaskDir?.[epDir]?.id || epDir;
+          rememberVariation(epTaskKey, taskVariation);
+          if (!skipAutoClear && !variationPinned) {
+            resetVariationState({ keepOpen: false });
+          }
+        }
       } else {
         sessionStats.fail++;
       }
@@ -660,19 +877,21 @@ export function createUploadQCController({
       if (!slots.includes(slot)) {
         activeIds.delete(ep.id);
         updateToolbarUI();
-        return;
+        return true;
       }
 
-      markSlotDecided(slot, action, res.warning || "");
+      const detailNote = res.warning || (action === "pass" && taskVariation ? `变化说明：${taskVariation}` : "");
+      markSlotDecided(slot, action, detailNote);
+      return true;
     } catch (err) {
       if (myEpoch !== sessionEpoch || !el.uploadQcDialog?.open) {
-        return;
+        return false;
       }
       if (!slots.includes(slot)) {
         activeIds.delete(ep.id);
         queue.unshift(ep.id);
         updateToolbarUI();
-        return;
+        return false;
       }
       slot.busy = false;
       slotPlayer.setSlotButtonsDisabled(slot, false);
@@ -682,6 +901,7 @@ export function createUploadQCController({
       if (willMoveDir) {
         void slotPlayer.loadEpisodeIntoSlot(slot, ep, activeIds);
       }
+      return false;
     }
   }
 
@@ -744,10 +964,17 @@ export function createUploadQCController({
     }
     const targets = slots.filter((s) => s.episode && !s.decision && !s.busy && s.mediaReady);
     if (targets.length === 0) return;
+    const hadVariation = Boolean(String(el.uploadQcVariationInput?.value || "").trim());
     batchPassing = true;
     updateToolbarUI();
     try {
-      await Promise.allSettled(targets.map((s) => handleSlotAction(s.index, "pass")));
+      const results = await Promise.allSettled(
+        targets.map((s) => handleSlotAction(s.index, "pass", { skipAutoClear: true }))
+      );
+      const anySucceeded = results.some((r) => r.status === "fulfilled" && r.value === true);
+      if (hadVariation && anySucceeded && !variationPinned) {
+        resetVariationState({ keepOpen: false });
+      }
     } finally {
       batchPassing = false;
       updateToolbarUI();
@@ -870,6 +1097,10 @@ export function createUploadQCController({
       void handlePassRemaining();
     });
 
+    el.uploadQcVariationToggleBtn?.addEventListener("click", () => {
+      toggleVariationBar();
+    });
+
     el.uploadQcTogglePlayBtn?.addEventListener("click", () => {
       toggleAllPlayPause();
     });
@@ -887,6 +1118,46 @@ export function createUploadQCController({
       if (!btn) return;
       selectedStandardTaskDir = btn.dataset.qcStandardTask || "";
       renderTaskStandard();
+    });
+
+    el.uploadQcVariationInput?.addEventListener("input", () => {
+      syncVariationUI(lastVariationTaskKey);
+    });
+
+    el.uploadQcVariationInput?.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        el.uploadQcVariationInput.blur();
+        return;
+      }
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        el.uploadQcVariationInput.blur();
+        if (!String(el.uploadQcVariationInput.value || "").trim()) {
+          variationOpen = false;
+          syncVariationUI(lastVariationTaskKey);
+        }
+      }
+    });
+
+    el.uploadQcVariationPin?.addEventListener("change", () => {
+      variationPinned = Boolean(el.uploadQcVariationPin.checked);
+      syncVariationUI(lastVariationTaskKey);
+    });
+
+    el.uploadQcVariationClearBtn?.addEventListener("click", () => {
+      resetVariationState({ keepOpen: false });
+      el.uploadQcVariationInput?.blur();
+    });
+
+    el.uploadQcVariationChips?.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-qc-variation-preset]");
+      if (!btn || !el.uploadQcVariationInput) return;
+      el.uploadQcVariationInput.value = btn.dataset.qcVariationPreset || "";
+      el.uploadQcVariationInput.blur();
+      syncVariationUI(lastVariationTaskKey);
     });
 
     el.uploadQcGrid?.addEventListener("click", (evt) => {
@@ -969,6 +1240,11 @@ export function createUploadQCController({
         void handleUndo();
         return;
       }
+      if (evt.key === "v" || evt.key === "V") {
+        evt.preventDefault();
+        toggleVariationBar();
+        return;
+      }
       const digitMatch = /^Digit([1-4])$/.exec(evt.code || "");
       if (digitMatch) {
         const idx = Number(digitMatch[1]) - 1;
@@ -1014,6 +1290,8 @@ export function createUploadQCController({
       el.uploadQcDialog.showModal();
     }
     selectedStandardTaskDir = "";
+    lastVariationTaskDir = "";
+    resetVariationState({ keepOpen: false });
     rebuildGridAndQueue(startEpisodeId);
     void fetchCloudTaskHints();
   }
