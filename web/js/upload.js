@@ -1293,7 +1293,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   }
 
   function classifyRow(ep, task) {
-    if (ep.Status === "fail" || ep.status === "fail" || ep.status === "pending") return "other";
+    if (ep.Status === "fail" || ep.status === "fail") return "fail";
+    if (ep.status === "pending") return "pending";
     if (ep.uploaded) return "done";
     if (task && ["preparing", "uploading", "verifying", "queued"].includes(task.status)) return "active";
     if (task && ["error", "paused"].includes(task.status)) return "error";
@@ -1547,7 +1548,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const episodes = liveState.library?.episodes || [];
     const taskMap = liveTaskMap;
 
-    const counts = { all: episodes.length, todo: 0, active: 0, done: 0, error: 0, other: 0 };
+    const counts = { all: episodes.length, todo: 0, active: 0, done: 0, error: 0, pending: 0, fail: 0 };
     const filtered = [];
     for (const ep of episodes) {
       const task = taskMap.get(ep.id);
@@ -1566,7 +1567,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     setText(el.upCountActive, counts.active);
     setText(el.upCountDone, counts.done);
     setText(el.upCountErr, counts.error);
-    setText(el.upCountOther, counts.other);
+    setText(el.upCountPending, counts.pending);
+    setText(el.upCountFail, counts.fail);
     setText(el.uploadTableHeading, `数据列表（显示 ${filtered.length} / 共 ${episodes.length} 条）`);
 
     if (episodes.length === 0) {
