@@ -532,6 +532,13 @@ async function requestSafeShutdown() {
     el.shutdownDialog.close();
     el.shutdownOverlay.hidden = false;
     document.body.classList.add("is-shutdown");
+    try {
+      window.opener = null;
+      window.open("", "_self");
+      window.close();
+    } catch (_) {
+      // 浏览器拦截非脚本打开的标签页关闭时，保留已退出的遮罩提示
+    }
   } catch (err) {
     state.shutdownInProgress = false;
     el.shutdownConfirmBtn.disabled = false;
