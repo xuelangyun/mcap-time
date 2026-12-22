@@ -1,10 +1,11 @@
 /**
  * 本地目录浏览控制器。
  * 使用请求取消避免快速切换目录时旧响应覆盖新状态，并通过事件委托管理目录项；
- * 打开选择窗口时自动识别外挂磁盘 rosbagdata/data_original 目录并默认勾选。
+ * 在盘符/根入口列表内直接合并置顶外挂磁盘 rosbagdata/data_original 目录并自动勾选。
  */
 export function createDirectoryBrowser({ state, el }) {
   let activeRequest = null;
+  let currentEntries = [];
   let detectedDirs = [];
   let selectedDetectedPaths = new Set();
   let existingPathKeys = new Set();
@@ -21,69 +22,172 @@ export function createDirectoryBrowser({ state, el }) {
     return trimmed.replace(/\\+$/, "").toLowerCase();
   }
 
-  function updateConfirmButton() {
+  function updateFooterAndConfirm() {
     const count = selectedDetectedPaths.size;
     if (count > 0) {
       el.dirConfirmBtn.disabled = false;
       el.dirConfirmBtn.textContent = count > 1 ? `${baseConfirmLabel} (${count}个)` : baseConfirmLabel;
+      if (el.dirFooterHint) {
+        el.dirFooterHint.textContent = `已自动选中 ${count} 个外挂数据目录，按 Enter 或点击右侧确认`;
+      }
       return;
     }
+
     el.dirConfirmBtn.disabled = Boolean(state.dirBrowseIsRoot || !state.dirBrowseCurrent);
     el.dirConfirmBtn.textContent = baseConfirmLabel;
+
+    if (el.dirFooterHint) {
+      if (state.dirBrowseIsRoot) {
+        if (detectedDirs.length > 0) {
+          const allAdded = detectedDirs.every((d) => existingPathKeys.has(normalizePathKey(d.path)));
+          el.dirFooterHint.textContent = allAdded
+            ? "外挂数据目录已全部添加，可勾选重新选择或点击盘符浏览"
+            : "勾选外挂数据目录可直接确认，或点击盘符进入子目录";
+        } else {
+          el.dirFooterHint.textContent = "点击盘符进入子目录";
+        }
+      } else {
+        el.dirFooterHint.textContent = "点击目录名进入子目录，或点右侧选择当前目录";
+      }
+    }
   }
 
-  function renderDetectedList() {
-    if (!el.dirDetectedWrap || !el.dirDetectedList) return;
-    if (!detectedDirs.length) {
-      el.dirDetectedWrap.hidden = true;
-      el.dirDetectedList.replaceChildren();
+  function findMatchingRootEntry(detectedPath, entries) {
+    const dKey = normalizePathKey(detectedPath);
+    if (!dKey) return null;
+    for (const entry of entries) {
+      const rKey = normalizePathKey(entry.path);
+      if (!rKey) continue;
+      if (dKey === rKey || dKey.startsWith(rKey.endsWith("\\") ? rKey : `${rKey}\\`)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function renderDirectoryList(entries) {
+    currentEntries = Array.isArray(entries) ? entries : [];
+    const fragment = document.createDocumentFragment();
+
+    if (state.dirBrowseIsRoot && detectedDirs.length > 0) {
+      const matchedRootKeys = new Set();
+      // 未添加的置顶，已添加的紧随其后
+      const orderedDetected = [...detectedDirs].sort((a, b) => {
+        const aAdded = existingPathKeys.has(normalizePathKey(a.path)) ? 1 : 0;
+        const bAdded = existingPathKeys.has(normalizePathKey(b.path)) ? 1 : 0;
+        return aAdded - bAdded;
+      });
+
+      for (const d of orderedDetected) {
+        const rootEntry = findMatchingRootEntry(d.path, currentEntries);
+        if (rootEntry) {
+          matchedRootKeys.add(normalizePathKey(rootEntry.path));
+        }
+        const checked = selectedDetectedPaths.has(d.path);
+        const alreadyAdded = existingPathKeys.has(normalizePathKey(d.path));
+
+        const li = document.createElement("li");
+        li.className = `dir-root-detected${checked ? " is-selected" : ""}`;
+
+        const label = document.createElement("label");
+        label.className = "dir-root-check";
+
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = checked;
+        checkbox.dataset.detectedPath = d.path;
+
+        const info = document.createElement("span");
+        info.className = "dir-root-info";
+
+        const pathSpan = document.createElement("span");
+        pathSpan.className = "mono dir-root-path";
+        pathSpan.textContent = d.path;
+        pathSpan.title = d.path;
+
+        const tags = document.createElement("span");
+        tags.className = "dir-root-tags";
+
+        const autoTag = document.createElement("span");
+        autoTag.className = "dir-tag-auto";
+        autoTag.textContent = "外挂数据盘";
+        tags.appendChild(autoTag);
+
+        if (alreadyAdded) {
+          const addedTag = document.createElement("span");
+          addedTag.className = "dir-tag-added";
+          addedTag.textContent = "已添加";
+          tags.appendChild(addedTag);
+        }
+
+        info.append(pathSpan, tags);
+        label.append(checkbox, info);
+        li.appendChild(label);
+
+        if (rootEntry) {
+          const browseBtn = document.createElement("button");
+          browseBtn.type = "button";
+          browseBtn.className = "dir-browse-btn";
+          browseBtn.dataset.directoryPath = rootEntry.path;
+          browseBtn.title = `浏览 ${rootEntry.name} 盘内其他目录`;
+          browseBtn.textContent = "浏览盘符 →";
+          li.appendChild(browseBtn);
+        }
+
+        fragment.appendChild(li);
+      }
+
+      for (const entry of currentEntries) {
+        if (matchedRootKeys.has(normalizePathKey(entry.path))) {
+          continue;
+        }
+        fragment.appendChild(createNormalDirItem(entry));
+      }
+
+      if (!fragment.childNodes.length) {
+        el.dirList.replaceChildren(createEmptyItem());
+        return;
+      }
+      el.dirList.replaceChildren(fragment);
       return;
     }
 
-    el.dirDetectedWrap.hidden = false;
-    const selectedCount = selectedDetectedPaths.size;
-    if (el.dirDetectedHint) {
-      const allAdded = detectedDirs.every((d) => existingPathKeys.has(normalizePathKey(d.path)));
-      if (selectedCount > 0) {
-        el.dirDetectedHint.textContent = `已自动选中 ${selectedCount} 个目录，按 Enter 或点击右下角确认即可`;
-      } else if (allAdded) {
-        el.dirDetectedHint.textContent = "已全部添加，可勾选重新选择或在下方浏览其他目录";
-      } else {
-        el.dirDetectedHint.textContent = "勾选后可直接确认，或在下方浏览其他目录";
-      }
+    if (!currentEntries.length) {
+      el.dirList.replaceChildren(createEmptyItem());
+      return;
     }
 
-    const fragment = document.createDocumentFragment();
-    for (const entry of detectedDirs) {
-      const li = document.createElement("li");
-      const label = document.createElement("label");
-      const checked = selectedDetectedPaths.has(entry.path);
-      const alreadyAdded = existingPathKeys.has(normalizePathKey(entry.path));
-      label.className = `dir-detected-item${checked ? " is-selected" : ""}`;
-
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = checked;
-      checkbox.dataset.detectedPath = entry.path;
-
-      const pathSpan = document.createElement("span");
-      pathSpan.className = "mono dir-detected-path";
-      pathSpan.textContent = entry.path;
-      pathSpan.title = entry.path;
-
-      label.append(checkbox, pathSpan);
-
-      if (alreadyAdded) {
-        const badge = document.createElement("span");
-        badge.className = "dir-detected-badge";
-        badge.textContent = "已添加";
-        label.appendChild(badge);
-      }
-
-      li.appendChild(label);
-      fragment.appendChild(li);
+    for (const entry of currentEntries) {
+      fragment.appendChild(createNormalDirItem(entry));
     }
-    el.dirDetectedList.replaceChildren(fragment);
+    el.dirList.replaceChildren(fragment);
+  }
+
+  function createEmptyItem() {
+    const empty = document.createElement("li");
+    empty.className = "dir-empty-msg";
+    empty.textContent = "该目录下无子目录";
+    return empty;
+  }
+
+  function createNormalDirItem(entry) {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "dir-item-btn";
+    button.dataset.directoryPath = entry.path;
+
+    const name = document.createElement("span");
+    name.className = "mono";
+    name.textContent = entry.name;
+
+    const arrow = document.createElement("span");
+    arrow.textContent = "进入 →";
+    arrow.className = "dialog-hint";
+
+    button.append(name, arrow);
+    li.appendChild(button);
+    return li;
   }
 
   async function loadDirectory(targetPath, fallbackToRootOnError = false, options = null) {
@@ -105,10 +209,8 @@ export function createDirectoryBrowser({ state, el }) {
       existingPathKeys = new Set(lastDetectOptions.existingPaths.map(normalizePathKey).filter(Boolean));
       multiSelect = lastDetectOptions.multiSelect;
       baseConfirmLabel = lastDetectOptions.confirmLabel;
-      renderDetectedList();
     } else if (options?.clearSelectedDetected && selectedDetectedPaths.size > 0) {
       selectedDetectedPaths.clear();
-      renderDetectedList();
     }
 
     try {
@@ -147,31 +249,19 @@ export function createDirectoryBrowser({ state, el }) {
           } else {
             selectedDetectedPaths.add(unadded[0].path);
           }
-          // 单个自动识别目录时同步定位到该目录，便于直观查看
-          if (unadded.length === 1 && normalizePathKey(data.currentPath) !== normalizePathKey(unadded[0].path)) {
-            renderDetectedList();
-            updateConfirmButton();
-            await loadDirectory(unadded[0].path, false, null);
-            if (selectedDetectedPaths.size > 0) {
-              el.dirConfirmBtn.focus();
-            }
-            return;
-          }
         } else if (!multiSelect && detectedDirs.length > 0) {
           selectedDetectedPaths.add(detectedDirs[0].path);
         }
-        renderDetectedList();
       } else if (Array.isArray(data.detectedDataDirs)) {
         detectedDirs = data.detectedDataDirs;
         const validPaths = new Set(detectedDirs.map((d) => d.path));
         for (const p of Array.from(selectedDetectedPaths)) {
           if (!validPaths.has(p)) selectedDetectedPaths.delete(p);
         }
-        renderDetectedList();
       }
 
-      updateConfirmButton();
       renderDirectoryList(data.entries || []);
+      updateFooterAndConfirm();
       if (autoDetect && selectedDetectedPaths.size > 0) {
         el.dirConfirmBtn.focus();
       }
@@ -194,9 +284,9 @@ export function createDirectoryBrowser({ state, el }) {
       void loadDirectory(button.dataset.directoryPath || "", false, { clearSelectedDetected: true });
     });
 
-    el.dirDetectedList?.addEventListener("change", (evt) => {
+    el.dirList.addEventListener("change", (evt) => {
       const input = evt.target.closest?.("input[data-detected-path]");
-      if (!input || !el.dirDetectedList.contains(input)) return;
+      if (!input || !el.dirList.contains(input)) return;
       const p = input.dataset.detectedPath || "";
       if (!p) return;
       if (input.checked) {
@@ -207,41 +297,9 @@ export function createDirectoryBrowser({ state, el }) {
       } else {
         selectedDetectedPaths.delete(p);
       }
-      renderDetectedList();
-      updateConfirmButton();
+      renderDirectoryList(currentEntries);
+      updateFooterAndConfirm();
     });
-  }
-
-  function renderDirectoryList(entries) {
-    if (!entries.length) {
-      const empty = document.createElement("li");
-      empty.className = "dir-empty-msg";
-      empty.textContent = "该目录下无子目录";
-      el.dirList.replaceChildren(empty);
-      return;
-    }
-
-    const fragment = document.createDocumentFragment();
-    for (const entry of entries) {
-      const li = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "dir-item-btn";
-      button.dataset.directoryPath = entry.path;
-
-      const name = document.createElement("span");
-      name.className = "mono";
-      name.textContent = entry.name;
-
-      const arrow = document.createElement("span");
-      arrow.textContent = "进入 →";
-      arrow.className = "dialog-hint";
-
-      button.append(name, arrow);
-      li.appendChild(button);
-      fragment.appendChild(li);
-    }
-    el.dirList.replaceChildren(fragment);
   }
 
   function getSelectedPaths() {
@@ -261,7 +319,7 @@ export function createDirectoryBrowser({ state, el }) {
       multiSelect,
       confirmLabel: baseConfirmLabel
     };
-    return loadDirectory(state.dirBrowseCurrent || "", true, opts);
+    return loadDirectory("", true, opts);
   }
 
   function cancel() {

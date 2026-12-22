@@ -249,8 +249,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       if (!existingRoots.length && liveState?.library?.root) {
         existingRoots.push(liveState.library.root);
       }
-      const startPath = liveState?.library?.root || "";
-      await loadDirectory(startPath, true, {
+      await loadDirectory("", true, {
         autoSelectDetected: true,
         existingPaths: existingRoots,
         multiSelect: true,

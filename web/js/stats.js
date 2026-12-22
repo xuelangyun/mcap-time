@@ -23,7 +23,7 @@ export function createStatsController({
       state.dirBrowsePurpose = "stats_ingest";
       el.dirConfirmBtn.textContent = "扫描此目录并入库";
       el.dirDialog.showModal();
-      await loadDirectory(state.paths[state.paths.length - 1] || "", true, {
+      await loadDirectory("", true, {
         autoSelectDetected: true,
         existingPaths: [],
         multiSelect: false,

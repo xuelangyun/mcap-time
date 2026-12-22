@@ -612,20 +612,12 @@
 
       <p class="error-banner" id="dirError" role="alert" hidden></p>
 
-      <div class="dir-detected-wrap" id="dirDetectedWrap" hidden>
-        <div class="dir-detected-header">
-          <span class="dir-detected-title">自动识别外挂数据目录</span>
-          <span class="dir-detected-hint" id="dirDetectedHint">已自动选中，直接点击右下角确认即可</span>
-        </div>
-        <ul class="dir-detected-list" id="dirDetectedList"></ul>
-      </div>
-
-      <div class="dir-list-wrap" tabindex="0" role="region" aria-label="子目录列表">
+      <div class="dir-list-wrap" tabindex="0" role="region" aria-label="目录与盘符列表">
         <ul class="dir-list" id="dirList"></ul>
       </div>
 
       <div class="dialog-footer">
-        <span class="dialog-hint">点击目录名进入子目录</span>
+        <span class="dialog-hint" id="dirFooterHint">点击目录名进入子目录</span>
         <div class="dialog-actions">
           <form method="dialog">
             <button type="submit" class="btn btn-secondary btn-sm" value="cancel">取消</button>

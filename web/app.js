@@ -216,8 +216,7 @@ function bindEvents() {
     state.dirBrowsePurpose = "scan";
     el.dirConfirmBtn.textContent = "选择当前目录并添加";
     el.dirDialog.showModal();
-    const startPath = state.paths[state.paths.length - 1] || "";
-    await loadDirectory(startPath, true, {
+    await loadDirectory("", true, {
       autoSelectDetected: true,
       existingPaths: state.paths,
       multiSelect: true,
