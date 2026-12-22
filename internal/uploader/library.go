@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mcap-time/internal/statsdb"
@@ -543,7 +544,22 @@ func (l *UploadLibrary) TimingForRow(row EpisodeRow) (RecordingTiming, error) {
 	return l.cachedTiming(row.UUID, row.File, info)
 }
 
+func uploadScanWorkers() int {
+	n := runtime.NumCPU()
+	if n < 4 {
+		return 4
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
 func (l *UploadLibrary) cachedTiming(episodeUUID, filePath string, info os.FileInfo) (RecordingTiming, error) {
+	return l.cachedTimingWithIndex(episodeUUID, filePath, info, nil)
+}
+
+func (l *UploadLibrary) cachedTimingWithIndex(episodeUUID, filePath string, info os.FileInfo, timingIdx *statsdb.UploadTimingCacheIndex) (RecordingTiming, error) {
 	id := fileIdentityString(info)
 	l.mu.Lock()
 	cached, ok := l.timingCache[filePath]
@@ -552,13 +568,21 @@ func (l *UploadLibrary) cachedTiming(episodeUUID, filePath string, info os.FileI
 		return cached.timing, cached.err
 	}
 
-	if l.store != nil && episodeUUID != "" {
-		if dbEntry, found := l.store.LoadUploadTimingCache(statsdb.UploadTimingLookupRequest{
+	if episodeUUID != "" {
+		lookupReq := statsdb.UploadTimingLookupRequest{
 			EpisodeID:   episodeUUID,
 			FileName:    filepath.Base(filePath),
 			FileSize:    info.Size(),
 			FileMtimeNS: info.ModTime().UnixNano(),
-		}); found {
+		}
+		var dbEntry statsdb.UploadTimingCacheEntry
+		var found bool
+		if timingIdx != nil {
+			dbEntry, found = timingIdx.Lookup(lookupReq)
+		} else if l.store != nil {
+			dbEntry, found = l.store.LoadUploadTimingCache(lookupReq)
+		}
+		if found {
 			timing := RecordingTiming{
 				StartTimeNs:     dbEntry.StartTimeNs,
 				EndTimeNs:       dbEntry.EndTimeNs,
@@ -990,7 +1014,58 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 	var work []scanEpisodeWork
 	seenWork := make(map[string]bool)
 
-	// 阶段 1：单线程顺序枚举任务目录与各 UUID 目录（保留任意嵌套深度，单次遍历同时汇总 FIN.mcap 与待上传总大小）
+	// 阶段 1：并发枚举各任务目录下的 UUID 资产目录（保留任意嵌套深度与确定性顺序，充分利用 SSD 并发队列）
+	type discoverCandidate struct {
+		name string
+		dir  string
+	}
+	type discoverResult struct {
+		assets episodeScanAssets
+		err    error
+	}
+	enumerateCandidates := func(cands []discoverCandidate) ([]discoverResult, bool) {
+		res := make([]discoverResult, len(cands))
+		if len(cands) == 0 {
+			return res, true
+		}
+		wCount := uploadScanWorkers()
+		if wCount > len(cands) {
+			wCount = len(cands)
+		}
+		if wCount <= 1 {
+			for i, c := range cands {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, false
+				}
+				res[i].err = enumerateEpisodeAssetsCtx(ctx, c.dir, &res[i].assets)
+			}
+		} else {
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(wCount)
+			for w := 0; w < wCount; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						if ctx != nil && ctx.Err() != nil {
+							return
+						}
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(cands) {
+							return
+						}
+						res[i].err = enumerateEpisodeAssetsCtx(ctx, cands[i].dir, &res[i].assets)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false
+		}
+		return res, true
+	}
+
 	for _, taskEntry := range taskEntries {
 		if ctx != nil && ctx.Err() != nil {
 			return false
@@ -1014,6 +1089,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			return epEntries[i].Name() < epEntries[j].Name()
 		})
 
+		cands := make([]discoverCandidate, 0, len(epEntries))
 		for _, epEntry := range epEntries {
 			if ctx != nil && ctx.Err() != nil {
 				return false
@@ -1033,26 +1109,30 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 				}
 				continue
 			}
+			cands = append(cands, discoverCandidate{name: epName, dir: epFull})
+		}
 
-			var assets episodeScanAssets
-			if ferr := enumerateEpisodeAssetsCtx(ctx, epFull, &assets); ferr != nil {
-				if ctx != nil && ctx.Err() != nil {
-					return false
-				}
-				warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s/%s 失败: %v", taskName, epName, ferr))
+		assetResults, ok := enumerateCandidates(cands)
+		if !ok {
+			return false
+		}
+		for i, c := range cands {
+			if assetResults[i].err != nil {
+				warnings = append(warnings, fmt.Sprintf("扫描任务目录 %s/%s 失败: %v", taskName, c.name, assetResults[i].err))
 				continue
 			}
+			assets := assetResults[i].assets
 			if len(assets.finals) == 0 {
 				continue
 			}
 			sort.Strings(assets.finals)
-			relID := taskName + "/" + epName
+			relID := taskName + "/" + c.name
 			seenWork[relID] = true
 			work = append(work, scanEpisodeWork{
 				relID:            relID,
 				taskName:         taskName,
-				uuid:             epName,
-				dir:              epFull,
+				uuid:             c.name,
+				dir:              c.dir,
 				files:            assets.finals,
 				finInfo:          assets.finInfos[assets.finals[0]],
 				totalSize:        assets.totalSize,
@@ -1093,6 +1173,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 				sort.Slice(epEntries, func(i, j int) bool {
 					return epEntries[i].Name() < epEntries[j].Name()
 				})
+				failCands := make([]discoverCandidate, 0, len(epEntries))
 				for _, ep := range epEntries {
 					if ctx != nil && ctx.Err() != nil {
 						return false
@@ -1111,21 +1192,25 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 						warnings = append(warnings, fmt.Sprintf("原目录与 fail_data 同时存在 %s，请核对，归档未合并。", relID))
 						continue
 					}
-					var assets episodeScanAssets
-					ferr := enumerateEpisodeAssetsCtx(ctx, epDir, &assets)
-					if ferr != nil && ctx != nil && ctx.Err() != nil {
-						return false
-					}
+					failCands = append(failCands, discoverCandidate{name: epName, dir: epDir})
+				}
+				failResults, ok := enumerateCandidates(failCands)
+				if !ok {
+					return false
+				}
+				for i, c := range failCands {
+					assets := failResults[i].assets
 					if len(assets.finals) == 0 {
 						continue
 					}
 					sort.Strings(assets.finals)
+					relID := ftName + "/" + c.name
 					seenWork[relID] = true
 					work = append(work, scanEpisodeWork{
 						relID:       relID,
 						taskName:    ftName,
-						uuid:        epName,
-						dir:         epDir,
+						uuid:        c.name,
+						dir:         c.dir,
 						files:       assets.finals,
 						finInfo:     assets.finInfos[assets.finals[0]],
 						totalSize:   assets.totalSize,
@@ -1140,26 +1225,30 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 		}
 	}
 
-	// 阶段 2：单协程顺序读取质检标记、回执与 MCAP 时长（优先命中内存缓存与现有 episodes 表），同时汇报分盘进度
+	// 阶段 2：批量预加载 SQLite 时长缓存并按 SSD 适度并发读取质检标记、回执与 MCAP 时长，保持结果有序与进度实时更新
 	totalWork := len(work)
 	if agg != nil {
 		agg.updateRoot(root, "reading", 0, totalWork, "")
 	}
 
-	for idx, item := range work {
-		if ctx != nil && ctx.Err() != nil {
-			return false
+	var timingIdx *statsdb.UploadTimingCacheIndex
+	if l.store != nil && totalWork > 0 {
+		if idxLoaded, idxErr := l.store.LoadUploadTimingCacheIndex(); idxErr == nil {
+			timingIdx = idxLoaded
 		}
+	}
+
+	rows := make([]EpisodeRow, totalWork)
+	rowValid := make([]bool, totalWork)
+	scanOne := func(idx int) {
+		item := work[idx]
 		file := item.files[0]
 		fInfo := item.finInfo
 		if fInfo == nil {
 			var serr error
 			fInfo, serr = os.Stat(file)
 			if serr != nil {
-				if agg != nil {
-					agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
-				}
-				continue
+				return
 			}
 		}
 
@@ -1194,7 +1283,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			inspectionStartedAt, inspectionEndedAt = readQCRecordInspectionTimes(item.dir)
 		}
 
-		timing, tErr := l.cachedTiming(item.uuid, file, fInfo)
+		timing, tErr := l.cachedTimingWithIndex(item.uuid, file, fInfo, timingIdx)
 		var durSec float64
 		var startUnix, endUnix string
 		if tErr == nil {
@@ -1206,7 +1295,7 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 		if displaySize <= 0 {
 			displaySize = fInfo.Size()
 		}
-		episodes[item.relID] = EpisodeRow{
+		rows[idx] = EpisodeRow{
 			ID:                  item.relID,
 			Root:                root,
 			Task:                item.taskName,
@@ -1227,13 +1316,57 @@ func (l *UploadLibrary) scanRootState(ctx context.Context, state *uploadRootStat
 			EndTimeUnix:         endUnix,
 			Error:               stateErr,
 		}
-		if agg != nil {
-			agg.updateRoot(root, "reading", idx+1, totalWork, item.taskName)
+		rowValid[idx] = true
+	}
+
+	workers := uploadScanWorkers()
+	if workers > totalWork {
+		workers = totalWork
+	}
+	if workers <= 1 {
+		for idx := range work {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			scanOne(idx)
+			if agg != nil {
+				agg.updateRoot(root, "reading", idx+1, totalWork, work[idx].taskName)
+			}
 		}
+	} else {
+		var nextIdx atomic.Int64
+		var doneCount atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= totalWork {
+						return
+					}
+					scanOne(idx)
+					done := int(doneCount.Add(1))
+					if agg != nil {
+						agg.updateRoot(root, "reading", done, totalWork, work[idx].taskName)
+					}
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	if ctx != nil && ctx.Err() != nil {
 		return false
+	}
+	for idx := range rows {
+		if rowValid[idx] {
+			episodes[rows[idx].ID] = rows[idx]
+		}
 	}
 
 	orderedIDs := make([]string, 0, len(episodes))

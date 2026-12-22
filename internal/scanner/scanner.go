@@ -324,12 +324,18 @@ type dirListing struct {
 	qcFiles   qcmeta.DirFilePresence
 }
 
-func recordQCFilePresence(p *qcmeta.DirFilePresence, name string) {
-	switch name {
+func recordQCFilePresence(p *qcmeta.DirFilePresence, entry os.DirEntry) {
+	switch entry.Name() {
 	case qcmeta.PassMarkerFile:
 		p.HasPassMarker = true
+		if info, err := entry.Info(); err == nil {
+			p.PassMarkerInfo = info
+		}
 	case qcmeta.FailMarkerFile:
 		p.HasFailMarker = true
+		if info, err := entry.Info(); err == nil {
+			p.FailMarkerInfo = info
+		}
 	case qcmeta.MetaBeforeQCFile:
 		p.HasMetaBeforeQC = true
 	case qcmeta.MetadataYAMLFile:
@@ -523,7 +529,7 @@ func inspectDir(dirPath string) (*dirListing, error) {
 			return
 		}
 		res.fileCount++
-		recordQCFilePresence(&res.qcFiles, name)
+		recordQCFilePresence(&res.qcFiles, entry)
 		if IsFinMcap(name) {
 			res.finFiles = append(res.finFiles, name)
 			if len(res.finFiles) == 1 {
@@ -596,7 +602,7 @@ func scanItemDir(parser *mcap.Parser, dirName string, dirPath string, sourceBuck
 			}
 			fileCount++
 			name := entry.Name()
-			recordQCFilePresence(&qcFiles, name)
+			recordQCFilePresence(&qcFiles, entry)
 			if IsFinMcap(name) {
 				finFiles = append(finFiles, name)
 				if len(finFiles) == 1 {

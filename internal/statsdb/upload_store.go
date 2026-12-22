@@ -801,6 +801,84 @@ func formatTimingUnixNS(ns uint64) string {
 	return fmt.Sprintf("%d.%09d", sec, rem)
 }
 
+// UploadTimingCacheIndex 保存批量预加载的上传页 MCAP 时长缓存，供目录扫描阶段无锁 O(1) 查询
+type UploadTimingCacheIndex struct {
+	entries map[string]uploadTimingRecord
+}
+
+type uploadTimingRecord struct {
+	fileName    string
+	fileSize    int64
+	fileMtimeNS int64
+	startNS     uint64
+	endNS       uint64
+}
+
+// Lookup 按 episode_id 与主 FIN 文件特征查询内存缓存（并发只读安全）
+func (idx *UploadTimingCacheIndex) Lookup(req UploadTimingLookupRequest) (UploadTimingCacheEntry, bool) {
+	if idx == nil {
+		return UploadTimingCacheEntry{}, false
+	}
+	epID := strings.TrimSpace(req.EpisodeID)
+	fileName := strings.TrimSpace(req.FileName)
+	if epID == "" || fileName == "" || req.FileSize <= 0 {
+		return UploadTimingCacheEntry{}, false
+	}
+	rec, ok := idx.entries[epID]
+	if !ok || rec.fileName != fileName || rec.fileSize != req.FileSize || rec.fileMtimeNS != req.FileMtimeNS {
+		return UploadTimingCacheEntry{}, false
+	}
+	return UploadTimingCacheEntry{
+		EpisodeID:       epID,
+		FileName:        fileName,
+		FileSize:        req.FileSize,
+		FileMtimeNS:     req.FileMtimeNS,
+		StartTimeNs:     strconv.FormatUint(rec.startNS, 10),
+		EndTimeNs:       strconv.FormatUint(rec.endNS, 10),
+		StartTimeUnix:   formatTimingUnixNS(rec.startNS),
+		EndTimeUnix:     formatTimingUnixNS(rec.endNS),
+		DurationSeconds: float64(rec.endNS-rec.startNS) / 1e9,
+		TimingSource:    "episodes_cache",
+	}, true
+}
+
+// LoadUploadTimingCacheIndex 一次性批量加载 episodes 表中全部有效采集起止时间，消除上传目录扫描中的 N+1 SQLite 查询
+func (s *Store) LoadUploadTimingCacheIndex() (*UploadTimingCacheIndex, error) {
+	idx := &UploadTimingCacheIndex{
+		entries: make(map[string]uploadTimingRecord),
+	}
+	if s == nil || s.db == nil {
+		return idx, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT episode_id, primary_fin_file, fin_file_size, fin_mtime_ns, global_start_ns, global_end_ns
+		FROM episodes
+		WHERE primary_fin_file != '' AND fin_file_size > 0 AND global_start_ns > 0 AND global_end_ns >= global_start_ns
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var epID, fileName string
+		var fileSize, fileMtime, gStart, gEnd int64
+		if err := rows.Scan(&epID, &fileName, &fileSize, &fileMtime, &gStart, &gEnd); err != nil {
+			return nil, err
+		}
+		idx.entries[epID] = uploadTimingRecord{
+			fileName:    fileName,
+			fileSize:    fileSize,
+			fileMtimeNS: fileMtime,
+			startNS:     uint64(gStart),
+			endNS:       uint64(gEnd),
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return idx, nil
+}
+
 // LoadUploadTimingCache 按 episode_id 与主 FIN 文件特征只读复用现有 episodes 表的全局起止时间（不新增表结构）
 func (s *Store) LoadUploadTimingCache(req UploadTimingLookupRequest) (UploadTimingCacheEntry, bool) {
 	if s == nil || s.db == nil || strings.TrimSpace(req.EpisodeID) == "" || strings.TrimSpace(req.FileName) == "" || req.FileSize <= 0 {

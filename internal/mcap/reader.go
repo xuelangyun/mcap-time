@@ -119,19 +119,26 @@ func newSummaryState() *summaryState {
 	}
 }
 
-// Parser 可复用内部缓冲区，适合顺序扫描大量 MCAP 文件以降低内存分配与 GC 开销
+// Parser 可复用内部缓冲区，适合扫描大量 MCAP 文件以降低内存分配与 GC 开销
 type Parser struct {
+	tailBuf    []byte // 文件尾部预读缓冲区（合并 Footer 与 Summary 顺序读取）
 	summaryBuf []byte // Summary 段复用缓冲区
 	msgIdxBuf  []byte // MessageIndex 复用缓冲区
 	readBuf    []byte // 相邻 MessageIndex 连续读取缓冲区
 }
 
+const (
+	tailPrefetchSize   = 512 << 10 // 尾部顺序预读窗口 512 KiB，大多数文件可 1 次顺序读拿到 Footer+Summary
+	msgIdxPrefetchSize = 64 << 10  // 单条/末条 MessageIndex 顺序预读窗口 64 KiB，避免 9B 头+体两次 I/O
+)
+
 // NewParser 创建可复用缓冲区的 MCAP 解析器
 func NewParser() *Parser {
 	return &Parser{
+		tailBuf:    make([]byte, 0, tailPrefetchSize),
 		summaryBuf: make([]byte, 0, 2<<20),
 		msgIdxBuf:  make([]byte, 0, 128<<10),
-		readBuf:   make([]byte, 0, 2<<20),
+		readBuf:    make([]byte, 0, 2<<20),
 	}
 }
 
@@ -166,11 +173,21 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 		return FileResult{}, ErrInvalidMagic
 	}
 
-	// 校验文件尾 Footer + 尾魔数
-	var tail [tailLen]byte
-	if _, err := io.ReadFull(io.NewSectionReader(f, fileSize-tailLen, tailLen), tail[:]); err != nil {
+	// 一次性顺序预读文件尾部最多 512 KiB，合并 Footer 校验与 Summary 读取，减少小块随机 I/O
+	tailWinLen := int64(tailPrefetchSize)
+	if fileSize < tailWinLen {
+		tailWinLen = fileSize
+	}
+	tailWinStart := fileSize - tailWinLen
+	if cap(p.tailBuf) < int(tailWinLen) {
+		p.tailBuf = make([]byte, int(tailWinLen))
+	} else {
+		p.tailBuf = p.tailBuf[:int(tailWinLen)]
+	}
+	if _, err := io.ReadFull(io.NewSectionReader(f, tailWinStart, tailWinLen), p.tailBuf); err != nil {
 		return FileResult{}, err
 	}
+	tail := p.tailBuf[len(p.tailBuf)-tailLen:]
 	if !bytes.Equal(tail[footerRecLen:], mcapMagic) {
 		return FileResult{}, ErrInvalidMagic
 	}
@@ -198,14 +215,31 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 		return FileResult{}, fmt.Errorf("%w: Summary 体积过大(%d bytes)", ErrCorruptFile, summaryLen)
 	}
 
-	// 一次性读入 Summary 段并复用底层切片
-	if cap(p.summaryBuf) < int(summaryLen) {
-		p.summaryBuf = make([]byte, int(summaryLen))
+	// 优先直接切片复用尾部顺序预读窗口，仅当 Summary 超过预读窗口时补读前段，零重复读取
+	var buf []byte
+	if summaryStart >= uint64(tailWinStart) {
+		relStart := int(summaryStart - uint64(tailWinStart))
+		relEnd := int(summaryEnd - uint64(tailWinStart))
+		buf = p.tailBuf[relStart:relEnd]
 	} else {
-		p.summaryBuf = p.summaryBuf[:int(summaryLen)]
-	}
-	if _, err := io.ReadFull(io.NewSectionReader(f, int64(summaryStart), int64(summaryLen)), p.summaryBuf); err != nil {
-		return FileResult{}, fmt.Errorf("读取 Summary 失败: %w", err)
+		if cap(p.summaryBuf) < int(summaryLen) {
+			p.summaryBuf = make([]byte, int(summaryLen))
+		} else {
+			p.summaryBuf = p.summaryBuf[:int(summaryLen)]
+		}
+		prefixEnd := summaryEnd
+		if prefixEnd > uint64(tailWinStart) {
+			prefixEnd = uint64(tailWinStart)
+		}
+		prefixLen := int(prefixEnd - summaryStart)
+		if _, err := io.ReadFull(io.NewSectionReader(f, int64(summaryStart), int64(prefixLen)), p.summaryBuf[:prefixLen]); err != nil {
+			return FileResult{}, fmt.Errorf("读取 Summary 失败: %w", err)
+		}
+		if summaryEnd > uint64(tailWinStart) {
+			overlapLen := int(summaryEnd - uint64(tailWinStart))
+			copy(p.summaryBuf[prefixLen:], p.tailBuf[:overlapLen])
+		}
+		buf = p.summaryBuf
 	}
 
 	res := FileResult{
@@ -217,7 +251,6 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 	chunkSpans := make([]chunkSpan, 0, 256)
 
 	// 第一遍遍历 Summary：提取 Schema、Channel、Statistics 与 ChunkIndex 区间
-	buf := p.summaryBuf
 	pos := 0
 	for pos < len(buf) {
 		if pos+9 > len(buf) {
@@ -327,13 +360,14 @@ func (p *Parser) ParseVideoDurations(filePath string) (FileResult, error) {
 }
 
 const (
-	maxIndexBatchGap  = 256 << 10 // 相邻索引间隙不超过 256 KiB 时尝试合并
-	maxIndexBatchSize = 8 << 20   // 单次连续读取最多 8 MiB
+	maxIndexBatchGap  = 1 << 20 // 相邻索引间隙不超过 1 MiB 时合并为一次 SSD 顺序读
+	maxIndexBatchSize = 8 << 20 // 单次连续读取最多 8 MiB
 )
 
-// readMessageIndexRanges 按文件偏移升序合并相邻索引，降低小块随机 I/O。
+// readMessageIndexRanges 按文件偏移升序合并相邻索引，用大块顺序读替代小块随机 I/O。
 func (p *Parser) readMessageIndexRanges(f *os.File, fileSize int64, tasks []offsetTask) (map[uint16]timeRange, error) {
 	ranges := make(map[uint16]timeRange, 8)
+	limit := uint64(fileSize - tailLen)
 	for i := 0; i < len(tasks); {
 		j := i + 1
 		for j < len(tasks) &&
@@ -343,38 +377,62 @@ func (p *Parser) readMessageIndexRanges(f *os.File, fileSize int64, tasks []offs
 			j++
 		}
 
-		// 至少两条索引且整段不超过上限时，合并为一次连续读取。
+		// 至少两条索引时直接按预读窗口一次性顺序读取整段，避免先发一次 9 字节头探针 I/O。
 		batched := false
 		if j-i >= 2 {
-			last := tasks[j-1]
-			var hdr [9]byte
-			n, err := f.ReadAt(hdr[:], int64(last.offset))
-			if err == nil && n == len(hdr) && hdr[0] == opMessageIndex {
-				lastLen := binary.LittleEndian.Uint64(hdr[1:9])
-				end := last.offset + 9 + lastLen
-				start := tasks[i].offset
-				if lastLen >= 6 && lastLen <= maxMsgIdxSize &&
-					end <= uint64(fileSize-tailLen) && end > start &&
-					end-start <= maxIndexBatchSize {
-					batchLen := int(end - start)
+			start := tasks[i].offset
+			lastOff := tasks[j-1].offset
+			if start >= magicLen && lastOff+9 <= limit {
+				prefetchEnd := lastOff + msgIdxPrefetchSize
+				if prefetchEnd > limit {
+					prefetchEnd = limit
+				}
+				if maxEnd := start + maxIndexBatchSize; prefetchEnd > maxEnd {
+					prefetchEnd = maxEnd
+				}
+				if prefetchEnd > start && prefetchEnd-start <= maxIndexBatchSize {
+					batchLen := int(prefetchEnd - start)
 					if cap(p.readBuf) < batchLen {
 						p.readBuf = make([]byte, batchLen)
 					} else {
 						p.readBuf = p.readBuf[:batchLen]
 					}
-					readN, readErr := f.ReadAt(p.readBuf, int64(start))
-					if readErr == nil && readN == batchLen {
-						for k := i; k < j; k++ {
-							rel := int(tasks[k].offset - start)
-							tr, ok, parseErr := parseMessageIndexRecord(p.readBuf[rel:], tasks[k].cid)
-							if parseErr != nil {
-								return nil, parseErr
-							}
-							if ok {
-								mergeTimeRange(ranges, tasks[k].cid, tr)
+					if _, readErr := io.ReadFull(io.NewSectionReader(f, int64(start), int64(batchLen)), p.readBuf); readErr == nil {
+						lastRel := int(lastOff - start)
+						if lastRel+9 <= len(p.readBuf) && p.readBuf[lastRel] == opMessageIndex {
+							lastLen := binary.LittleEndian.Uint64(p.readBuf[lastRel+1 : lastRel+9])
+							end := lastOff + 9 + lastLen
+							if lastLen >= 6 && lastLen <= maxMsgIdxSize && end <= limit && end-start <= maxIndexBatchSize {
+								needLen := int(end - start)
+								ready := true
+								if needLen > len(p.readBuf) {
+									extraLen := needLen - len(p.readBuf)
+									if cap(p.readBuf) < needLen {
+										grown := make([]byte, needLen)
+										copy(grown, p.readBuf)
+										p.readBuf = grown
+									} else {
+										p.readBuf = p.readBuf[:needLen]
+									}
+									if _, extraErr := io.ReadFull(io.NewSectionReader(f, int64(prefetchEnd), int64(extraLen)), p.readBuf[batchLen:needLen]); extraErr != nil {
+										ready = false
+									}
+								}
+								if ready {
+									for k := i; k < j; k++ {
+										rel := int(tasks[k].offset - start)
+										tr, ok, parseErr := parseMessageIndexRecord(p.readBuf[rel:], tasks[k].cid)
+										if parseErr != nil {
+											return nil, parseErr
+										}
+										if ok {
+											mergeTimeRange(ranges, tasks[k].cid, tr)
+										}
+									}
+									batched = true
+								}
 							}
 						}
-						batched = true
 					}
 				}
 			}
@@ -446,67 +504,50 @@ func parseMessageIndexRecord(record []byte, expectedCID uint16) (timeRange, bool
 	return timeRange{hasTime:true,minNS:minTS,maxNS:maxTS,count:count}, true, nil
 }
 
-// readMessageIndexRange 在指定偏移读取一条未压缩 MessageIndex 记录并提取精确首尾时间戳
+// readMessageIndexRange 在指定偏移顺序预读一条未压缩 MessageIndex 记录并提取精确首尾时间戳（常规记录 1 次 I/O 完成）
 func (p *Parser) readMessageIndexRange(f *os.File, fileSize int64, offset uint64, expectedCID uint16) (timeRange, bool, error) {
-	if offset < magicLen || int64(offset)+9 > fileSize-tailLen {
+	limit := fileSize - tailLen
+	if offset < magicLen || int64(offset)+9 > limit {
 		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 偏移越界(%d)", ErrCorruptFile, offset)
 	}
 
-	var hdr [9]byte
-	if _, err := io.ReadFull(io.NewSectionReader(f, int64(offset), 9), hdr[:]); err != nil {
+	avail := limit - int64(offset)
+	prefetch := int64(msgIdxPrefetchSize)
+	if avail < prefetch {
+		prefetch = avail
+	}
+	if cap(p.msgIdxBuf) < int(prefetch) {
+		p.msgIdxBuf = make([]byte, int(prefetch))
+	} else {
+		p.msgIdxBuf = p.msgIdxBuf[:int(prefetch)]
+	}
+	if _, err := io.ReadFull(io.NewSectionReader(f, int64(offset), prefetch), p.msgIdxBuf); err != nil {
 		return timeRange{}, false, err
 	}
-	if hdr[0] != opMessageIndex {
-		return timeRange{}, false, fmt.Errorf("%w: 偏移 %d 处非 MessageIndex 记录(op=%d)", ErrCorruptFile, offset, hdr[0])
+	if p.msgIdxBuf[0] != opMessageIndex {
+		return timeRange{}, false, fmt.Errorf("%w: 偏移 %d 处非 MessageIndex 记录(op=%d)", ErrCorruptFile, offset, p.msgIdxBuf[0])
 	}
-	rlen := binary.LittleEndian.Uint64(hdr[1:9])
-	if rlen < 6 || rlen > maxMsgIdxSize || int64(offset)+9+int64(rlen) > fileSize-tailLen {
+	rlen := binary.LittleEndian.Uint64(p.msgIdxBuf[1:9])
+	if rlen < 6 || rlen > maxMsgIdxSize || int64(offset)+9+int64(rlen) > limit {
 		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 长度异常(%d)", ErrCorruptFile, rlen)
 	}
 
-	if cap(p.msgIdxBuf) < int(rlen) {
-		p.msgIdxBuf = make([]byte, int(rlen))
-	} else {
-		p.msgIdxBuf = p.msgIdxBuf[:int(rlen)]
-	}
-	if _, err := io.ReadFull(io.NewSectionReader(f, int64(offset)+9, int64(rlen)), p.msgIdxBuf); err != nil {
-		return timeRange{}, false, err
-	}
-
-	body := p.msgIdxBuf
-	cid := binary.LittleEndian.Uint16(body[0:2])
-	if cid != expectedCID {
-		return timeRange{}, false, nil
-	}
-	arrLen := binary.LittleEndian.Uint32(body[2:6])
-	if uint64(6)+uint64(arrLen) > rlen {
-		return timeRange{}, false, fmt.Errorf("%w: MessageIndex 数组越界", ErrCorruptFile)
-	}
-
-	count := uint64(arrLen / 16)
-	if count == 0 {
-		return timeRange{}, false, nil
-	}
-
-	records := body[6 : 6+int(count*16)]
-	minTS := binary.LittleEndian.Uint64(records[0:8])
-	maxTS := minTS
-	for i := 16; i < len(records); i += 16 {
-		ts := binary.LittleEndian.Uint64(records[i : i+8])
-		if ts < minTS {
-			minTS = ts
+	needLen := 9 + int(rlen)
+	if needLen > int(prefetch) {
+		extraLen := needLen - int(prefetch)
+		if cap(p.msgIdxBuf) < needLen {
+			grown := make([]byte, needLen)
+			copy(grown, p.msgIdxBuf)
+			p.msgIdxBuf = grown
+		} else {
+			p.msgIdxBuf = p.msgIdxBuf[:needLen]
 		}
-		if ts > maxTS {
-			maxTS = ts
+		if _, err := io.ReadFull(io.NewSectionReader(f, int64(offset)+prefetch, int64(extraLen)), p.msgIdxBuf[int(prefetch):needLen]); err != nil {
+			return timeRange{}, false, err
 		}
 	}
 
-	return timeRange{
-		hasTime: true,
-		minNS:   minTS,
-		maxNS:   maxTS,
-		count:   count,
-	}, true, nil
+	return parseMessageIndexRecord(p.msgIdxBuf[:needLen], expectedCID)
 }
 
 // parseSchemaRecord 解析 Schema 记录，提取 schemaID 与名称

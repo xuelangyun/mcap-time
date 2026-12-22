@@ -181,7 +181,9 @@ type rawUploadReceipt struct {
 // DirFilePresence 记录单次 ReadDir 中已观测到的质检/元数据文件存在性，避免后续对不存在的文件盲查 Stat/Open
 type DirFilePresence struct {
 	HasPassMarker    bool
+	PassMarkerInfo   os.FileInfo // 可选：ReadDir 阶段已获取的 .qc_pass 文件元信息，避免重复 Lstat
 	HasFailMarker    bool
+	FailMarkerInfo   os.FileInfo // 可选：ReadDir 阶段已获取的 .qc_fail 文件元信息，避免重复 Lstat
 	HasMetaBeforeQC  bool
 	HasMetadataYAML  bool
 	HasQCRecord      bool
@@ -206,7 +208,13 @@ func InspectEpisodeDirWithPresence(dirPath string, isInFailDir bool, present *Di
 	var parseErrs []string
 
 	if present == nil || present.HasPassMarker {
-		passExists, passWarn := inspectMarkerFile(filepath.Join(dirPath, PassMarkerFile))
+		var passExists bool
+		var passWarn string
+		if present != nil && present.PassMarkerInfo != nil {
+			passExists, passWarn = inspectMarkerFileInfo(PassMarkerFile, present.PassMarkerInfo)
+		} else {
+			passExists, passWarn = inspectMarkerFile(filepath.Join(dirPath, PassMarkerFile))
+		}
 		info.HasPassMarker = passExists
 		if passWarn != "" {
 			warnings = append(warnings, passWarn)
@@ -214,7 +222,13 @@ func InspectEpisodeDirWithPresence(dirPath string, isInFailDir bool, present *Di
 	}
 
 	if present == nil || present.HasFailMarker {
-		failExists, failWarn := inspectMarkerFile(filepath.Join(dirPath, FailMarkerFile))
+		var failExists bool
+		var failWarn string
+		if present != nil && present.FailMarkerInfo != nil {
+			failExists, failWarn = inspectMarkerFileInfo(FailMarkerFile, present.FailMarkerInfo)
+		} else {
+			failExists, failWarn = inspectMarkerFile(filepath.Join(dirPath, FailMarkerFile))
+		}
 		info.HasFailMarker = failExists
 		if failWarn != "" {
 			warnings = append(warnings, failWarn)
@@ -447,18 +461,25 @@ func buildParsedTime(t time.Time, source string) ParsedOperateTime {
 	}
 }
 
+func inspectMarkerFileInfo(name string, info os.FileInfo) (bool, string) {
+	if info == nil {
+		return false, ""
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return true, fmt.Sprintf("%s 不是普通文件", name)
+	}
+	if info.Size() != 0 {
+		return true, fmt.Sprintf("%s 非空(%d bytes)", name, info.Size())
+	}
+	return true, ""
+}
+
 func inspectMarkerFile(path string) (bool, string) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return false, ""
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return true, fmt.Sprintf("%s 不是普通文件", filepath.Base(path))
-	}
-	if info.Size() != 0 {
-		return true, fmt.Sprintf("%s 非空(%d bytes)", filepath.Base(path), info.Size())
-	}
-	return true, ""
+	return inspectMarkerFileInfo(filepath.Base(path), info)
 }
 
 func fileExists(path string) bool {
@@ -467,21 +488,17 @@ func fileExists(path string) bool {
 }
 
 func readOptionalFile(path string) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
+	data, err := os.ReadFile(path)
+	if err == nil {
+		return data, true, nil
 	}
-	if info.IsDir() {
+	if os.IsNotExist(err) {
 		return nil, false, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, true, err
+	if info, serr := os.Lstat(path); serr == nil && info.IsDir() {
+		return nil, false, nil
 	}
-	return data, true, nil
+	return nil, true, err
 }
 
 func rawScalarString(raw json.RawMessage) string {

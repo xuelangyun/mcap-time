@@ -7,7 +7,17 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"sync"
 )
+
+const timingTailPrefetchSize = 512 << 10
+
+var timingTailBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, timingTailPrefetchSize)
+		return &b
+	},
+}
 
 var mcapMagicBytes = []byte{137, 77, 67, 65, 80, 48, 13, 10}
 
@@ -57,10 +67,19 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 		return RecordingTiming{}, fmt.Errorf("文件不是有效 MCAP")
 	}
 
-	footer := make([]byte, 37)
-	if _, err := io.ReadFull(io.NewSectionReader(f, size-37, 37), footer); err != nil {
+	// 一次性顺序预读末尾最多 512 KiB（复用缓冲池避免大目录扫描 GC 抖动），合并 Footer 与 Summary 读取
+	tailWinLen := int64(timingTailPrefetchSize)
+	if size < tailWinLen {
+		tailWinLen = size
+	}
+	tailWinStart := size - tailWinLen
+	bufPtr := timingTailBufPool.Get().(*[]byte)
+	defer timingTailBufPool.Put(bufPtr)
+	tailBuf := (*bufPtr)[:int(tailWinLen)]
+	if _, err := io.ReadFull(io.NewSectionReader(f, tailWinStart, tailWinLen), tailBuf); err != nil {
 		return RecordingTiming{}, fmt.Errorf("读取 MCAP Footer 失败: %w", err)
 	}
+	footer := tailBuf[len(tailBuf)-37:]
 	if footer[0] != 2 || binary.LittleEndian.Uint64(footer[1:9]) != 20 || !bytes.Equal(footer[29:37], mcapMagicBytes) {
 		return RecordingTiming{}, fmt.Errorf("MCAP 缺少有效 Footer，可能尚未写入完成")
 	}
@@ -139,9 +158,22 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 	if summaryStart != 0 {
 		sumLen := summaryEnd - summaryStart
 		if sumLen <= 8*1024*1024 {
-			sumBuf, err := readAt(summaryStart, sumLen)
-			if err != nil {
-				return RecordingTiming{}, err
+			var sumBuf []byte
+			if summaryStart >= uint64(tailWinStart) {
+				sumBuf = tailBuf[summaryStart-uint64(tailWinStart) : summaryEnd-uint64(tailWinStart)]
+			} else {
+				sumBuf = make([]byte, sumLen)
+				prefixEnd := summaryEnd
+				if prefixEnd > uint64(tailWinStart) {
+					prefixEnd = uint64(tailWinStart)
+				}
+				prefixLen := int(prefixEnd - summaryStart)
+				if _, err := io.ReadFull(io.NewSectionReader(f, int64(summaryStart), int64(prefixLen)), sumBuf[:prefixLen]); err != nil {
+					return RecordingTiming{}, fmt.Errorf("MCAP 文件被截断")
+				}
+				if summaryEnd > uint64(tailWinStart) {
+					copy(sumBuf[prefixLen:], tailBuf[:int(summaryEnd-uint64(tailWinStart))])
+				}
 			}
 			off := uint64(0)
 			for off < sumLen {
