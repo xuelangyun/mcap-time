@@ -570,8 +570,30 @@ export function createScanResultsController({
       for (const row of orderedRows) move(row);
     };
 
-    if (orderedRows.length <= 200 && table.startViewTransition) {
-      table.startViewTransition(applyOrder);
+    const prefersReducedMotion = Boolean(
+      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    );
+    if (!prefersReducedMotion && orderedRows.length <= 200 && typeof table.startViewTransition === "function") {
+      // 仅在排序过渡期间临时开启行级 view-transition-name，避免常规浏览和大表常驻命名开销。
+      const seq = Number(table.dataset.sortTransitionSeq || 0) + 1;
+      table.dataset.sortTransitionSeq = String(seq);
+      table.classList.add("is-sorting-transition");
+      const cleanup = () => {
+        if (table.dataset.sortTransitionSeq === String(seq)) {
+          table.classList.remove("is-sorting-transition");
+        }
+      };
+      try {
+        const transition = table.startViewTransition(applyOrder);
+        if (transition?.finished && typeof transition.finished.finally === "function") {
+          transition.finished.catch(() => {}).finally(cleanup);
+        } else {
+          cleanup();
+        }
+      } catch (_) {
+        cleanup();
+        applyOrder();
+      }
     } else {
       applyOrder();
     }

@@ -3452,6 +3452,35 @@ func formatByteSize(n int64) string {
 	}
 }
 
+// ActiveCount 返回当前正在传输的活跃上传任务数（O(1) 轻量查询，不构造全量快照）
+func (m *Manager) ActiveCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	n := len(m.active)
+	m.mu.Unlock()
+	return n
+}
+
+// BusyStatus 返回上传模块当前是否处于忙碌状态及原因（用于更新前校验，避免深拷贝全量快照）
+func (m *Manager) BusyStatus() (bool, string) {
+	if m == nil {
+		return false, ""
+	}
+	m.mu.Lock()
+	activeCount := len(m.active)
+	scanning := m.scanProgress != nil && m.scanProgress.Active
+	m.mu.Unlock()
+	if activeCount > 0 {
+		return true, fmt.Sprintf("当前有 %d 条数据正在上传", activeCount)
+	}
+	if scanning {
+		return true, "正在扫描上传目录"
+	}
+	return false, ""
+}
+
 // State 返回当前上传面板全量状态快照（含最近日志尾）
 func (m *Manager) State() LiveStateSnapshot {
 	snap, _ := m.captureSnapshotForSSE()

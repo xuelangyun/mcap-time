@@ -28,12 +28,15 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let eventSource = null;
   let reconnectTimer = null;
   let noticeTimer = null;
+  let keywordDebounceTimer = null;
   let renderPending = false;
   let progressRenderPending = false;
   let pendingProgressIds = new Set();
   let liveTaskMap = new Map();
   let liveTaskIndexMap = new Map();
   let liveEpisodeIndexMap = new Map();
+  let cachedPendingQcCount = 0;
+  let cachedQcInspectableCount = 0;
   let supplierKeyCache = "";
   let ossConfigDialogKeyCache = "__init__";
   let rootsListKeyCache = "__init__";
@@ -41,7 +44,18 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let pendingSnapshotRender = false;
   let rowCache = new Map();
   let renderedOrder = [];
+  let tableRenderVersion = 0;
   let scanningRoots = false;
+
+  const UPLOAD_TABLE_BATCH_SIZE = 50;
+
+  async function yieldToMain() {
+    if (typeof globalThis.scheduler?.yield === "function") {
+      await globalThis.scheduler.yield();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 
   function setText(node, val) {
     const str = String(val);
@@ -429,10 +443,30 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       renderTable();
     });
 
+    const applyKeywordFilterNow = () => {
+      if (keywordDebounceTimer) {
+        clearTimeout(keywordDebounceTimer);
+        keywordDebounceTimer = null;
+      }
+      const nextKeyword = el.uploadKeywordInput.value.trim().toLowerCase();
+      if (nextKeyword === keyword) return;
+      keyword = nextKeyword;
+      renderTable();
+    };
+
     el.uploadKeywordInput.addEventListener("input", () => {
-      keyword = el.uploadKeywordInput.value.trim().toLowerCase();
-      scheduleRender();
+      if (keywordDebounceTimer) {
+        clearTimeout(keywordDebounceTimer);
+      }
+      const nextKeyword = el.uploadKeywordInput.value.trim().toLowerCase();
+      if (!nextKeyword) {
+        applyKeywordFilterNow();
+        return;
+      }
+      keywordDebounceTimer = setTimeout(applyKeywordFilterNow, 150);
     });
+
+    el.uploadKeywordInput.addEventListener("search", applyKeywordFilterNow);
 
     el.uploadOpenQcBtn?.addEventListener("click", () => {
       qcController.open();
@@ -562,6 +596,11 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     });
 
     window.addEventListener("beforeunload", () => {
+      tableRenderVersion += 1;
+      if (keywordDebounceTimer) {
+        clearTimeout(keywordDebounceTimer);
+        keywordDebounceTimer = null;
+      }
       qcController.close({ beacon: true });
       logPanel.destroy();
       closeEvents();
@@ -699,11 +738,47 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
   }
 
+  function isEpisodeQcInspectable(ep) {
+    return Boolean(ep && !ep.uploaded && !ep.error && ep.fileName);
+  }
+
   function rebuildEpisodeIndex(episodes) {
     liveEpisodeIndexMap = new Map();
+    let pendingCount = 0;
+    let inspectableCount = 0;
     for (let i = 0; i < episodes.length; i += 1) {
-      liveEpisodeIndexMap.set(episodes[i].id, i);
+      const ep = episodes[i];
+      liveEpisodeIndexMap.set(ep.id, i);
+      if (isEpisodeQcInspectable(ep)) {
+        inspectableCount += 1;
+        if (ep.status === "pending") pendingCount += 1;
+      }
     }
+    cachedPendingQcCount = pendingCount;
+    cachedQcInspectableCount = inspectableCount;
+  }
+
+  function upsertEpisodes(list, indexMap, items) {
+    for (const item of items) {
+      const idx = indexMap.get(item.id);
+      if (idx !== undefined && list[idx]?.id === item.id) {
+        const prev = list[idx];
+        if (isEpisodeQcInspectable(prev)) {
+          cachedQcInspectableCount -= 1;
+          if (prev.status === "pending") cachedPendingQcCount -= 1;
+        }
+        list[idx] = item;
+      } else {
+        indexMap.set(item.id, list.length);
+        list.push(item);
+      }
+      if (isEpisodeQcInspectable(item)) {
+        cachedQcInspectableCount += 1;
+        if (item.status === "pending") cachedPendingQcCount += 1;
+      }
+    }
+    if (cachedQcInspectableCount < 0) cachedQcInspectableCount = 0;
+    if (cachedPendingQcCount < 0) cachedPendingQcCount = 0;
   }
 
   function upsertById(list, indexMap, items, valueMap = null) {
@@ -766,7 +841,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     if (Array.isArray(patch.episodes) && patch.episodes.length > 0) {
       if (!liveState.library) liveState.library = { episodes: [] };
       if (!Array.isArray(liveState.library.episodes)) liveState.library.episodes = [];
-      upsertById(liveState.library.episodes, liveEpisodeIndexMap, patch.episodes);
+      upsertEpisodes(liveState.library.episodes, liveEpisodeIndexMap, patch.episodes);
     }
     if (Array.isArray(patch.tasks) && patch.tasks.length > 0) {
       if (!Array.isArray(liveState.tasks)) liveState.tasks = [];
@@ -1155,14 +1230,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     const scanProg = snap.scanProgress;
     const isScanning = Boolean(scanProg?.active);
-    const episodes = Array.isArray(lib.episodes) ? lib.episodes : [];
-    let pendingQcCount = 0;
-    let qcInspectableCount = 0;
-    for (const ep of episodes) {
-      if (!ep || ep.uploaded || ep.error || !ep.fileName) continue;
-      qcInspectableCount++;
-      if (ep.status === "pending") pendingQcCount++;
-    }
+    const pendingQcCount = cachedPendingQcCount;
+    const qcInspectableCount = cachedQcInspectableCount;
     el.uploadChooseRootBtn.disabled = scanningRoots || isScanning;
     el.uploadRefreshLibBtn.disabled = !hasRoots || scanningRoots || isScanning;
     if (el.uploadOpenQcBtn) {
@@ -1593,8 +1662,19 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     return { tr, metricEl, fillEl, curFileEl };
   }
 
+  function pruneRowCache(episodes) {
+    if (rowCache.size <= episodes.length) return;
+    const validIds = new Set(episodes.map((ep) => ep.id));
+    for (const id of rowCache.keys()) {
+      if (!validIds.has(id)) {
+        rowCache.delete(id);
+      }
+    }
+  }
+
   function renderTable() {
     if (!liveState) return;
+    const renderVersion = ++tableRenderVersion;
     const episodes = liveState.library?.episodes || [];
     const taskMap = liveTaskMap;
 
@@ -1701,10 +1781,47 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     }
 
+    const getRootTag = (ep) => (multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "");
+
     if (sameOrder) {
+      let rebuiltCount = 0;
+      const runSameOrderFrom = async (startIndex) => {
+        for (let i = startIndex; i < filtered.length; i++) {
+          const { ep } = filtered[i];
+          const task = liveTaskMap.get(ep.id);
+          const rootTag = getRootTag(ep);
+          const structSig = computeRowStructSig(ep, task, canAct, rootTag);
+          const liveSig = computeRowLiveSig(task);
+          const cached = rowCache.get(ep.id);
+          if (cached && cached.structSig === structSig) {
+            if (cached.liveSig !== liveSig) {
+              patchEpisodeRowLive(cached, task);
+              cached.liveSig = liveSig;
+            }
+            continue;
+          }
+          const built = buildEpisodeRow(ep, task, canAct, rootTag);
+          if (cached?.tr?.parentNode === tbody) {
+            cached.tr.replaceWith(built.tr);
+          } else if (tbody.isConnected) {
+            tbody.appendChild(built.tr);
+          }
+          rowCache.set(ep.id, { ...built, structSig, liveSig });
+          rebuiltCount += 1;
+          if (rebuiltCount % UPLOAD_TABLE_BATCH_SIZE === 0 && i + 1 < filtered.length) {
+            await yieldToMain();
+            if (renderVersion !== tableRenderVersion || !tbody.isConnected) return;
+          }
+        }
+        if (renderVersion === tableRenderVersion) {
+          pruneRowCache(episodes);
+        }
+      };
+
+      // 优先同步处理常规少量变更；仅当同序大规模重建（如登录/锁定态切换）时自动分批让出主线程。
       for (let i = 0; i < filtered.length; i++) {
         const { ep, task } = filtered[i];
-        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
+        const rootTag = getRootTag(ep);
         const structSig = computeRowStructSig(ep, task, canAct, rootTag);
         const liveSig = computeRowLiveSig(task);
         const cached = rowCache.get(ep.id);
@@ -1722,13 +1839,26 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           tbody.appendChild(built.tr);
         }
         rowCache.set(ep.id, { ...built, structSig, liveSig });
+        rebuiltCount += 1;
+        if (rebuiltCount >= UPLOAD_TABLE_BATCH_SIZE && i + 1 < filtered.length) {
+          void yieldToMain().then(() => {
+            if (renderVersion !== tableRenderVersion || !tbody.isConnected) return;
+            return runSameOrderFrom(i + 1);
+          });
+          return;
+        }
       }
-    } else {
+      pruneRowCache(episodes);
+      return;
+    }
+
+    const nextOrder = new Array(filtered.length);
+    const buildChunkFragment = (start, end) => {
       const frag = document.createDocumentFragment();
-      const nextOrder = new Array(filtered.length);
-      for (let i = 0; i < filtered.length; i++) {
-        const { ep, task } = filtered[i];
-        const rootTag = multiRoots && ep.root ? `[${rootNameMap.get(ep.root) || ep.root}] ` : "";
+      for (let i = start; i < end; i++) {
+        const { ep } = filtered[i];
+        const task = liveTaskMap.get(ep.id);
+        const rootTag = getRootTag(ep);
         const structSig = computeRowStructSig(ep, task, canAct, rootTag);
         const liveSig = computeRowLiveSig(task);
         let cached = rowCache.get(ep.id);
@@ -1742,18 +1872,31 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         frag.appendChild(cached.tr);
         nextOrder[i] = ep.id;
       }
-      tbody.replaceChildren(frag);
+      return frag;
+    };
+
+    // 首批同步替换避免白屏闪烁；超过单批上限时按每 50 行让出主线程继续追加，防止多盘大列表阻塞 INP。
+    const firstEnd = Math.min(UPLOAD_TABLE_BATCH_SIZE, filtered.length);
+    renderedOrder = [];
+    tbody.replaceChildren(buildChunkFragment(0, firstEnd));
+
+    if (firstEnd >= filtered.length) {
       renderedOrder = nextOrder;
+      pruneRowCache(episodes);
+      return;
     }
 
-    if (rowCache.size > episodes.length) {
-      const validIds = new Set(episodes.map((ep) => ep.id));
-      for (const id of rowCache.keys()) {
-        if (!validIds.has(id)) {
-          rowCache.delete(id);
-        }
+    void (async () => {
+      for (let start = firstEnd; start < filtered.length; start += UPLOAD_TABLE_BATCH_SIZE) {
+        await yieldToMain();
+        if (renderVersion !== tableRenderVersion || !tbody.isConnected) return;
+        const end = Math.min(start + UPLOAD_TABLE_BATCH_SIZE, filtered.length);
+        tbody.appendChild(buildChunkFragment(start, end));
       }
-    }
+      if (renderVersion !== tableRenderVersion) return;
+      renderedOrder = nextOrder;
+      pruneRowCache(episodes);
+    })();
   }
 
   return {

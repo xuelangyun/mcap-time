@@ -197,7 +197,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		}
 		uploadActive := 0
 		if cfg.Uploader != nil {
-			uploadActive = cfg.Uploader.State().Summary.ActiveCount
+			uploadActive = cfg.Uploader.ActiveCount()
 		}
 		writeJSON(w, http.StatusOK, configResponse{
 			DefaultRoot:        cfg.DefaultRoot,

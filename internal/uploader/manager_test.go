@@ -1483,3 +1483,41 @@ func TestManagerUploadExcludesNonFinMcap(t *testing.T) {
 		t.Fatalf("未生成 .qc_upload.json 回执: %v", err)
 	}
 }
+
+func TestManagerLightweightStatusMethods(t *testing.T) {
+	var nilMgr *Manager
+	if nilMgr.ActiveCount() != 0 {
+		t.Fatalf("nil Manager ActiveCount 应为 0")
+	}
+	if busy, _ := nilMgr.BusyStatus(); busy {
+		t.Fatalf("nil Manager BusyStatus 应为 false")
+	}
+
+	mgr := &Manager{
+		active: make(map[string]*activeTaskHandle),
+	}
+	if got := mgr.ActiveCount(); got != 0 {
+		t.Fatalf("空闲时 ActiveCount 期望 0，实际 %d", got)
+	}
+	if busy, reason := mgr.BusyStatus(); busy || reason != "" {
+		t.Fatalf("空闲时 BusyStatus 期望 (false, \"\")，实际 (%v, %q)", busy, reason)
+	}
+
+	mgr.mu.Lock()
+	mgr.scanProgress = &UploadScanProgress{Active: true}
+	mgr.mu.Unlock()
+	if busy, reason := mgr.BusyStatus(); !busy || reason != "正在扫描上传目录" {
+		t.Fatalf("扫描中 BusyStatus 异常: (%v, %q)", busy, reason)
+	}
+
+	mgr.mu.Lock()
+	mgr.active["task/ep-1"] = &activeTaskHandle{}
+	mgr.active["task/ep-2"] = &activeTaskHandle{}
+	mgr.mu.Unlock()
+	if got := mgr.ActiveCount(); got != 2 {
+		t.Fatalf("活跃上传时 ActiveCount 期望 2，实际 %d", got)
+	}
+	if busy, reason := mgr.BusyStatus(); !busy || reason != "当前有 2 条数据正在上传" {
+		t.Fatalf("活跃上传时 BusyStatus 异常: (%v, %q)", busy, reason)
+	}
+}

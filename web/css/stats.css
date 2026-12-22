@@ -1,0 +1,195 @@
+/* 人员时长统计页 */
+
+.operators-table {
+  width: 100%;
+  min-width: 1400px;
+  table-layout: fixed;
+}
+
+.episodes-table {
+  width: 100%;
+  min-width: 1340px;
+  table-layout: fixed;
+}
+
+.operators-table .num-col {
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.operators-table tbody td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.episodes-table th,
+.episodes-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.episodes-table .ep-col-id,
+.episodes-table .ep-col-task,
+.episodes-table .ep-col-op,
+.episodes-table .ep-col-qc,
+.episodes-table .ep-col-inspector {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.episodes-table .ep-col-time,
+.episodes-table .ep-col-upload-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.episodes-table .ep-col-dur,
+.episodes-table .ep-col-size {
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.episodes-table .ep-col-actions {
+  white-space: nowrap;
+  text-align: center;
+}
+
+.episodes-table .ep-col-op .badge-group,
+.episodes-table .ep-col-qc .badge-group {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.episodes-table .ep-col-op .badge-group > span,
+.episodes-table .ep-col-qc .badge-group > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stats-filter-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.stats-filter-primary,
+.stats-filter-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.45rem 0.6rem;
+}
+
+.stats-more-filters {
+  border-top: 1px dashed var(--border);
+  padding-top: 0.35rem;
+}
+
+.stats-more-filters-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  padding: 0.14rem 0.25rem;
+  border-radius: 5px;
+}
+
+.stats-more-filters-summary::-webkit-details-marker {
+  display: none;
+}
+
+.stats-more-filters-summary::before {
+  content: "▸";
+  display: inline-block;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stats-more-filters-summary::before {
+    transition: transform 0.15s ease;
+  }
+}
+
+.stats-more-filters[open] .stats-more-filters-summary::before {
+  transform: rotate(90deg);
+}
+
+.stats-more-filters-summary:hover {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.stats-more-filters[open] .stats-filter-secondary {
+  margin-top: 0.45rem;
+}
+
+.episodes-sort-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.operator-row {
+  cursor: pointer;
+}
+
+.operator-row:hover td {
+  background: var(--surface-subtle);
+}
+
+.operator-row.is-selected td {
+  background: var(--primary-soft);
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+}
+
+.pagination-info {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.pagination-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.episodes-table-wrapper {
+  max-block-size: min(76vh, 860px);
+  overflow: auto;
+}
+
+.episodes-table th,
+.episodes-table td {
+  white-space: nowrap;
+}
+
+.episodes-table tbody td {
+  padding-block: 0.22rem;
+  line-height: 1.3;
+}
+
+#episodesPagination {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  padding: 0.45rem 0.2rem 0.1rem;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}

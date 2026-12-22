@@ -150,14 +150,7 @@ func main() {
 		CurrentVersion: appVersion,
 		DefaultProxy:   *updateProxy,
 		IsBusy: func() (bool, string) {
-			st := uploadMgr.State()
-			if st.Summary.ActiveCount > 0 {
-				return true, fmt.Sprintf("当前有 %d 条数据正在上传", st.Summary.ActiveCount)
-			}
-			if st.ScanProgress != nil && st.ScanProgress.Active {
-				return true, "正在扫描上传目录"
-			}
-			return false, ""
+			return uploadMgr.BusyStatus()
 		},
 		OnRestart: func() {
 			select {

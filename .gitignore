@@ -1,6 +1,7 @@
 *.db
 *.db-shm
 *.db-wal
+*.db.bak.*
 dist/
 mcap-time
 mcap-time.exe
