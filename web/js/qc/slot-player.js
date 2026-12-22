@@ -60,6 +60,7 @@ export function createSlotPlayerController({
     slot.probeController?.abort();
     slot.probeController = null;
     slot.mediaReady = false;
+    slot.mediaError = false;
     slot.loopCompleted = false;
     slot.lastVideoTime = 0;
     slot.codecLabel = "";
@@ -183,6 +184,7 @@ export function createSlotPlayerController({
       startedAt: "",
       probeController: null,
       mediaReady: false,
+      mediaError: false,
       loopCompleted: false,
       lastVideoTime: 0,
       codecLabel: "",
@@ -291,9 +293,11 @@ export function createSlotPlayerController({
       releaseOnce();
       if (token !== slot.token || !isDialogOpen()) return;
       if (!resp.ok) {
+        slot.mediaError = true;
         slot.placeholderEl.textContent = data.error || `视频探测失败 (${resp.status})`;
         slot.placeholderEl.hidden = false;
         slot.statusBar.textContent = data.error || `探测失败 (${resp.status})`;
+        onSlotMediaChanged?.();
         return;
       }
 
@@ -368,12 +372,14 @@ export function createSlotPlayerController({
               startMP4();
               return;
             }
+            slot.mediaError = true;
             slot.videoEl.hidden = true;
             slot.placeholderEl.hidden = false;
             slot.placeholderEl.textContent = data.codec === "h265" && !data.ffmpegAvailable
               ? "浏览器不支持 H.265 且未检测到 ffmpeg"
               : `播放失败 (${data.codec || "未知"})`;
             slot.statusBar.textContent = slot.placeholderEl.textContent;
+            onSlotMediaChanged?.();
           };
           slot.videoEl.src = playUrl;
           if (shouldAutoPlaySlot(slot)) {
@@ -398,18 +404,22 @@ export function createSlotPlayerController({
       };
       slot.imgEl.onerror = () => {
         if (token !== slot.token) return;
+        slot.mediaError = true;
         slot.imgEl.hidden = true;
         slot.placeholderEl.hidden = false;
         slot.placeholderEl.textContent = "图像流读取失败";
         slot.statusBar.textContent = "图像流读取失败";
+        onSlotMediaChanged?.();
       };
       slot.imgEl.src = `/api/video/play?${playBaseQuery}`;
     } catch (err) {
       releaseOnce();
       if (err?.name === "AbortError" || token !== slot.token) return;
+      slot.mediaError = true;
       slot.placeholderEl.textContent = err?.message || "视频探测失败";
       slot.placeholderEl.hidden = false;
       slot.statusBar.textContent = slot.placeholderEl.textContent;
+      onSlotMediaChanged?.();
     } finally {
       if (slot.probeController === controller) {
         slot.probeController = null;

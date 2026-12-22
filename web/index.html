@@ -773,7 +773,7 @@
   <dialog id="updateDialog" closedby="any" aria-labelledby="updateDialogTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
-        <h2 id="updateDialogTitle">软件更新（GitHub 加速）</h2>
+        <h2 id="updateDialogTitle">软件更新</h2>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭软件更新窗口">关闭</button>
         </form>
@@ -788,31 +788,16 @@
             <dt>最新版本</dt>
             <dd class="mono" id="updateLatestVer">尚未检查</dd>
           </div>
-          <div>
-            <dt>当前平台与包</dt>
-            <dd class="mono" id="updatePlatform">-</dd>
-          </div>
         </dl>
 
         <div class="update-status-row">
           <span id="updateStatusText" class="update-status-text" aria-live="polite">等待检查</span>
-          <a id="updateReleaseLink" class="update-release-link" href="#" target="_blank" rel="noopener noreferrer" hidden>在 GitHub 查看 Release</a>
+          <a id="updateReleaseLink" class="update-release-link" href="#" target="_blank" rel="noopener noreferrer" hidden>查看 Release</a>
         </div>
 
-        <label class="filter-field">
-          <span>GitHub 加速地址前缀（留空按内置列表自动回退）</span>
-          <input type="url" id="updateProxyInput" placeholder="例如 https://gh-proxy.com/（留空自动回退）">
-        </label>
-        <div id="updateProxyPresets" class="update-proxy-presets" role="group" aria-label="常用 GitHub 加速地址">
-          <button type="button" class="chip-btn" data-update-proxy="">自动回退</button>
-          <button type="button" class="chip-btn" data-update-proxy="https://gh-proxy.com/">gh-proxy.com</button>
-          <button type="button" class="chip-btn" data-update-proxy="https://ghfast.top/">ghfast.top</button>
-          <button type="button" class="chip-btn" data-update-proxy="https://mirror.ghproxy.com/">mirror.ghproxy.com</button>
-        </div>
-
-        <div class="update-notes-wrap">
+        <div id="updateNotesWrap" class="update-notes-wrap" hidden>
           <span class="update-notes-title">更新说明</span>
-          <pre id="updateNotes" class="update-notes-box">点击「重新检查」获取 GitHub 最新版本信息。</pre>
+          <pre id="updateNotes" class="update-notes-box"></pre>
         </div>
 
         <div id="updateProgressWrap" class="update-progress-wrap" hidden>
@@ -822,6 +807,19 @@
 
         <p class="exit-note" id="updateEnvNote" hidden></p>
         <p class="error-banner" id="updateError" role="alert" hidden></p>
+
+        <details class="update-advanced">
+          <summary>加速地址设置（默认自动回退）</summary>
+          <div class="update-advanced-body">
+            <input type="url" id="updateProxyInput" placeholder="例如 https://gh-proxy.com/（留空自动回退）" aria-label="GitHub 加速地址前缀">
+            <div id="updateProxyPresets" class="update-proxy-presets" role="group" aria-label="常用 GitHub 加速地址">
+              <button type="button" class="chip-btn" data-update-proxy="">自动回退</button>
+              <button type="button" class="chip-btn" data-update-proxy="https://gh-proxy.com/">gh-proxy.com</button>
+              <button type="button" class="chip-btn" data-update-proxy="https://ghfast.top/">ghfast.top</button>
+              <button type="button" class="chip-btn" data-update-proxy="https://mirror.ghproxy.com/">mirror.ghproxy.com</button>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="dialog-footer dialog-footer-end">
         <div class="dialog-actions">

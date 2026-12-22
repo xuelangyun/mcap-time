@@ -53,6 +53,29 @@ export function createUploadQCController({
   let sessionStats = { pass: 0, fail: 0 };
   const prefetcher = createQCPrefetcher();
   let noticeTimer = null;
+  let syncWaitSlots = new Set();
+  let syncWaitTimer = null;
+
+  function clearSyncWait() {
+    syncWaitSlots.clear();
+    if (syncWaitTimer) {
+      clearTimeout(syncWaitTimer);
+      syncWaitTimer = null;
+    }
+  }
+
+  function maybeFinishSyncStart() {
+    if (syncWaitSlots.size === 0) return;
+    for (const s of Array.from(syncWaitSlots)) {
+      if (!slots.includes(s) || !s.episode || s.decision || s.mediaReady || s.mediaError) {
+        syncWaitSlots.delete(s);
+      }
+    }
+    if (syncWaitSlots.size === 0) {
+      clearSyncWait();
+      restartVideos({ respectPaused: true });
+    }
+  }
 
   function effectiveRateForSlot(slot) {
     return focusedSlotIndex === slot.index ? focusedRate : playbackRate;
@@ -61,10 +84,13 @@ export function createUploadQCController({
   const slotPlayer = createSlotPlayerController({
     isDialogOpen: () => Boolean(el.uploadQcDialog?.open),
     getEffectiveRate: effectiveRateForSlot,
-    shouldAutoPlaySlot: (slot) => !allPaused && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index),
+    shouldAutoPlaySlot: (slot) => !allPaused && syncWaitSlots.size === 0 && (focusedSlotIndex < 0 || focusedSlotIndex === slot.index),
     formatSecHMS,
     QC_LABELS,
-    onSlotMediaChanged: () => updateToolbarUI()
+    onSlotMediaChanged: () => {
+      updateToolbarUI();
+      maybeFinishSyncStart();
+    }
   });
 
   function showError(msg) {
@@ -172,6 +198,7 @@ export function createUploadQCController({
 
   function destroyAllSlots({ beacon = false } = {}) {
     sessionEpoch++;
+    clearSyncWait();
     exitFocusSlot({ resumeOthers: false });
     prefetchActive = false;
     prefetcher.cancel({ beacon, all: true });
@@ -267,6 +294,7 @@ export function createUploadQCController({
   }
 
   function loadNextBatch() {
+    clearSyncWait();
     exitFocusSlot({ resumeOthers: false });
     batchLoadedAt = Date.now();
     let loaded = 0;
@@ -356,6 +384,7 @@ export function createUploadQCController({
 
   function adjustSlotCount(nextCount) {
     if (!VALID_SLOTS.includes(nextCount) || nextCount === slotCount) return;
+    clearSyncWait();
     exitFocusSlot({ resumeOthers: false });
     slotCount = nextCount;
     writeStoredNumber(STORAGE_SLOTS_KEY, slotCount);
@@ -364,6 +393,25 @@ export function createUploadQCController({
       return;
     }
     if (nextCount > slots.length) {
+      // 切换扩容时先将已有视频归零暂停，等新槽位（及仍在加载中的旧槽位）首帧就绪后全部统一从 0:00 同步播放
+      const pendingSync = [];
+      for (const slot of slots) {
+        if (!slot.episode || slot.decision) continue;
+        if (!slot.mediaReady && !slot.mediaError) {
+          pendingSync.push(slot);
+        }
+        if (!slot.videoEl || slot.videoEl.hidden) continue;
+        try {
+          slot.loopCompleted = false;
+          slot.lastVideoTime = 0;
+          slot.card?.classList.remove("is-looped");
+          slot.videoEl.pause();
+          slot.videoEl.currentTime = 0;
+          slotPlayer.syncSlotRateLabel(slot, effectiveRateForSlot(slot));
+        } catch (_) {
+          // 忽略尚未就绪的媒体 seek 异常
+        }
+      }
       const frag = document.createDocumentFragment();
       const added = [];
       for (let i = slots.length; i < nextCount; i++) {
@@ -374,7 +422,21 @@ export function createUploadQCController({
       }
       el.uploadQcGrid.appendChild(frag);
       for (const slot of added) {
-        void slotPlayer.loadEpisodeIntoSlot(slot, popNextEpisode(), activeIds);
+        const nextEp = popNextEpisode();
+        if (nextEp) {
+          pendingSync.push(slot);
+        }
+        void slotPlayer.loadEpisodeIntoSlot(slot, nextEp, activeIds);
+      }
+      if (pendingSync.length === 0) {
+        restartVideos({ respectPaused: true });
+      } else {
+        syncWaitSlots = new Set(pendingSync);
+        syncWaitTimer = setTimeout(() => {
+          clearSyncWait();
+          restartVideos({ respectPaused: true });
+        }, 3000);
+        maybeFinishSyncStart();
       }
       scheduleNextBatchPrefetch();
     } else {
@@ -389,8 +451,11 @@ export function createUploadQCController({
         slotPlayer.releaseSlotMedia(removed);
         removed.card.remove();
       }
-      if (!checkBatchCompleteAndAdvance() && returnedToQueue) {
-        scheduleNextBatchPrefetch();
+      if (!checkBatchCompleteAndAdvance()) {
+        restartVideos({ respectPaused: true });
+        if (returnedToQueue) {
+          scheduleNextBatchPrefetch();
+        }
       }
     }
     updateToolbarUI();
@@ -544,8 +609,10 @@ export function createUploadQCController({
     }
   }
 
-  function restartVideos() {
+  function restartVideos({ respectPaused = false } = {}) {
+    clearSyncWait();
     let restarted = false;
+    const shouldPlay = !respectPaused || !allPaused;
     for (const slot of slots) {
       if (!slot.videoEl || slot.videoEl.hidden || slot.decision) continue;
       if (focusedSlotIndex >= 0 && slot.index !== focusedSlotIndex) continue;
@@ -557,19 +624,24 @@ export function createUploadQCController({
         slot.videoEl.currentTime = 0;
         slot.videoEl.playbackRate = rate;
         slotPlayer.syncSlotRateLabel(slot, rate);
-        slot.videoEl.play().catch(() => {});
+        if (shouldPlay) {
+          slot.videoEl.play().catch(() => {});
+        } else {
+          slot.videoEl.pause();
+        }
         restarted = true;
       } catch (_) {
         // 忽略尚未就绪的媒体 seek 异常
       }
     }
-    if (restarted && allPaused) {
+    if (restarted && !respectPaused && allPaused) {
       allPaused = false;
       updateToolbarUI();
     }
   }
 
   function toggleAllPlayPause() {
+    clearSyncWait();
     allPaused = !allPaused;
     for (const slot of slots) {
       if (!slot.videoEl || slot.videoEl.hidden) continue;

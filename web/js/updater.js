@@ -80,9 +80,6 @@ export function createUpdaterController({ el, formatBytes, getPageBusyReason, on
     if (el.updateLatestVer) {
       el.updateLatestVer.textContent = st.latest?.tagName || (st.phase === "checking" ? "检查中…" : "尚未检查");
     }
-    if (el.updatePlatform) {
-      el.updatePlatform.textContent = `${st.goos || ""}/${st.goarch || ""}${st.latest?.assetName ? ` · ${st.latest.assetName}` : ""}`;
-    }
     if (el.updateReleaseLink) {
       if (st.latest?.htmlUrl) {
         el.updateReleaseLink.href = st.latest.htmlUrl;
@@ -92,8 +89,11 @@ export function createUpdaterController({ el, formatBytes, getPageBusyReason, on
       }
     }
     if (el.updateNotes) {
-      const body = st.latest?.body || "";
-      el.updateNotes.textContent = body || (st.latest ? "本次发布未附带额外说明，可点击上方 Release 链接查看提交记录。" : "点击「重新检查」获取 GitHub 最新版本信息。");
+      const body = (st.latest?.body || "").trim();
+      el.updateNotes.textContent = body;
+      if (el.updateNotesWrap) {
+        el.updateNotesWrap.hidden = !body;
+      }
     }
 
     const busyReason = currentBusyReason(st);

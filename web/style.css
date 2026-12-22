@@ -3920,10 +3920,10 @@ dialog.qc-dialog::backdrop {
 
 .update-meta-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.6rem;
   margin: 0;
-  padding: 0.65rem 0.75rem;
+  padding: 0.55rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-alt, var(--surface));
@@ -3966,6 +3966,35 @@ dialog.qc-dialog::backdrop {
   text-decoration: underline;
 }
 
+.update-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: 0.55rem;
+}
+
+.update-advanced summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.update-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+}
+
+.update-advanced-body input {
+  width: 100%;
+  padding: 0.42rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
 .update-proxy-presets {
   display: flex;
   flex-wrap: wrap;
@@ -3976,6 +4005,11 @@ dialog.qc-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
+}
+
+.update-notes-wrap[hidden],
+.update-progress-wrap[hidden] {
+  display: none;
 }
 
 .update-notes-title {
