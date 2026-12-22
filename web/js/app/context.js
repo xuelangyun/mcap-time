@@ -86,7 +86,6 @@ export const el = {
   pathTags: document.getElementById("pathTags"),
   clearPathsBtn: document.getElementById("clearPathsBtn"),
   browseBtn: document.getElementById("browseBtn"),
-  emptyBrowseBtn: document.getElementById("emptyBrowseBtn"),
   scanBtn: document.getElementById("scanBtn"),
   scanProgressWrap: document.getElementById("scanProgressWrap"),
   scanProgressLabel: document.getElementById("scanProgressLabel"),

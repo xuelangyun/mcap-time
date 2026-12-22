@@ -120,10 +120,6 @@ function bindEvents() {
 
   el.shutdownConfirmBtn.addEventListener("click", requestSafeShutdown);
 
-  el.emptyBrowseBtn?.addEventListener("click", () => {
-    el.browseBtn.click();
-  });
-
   el.scanForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     await runScan();
