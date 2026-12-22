@@ -3711,6 +3711,12 @@ dialog.qc-dialog::backdrop {
   height: auto;
 }
 
+.qc-grid[data-slots="1"] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
+}
+
 .qc-grid[data-slots="2"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: minmax(0, 1fr);
@@ -3729,11 +3735,13 @@ dialog.qc-dialog::backdrop {
   align-content: stretch;
 }
 
+.qc-grid[data-slots="1"]:not(.is-focus-mode) .qc-card,
 .qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-card,
 .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-card {
   min-height: 0;
 }
 
+.qc-grid[data-slots="1"]:not(.is-focus-mode) .qc-stage,
 .qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-stage,
 .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage {
   flex: 1 1 auto;
@@ -3905,6 +3913,7 @@ dialog.qc-dialog::backdrop {
 }
 
 @media (max-width: 760px) {
+  .qc-grid[data-slots="1"],
   .qc-grid[data-slots="2"],
   .qc-grid[data-slots="3"],
   .qc-grid[data-slots="4"] {
@@ -3913,6 +3922,7 @@ dialog.qc-dialog::backdrop {
     align-content: start;
   }
 
+  .qc-grid[data-slots="1"]:not(.is-focus-mode) .qc-stage,
   .qc-grid[data-slots="2"]:not(.is-focus-mode) .qc-stage,
   .qc-grid[data-slots="3"]:not(.is-focus-mode) .qc-stage,
   .qc-grid[data-slots="4"]:not(.is-focus-mode) .qc-stage {

@@ -244,7 +244,9 @@ export function createUploadQCController({
 
   function scheduleNextBatchPrefetch() {
     if (!el.uploadQcDialog?.open) return;
-    const nextFiles = peekNextBatchFilesFromQueue(queue, getEpisodes(), slotCount, {
+    // 1 路模式预热下 2 条，确保连续快速判定时仍保持零等待秒开
+    const prefetchCount = Math.max(slotCount, 2);
+    const nextFiles = peekNextBatchFilesFromQueue(queue, getEpisodes(), prefetchCount, {
       activeIds,
       skippedIds,
       scopeMode,

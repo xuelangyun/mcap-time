@@ -403,13 +403,19 @@ func (c *Coordinator) Prefetch(items []PrefetchItem, workerFn func(context.Conte
 	if workerFn == nil || len(items) == 0 {
 		return
 	}
-	// 拷贝并过滤空路径
+	// 拷贝并过滤空路径，记录本轮需要保留预热的目标路径集合
 	clean := make([]PrefetchItem, 0, len(items))
+	keepPaths := make(map[string]struct{}, len(items))
 	for _, it := range items {
 		if it.FilePath == "" {
 			continue
 		}
 		clean = append(clean, it)
+		norm := filepath.Clean(it.FilePath)
+		if runtime.GOOS == "windows" {
+			norm = strings.ToLower(norm)
+		}
+		keepPaths[norm] = struct{}{}
 	}
 	if len(clean) == 0 {
 		return
@@ -424,6 +430,22 @@ func (c *Coordinator) Prefetch(items []PrefetchItem, workerFn func(context.Conte
 	c.prefetchSeq++
 	seq := c.prefetchSeq
 	c.prefetchMu.Unlock()
+
+	// 同步中止上一轮已进入 DoMP4Prefetch 但不在新批次里的纯后台读盘任务，避免连切批次时叠加读盘
+	c.sfMu.Lock()
+	for key, call := range c.sfInflight {
+		if !call.prefetchOnly || call.cancel == nil {
+			continue
+		}
+		norm := filepath.Clean(key.FilePath)
+		if runtime.GOOS == "windows" {
+			norm = strings.ToLower(norm)
+		}
+		if _, keep := keepPaths[norm]; !keep {
+			call.cancel()
+		}
+	}
+	c.sfMu.Unlock()
 
 	workers := c.cfg.PrefetchWorkers
 	if workers > len(clean) {

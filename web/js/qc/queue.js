@@ -4,7 +4,7 @@
 
 export const STORAGE_SLOTS_KEY = "mcap-time:qc-slots";
 export const STORAGE_RATE_KEY = "mcap-time:qc-rate";
-export const VALID_SLOTS = [2, 3, 4];
+export const VALID_SLOTS = [1, 2, 3, 4];
 export const VALID_RATES = [1, 1.5, 2, 3, 4, 6, 8];
 export const BATCH_ENTER_COOLDOWN_MS = 500;
 

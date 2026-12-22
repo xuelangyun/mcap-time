@@ -142,18 +142,25 @@ func rbspFromNAL(nal []byte) []byte {
 
 // splitNALUnits 将 Annex-B（起始码分隔）或 4 字节大端长度前缀码流拆分为独立 NALU 列表
 func splitNALUnits(payload []byte) [][]byte {
+	return splitNALUnitsInto(payload, nil)
+}
+
+// splitNALUnitsInto 将码流拆分为独立 NALU 列表并复用调用方切片底层数组
+func splitNALUnitsInto(payload []byte, dst [][]byte) [][]byte {
 	if len(payload) < 4 {
-		return nil
+		return dst[:0]
 	}
 	if hasAnnexBStartCode(payload) {
-		return splitAnnexBNALUs(payload)
+		return splitAnnexBNALUsInto(payload, dst)
 	}
-	if nalus, ok := splitLengthPrefixedNALUs(payload); ok {
+	if nalus, ok := splitLengthPrefixedNALUsInto(payload, dst); ok {
 		return nalus
 	}
 	// 某些帧可能前面带有非起始码前缀，回退扫描内嵌 Annex-B 起始码
-	return splitAnnexBNALUs(payload)
+	return splitAnnexBNALUsInto(payload, dst)
 }
+
+var annexB3ByteStartCode = []byte{0, 0, 1}
 
 // hasAnnexBStartCode 判断字节流头部是否包含 3 字节或 4 字节 Annex-B 起始码
 func hasAnnexBStartCode(data []byte) bool {
@@ -165,27 +172,29 @@ func hasAnnexBStartCode(data []byte) bool {
 
 // splitAnnexBNALUs 按 0x000001 / 0x00000001 起始码切分 Annex-B 码流
 func splitAnnexBNALUs(data []byte) [][]byte {
-	var nalus [][]byte
+	return splitAnnexBNALUsInto(data, nil)
+}
+
+// splitAnnexBNALUsInto 使用 SIMD 加速的 bytes.Index 查找 0x000001 / 0x00000001 起始码切分 Annex-B 码流
+func splitAnnexBNALUsInto(data []byte, dst [][]byte) [][]byte {
+	nalus := dst[:0]
 	i := 0
 	nalStart := -1
 	for i < len(data) {
-		scLen := 0
-		if i+3 <= len(data) && data[i] == 0 && data[i+1] == 0 {
-			if data[i+2] == 1 {
-				scLen = 3
-			} else if i+4 <= len(data) && data[i+2] == 0 && data[i+3] == 1 {
-				scLen = 4
-			}
+		idx := bytes.Index(data[i:], annexB3ByteStartCode)
+		if idx < 0 {
+			break
 		}
-		if scLen > 0 {
-			if nalStart >= 0 && i > nalStart {
-				nalus = append(nalus, data[nalStart:i])
-			}
-			i += scLen
-			nalStart = i
-			continue
+		p := i + idx
+		scStart := p
+		if p > i && data[p-1] == 0 {
+			scStart = p - 1
 		}
-		i++
+		if nalStart >= 0 && scStart > nalStart {
+			nalus = append(nalus, data[nalStart:scStart])
+		}
+		i = p + 3
+		nalStart = i
 	}
 	if nalStart >= 0 && nalStart < len(data) {
 		nalus = append(nalus, data[nalStart:])
@@ -195,7 +204,11 @@ func splitAnnexBNALUs(data []byte) [][]byte {
 
 // splitLengthPrefixedNALUs 尝试按 4 字节大端长度前缀切分 AVCC/HVCC 码流
 func splitLengthPrefixedNALUs(data []byte) ([][]byte, bool) {
-	var nalus [][]byte
+	return splitLengthPrefixedNALUsInto(data, nil)
+}
+
+func splitLengthPrefixedNALUsInto(data []byte, dst [][]byte) ([][]byte, bool) {
+	nalus := dst[:0]
 	offset := 0
 	for offset+4 <= len(data) {
 		n := int(binary.BigEndian.Uint32(data[offset : offset+4]))
@@ -259,7 +272,8 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 
 	type parsedFrame struct {
 		logTimeNS  uint64
-		avccData   []byte
+		mdatStart  int
+		size       uint32
 		isKeyframe bool
 	}
 
@@ -275,15 +289,22 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 		*dst = append(*dst, cp)
 	}
 
+	estMdatBytes := 0
+	for _, s := range samples {
+		estMdatBytes += len(s.data) + 4
+	}
+	mdatBuf := make([]byte, 0, estMdatBytes)
 	frames := make([]parsedFrame, 0, len(samples))
+	nalusBuf := make([][]byte, 0, 8)
 	firstKeyframeIdx := -1
 
 	for _, s := range samples {
-		nalus := splitNALUnits(s.data)
+		nalus := splitNALUnitsInto(s.data, nalusBuf)
 		if len(nalus) == 0 {
 			continue
 		}
-		var frameBuf bytes.Buffer
+		nalusBuf = nalus
+		frameStart := len(mdatBuf)
 		isKey := false
 
 		for _, nal := range nalus {
@@ -322,13 +343,12 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 					isKey = true
 				}
 			}
-			var lenBuf [4]byte
-			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(nal)))
-			frameBuf.Write(lenBuf[:])
-			frameBuf.Write(nal)
+			mdatBuf = binary.BigEndian.AppendUint32(mdatBuf, uint32(len(nal)))
+			mdatBuf = append(mdatBuf, nal...)
 		}
 
-		if frameBuf.Len() == 0 {
+		frameLen := len(mdatBuf) - frameStart
+		if frameLen == 0 {
 			continue
 		}
 		if isKey && firstKeyframeIdx < 0 {
@@ -336,7 +356,8 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 		}
 		frames = append(frames, parsedFrame{
 			logTimeNS:  s.logTimeNS,
-			avccData:   frameBuf.Bytes(),
+			mdatStart:  frameStart,
+			size:       uint32(frameLen),
 			isKeyframe: isKey,
 		})
 	}
@@ -348,6 +369,8 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	if firstKeyframeIdx > 0 {
 		frames = frames[firstKeyframeIdx:]
 	}
+	mdatPayload := mdatBuf[frames[0].mdatStart:]
+	mdatPayloadSize := uint64(len(mdatPayload))
 
 	if len(spsList) == 0 {
 		return nil, fmt.Errorf("%s 码流中缺少 SPS 参数集，无法封装 MP4", stringsUpper(codec))
@@ -377,14 +400,14 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	}
 	durations, totalTicks := computeSampleDurations(times)
 
-	// 计算同步帧编号（1-based）及总 mdat 负载长度
+	// 计算同步帧编号（1-based）及每帧样本长度
 	syncSamples := make([]uint32, 0, len(frames)/15+1)
-	var mdatPayloadSize uint64
+	sampleSizes := make([]uint32, len(frames))
 	for i, f := range frames {
 		if f.isKeyframe {
 			syncSamples = append(syncSamples, uint32(i+1))
 		}
-		mdatPayloadSize += uint64(len(f.avccData))
+		sampleSizes[i] = f.size
 	}
 
 	ftypBox := buildFtypBox(codec)
@@ -403,10 +426,6 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 	}
 
 	// 先以占位偏移生成 moov 确定精确长度，再用最终 chunkOffset 重建 moov
-	sampleSizes := make([]uint32, len(frames))
-	for i, f := range frames {
-		sampleSizes[i] = uint32(len(f.avccData))
-	}
 	draftMoov := buildMoovBox(trackInfo, codecConfigBox, totalTicks, durations, syncSamples, sampleSizes, 0)
 	chunkOffset := uint64(len(ftypBox)) + uint64(len(draftMoov)) + mdatHeaderLen
 	moovBox := buildMoovBox(trackInfo, codecConfigBox, totalTicks, durations, syncSamples, sampleSizes, chunkOffset)
@@ -428,9 +447,7 @@ func buildMP4FromSamples(codec string, samples []videoSample) ([]byte, error) {
 		copy(hdr[4:8], "mdat")
 		out = append(out, hdr[:]...)
 	}
-	for _, f := range frames {
-		out = append(out, f.avccData...)
-	}
+	out = append(out, mdatPayload...)
 	return out, nil
 }
 

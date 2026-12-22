@@ -66,9 +66,14 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 	}
 
 	summaryStart := binary.LittleEndian.Uint64(footer[9:17])
+	summaryOffsetStart := binary.LittleEndian.Uint64(footer[17:25])
 	dataLimit := uint64(size - 37)
 	if summaryStart != 0 && (summaryStart < 8 || summaryStart >= dataLimit) {
 		return RecordingTiming{}, fmt.Errorf("MCAP 索引地址无效")
+	}
+	summaryEnd := dataLimit
+	if summaryStart != 0 && summaryOffsetStart > summaryStart && summaryOffsetStart <= dataLimit {
+		summaryEnd = summaryOffsetStart
 	}
 
 	var (
@@ -132,7 +137,7 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 	}
 
 	if summaryStart != 0 {
-		sumLen := dataLimit - summaryStart
+		sumLen := summaryEnd - summaryStart
 		if sumLen <= 8*1024*1024 {
 			sumBuf, err := readAt(summaryStart, sumLen)
 			if err != nil {
@@ -170,10 +175,13 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 						return RecordingTiming{}, err
 					}
 				}
+				if hasTiming {
+					break
+				}
 				off += 9 + recLen
 			}
 		} else {
-			err := scanRecords(summaryStart, dataLimit, func(op byte, payloadOff, recLen uint64) (bool, error) {
+			err := scanRecords(summaryStart, summaryEnd, func(op byte, payloadOff, recLen uint64) (bool, error) {
 				switch op {
 				case 11:
 					if recLen < 46 {
@@ -190,6 +198,7 @@ func ReadRecordingTiming(filePath string) (RecordingTiming, error) {
 						}
 						timing = t
 						hasTiming = true
+						return false, nil
 					}
 				case 8:
 					if recLen < 36 {

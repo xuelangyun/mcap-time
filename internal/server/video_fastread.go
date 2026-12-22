@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -21,6 +22,8 @@ const (
 	mcapMessageHeaderBytes      = 31 // op(1)+len(8)+chID(2)+seq(4)+logTime(8)+pubTime(8)
 	mcapMessageFixedBodyBytes   = 22 // chID(2)+seq(4)+logTime(8)+pubTime(8)
 	maxFastReadMessageIndexSize = 16 << 20
+	fastMsgIndexProbeBytes      = 4 << 10  // 单次试读 4 KiB 覆盖绝大多数 Chunk 的 MessageIndex，合并头+体 2 次系统调用为 1 次
+	fastMessageProbeBytes       = 64 << 10 // 单次试读 64 KiB 覆盖 90%+ 视频帧，合并头+体 2 次 ReadAt 为 1 次
 )
 
 type uncompressedTopicPlan struct {
@@ -116,47 +119,71 @@ func readUncompressedChunkRecordsStart(f *os.File, ci *mcap.ChunkIndex, hdrBuf [
 }
 
 // readChannelMessageIndex 读取指定通道在单个 Chunk 内的 MessageIndex 原始字节表（每项 16 字节：ts + offset）。
-func readChannelMessageIndex(f *os.File, idxOffset uint64, targetCh uint16, hdrBuf []byte, idxBuf *[]byte) ([]byte, bool) {
-	if _, err := f.ReadAt(hdrBuf[:mcapMsgIndexHeaderBytes], int64(idxOffset)); err != nil {
+// 采用单次 4 KiB 试读将头+表体合并为 1 次 ReadAt，超出时仅补读尾段。
+func readChannelMessageIndex(f *os.File, idxOffset uint64, targetCh uint16, idxBuf *[]byte) ([]byte, bool) {
+	if cap(*idxBuf) < fastMsgIndexProbeBytes {
+		*idxBuf = make([]byte, fastMsgIndexProbeBytes)
+	}
+	probe := (*idxBuf)[:fastMsgIndexProbeBytes]
+	n, err := f.ReadAt(probe, int64(idxOffset))
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, false
 	}
-	if hdrBuf[0] != mcapOpMessageIndex {
+	if n < mcapMsgIndexHeaderBytes {
 		return nil, false
 	}
-	chID := binary.LittleEndian.Uint16(hdrBuf[9:11])
+	if probe[0] != mcapOpMessageIndex {
+		return nil, false
+	}
+	chID := binary.LittleEndian.Uint16(probe[9:11])
 	if chID != targetCh {
 		return nil, false
 	}
-	entriesLen := int(binary.LittleEndian.Uint32(hdrBuf[11:15]))
+	entriesLen := int(binary.LittleEndian.Uint32(probe[11:15]))
 	if entriesLen < 0 || entriesLen%16 != 0 || entriesLen > maxFastReadMessageIndexSize {
 		return nil, false
 	}
 	if entriesLen == 0 {
 		return nil, true
 	}
-	if cap(*idxBuf) < entriesLen {
-		*idxBuf = make([]byte, entriesLen)
+	totalNeeded := mcapMsgIndexHeaderBytes + entriesLen
+	if n >= totalNeeded {
+		return probe[mcapMsgIndexHeaderBytes:totalNeeded], true
 	}
-	buf := (*idxBuf)[:entriesLen]
-	if _, err := f.ReadAt(buf, int64(idxOffset)+mcapMsgIndexHeaderBytes); err != nil {
+	if cap(*idxBuf) < totalNeeded {
+		grown := make([]byte, totalNeeded)
+		copy(grown, probe[:n])
+		*idxBuf = grown
+	}
+	full := (*idxBuf)[:totalNeeded]
+	if _, err := f.ReadAt(full[n:totalNeeded], int64(idxOffset)+int64(n)); err != nil {
 		return nil, false
 	}
-	return buf, true
+	return full[mcapMsgIndexHeaderBytes:totalNeeded], true
 }
 
 // readMessageRecordAt 从绝对文件偏移精准读取单条 Message 记录的 logTime 与 payload（复用调用方缓冲区）。
-func readMessageRecordAt(f *os.File, absOffset int64, targetCh uint16, msgHdr []byte, dataBuf *[]byte) (uint64, []byte, bool) {
-	if _, err := f.ReadAt(msgHdr[:mcapMessageHeaderBytes], absOffset); err != nil {
+// 采用单次 64 KiB 试读将 31B 头 + 帧体合并为 1 次 ReadAt，超长关键帧仅补读尾段。
+func readMessageRecordAt(f *os.File, absOffset int64, targetCh uint16, dataBuf *[]byte) (uint64, []byte, bool) {
+	if cap(*dataBuf) < fastMessageProbeBytes {
+		*dataBuf = make([]byte, fastMessageProbeBytes)
+	}
+	probe := (*dataBuf)[:fastMessageProbeBytes]
+	n, err := f.ReadAt(probe, absOffset)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, nil, false
 	}
-	if msgHdr[0] != mcapOpMessage {
+	if n < mcapMessageHeaderBytes {
 		return 0, nil, false
 	}
-	recLen := binary.LittleEndian.Uint64(msgHdr[1:9])
+	if probe[0] != mcapOpMessage {
+		return 0, nil, false
+	}
+	recLen := binary.LittleEndian.Uint64(probe[1:9])
 	if recLen < mcapMessageFixedBodyBytes {
 		return 0, nil, false
 	}
-	chID := binary.LittleEndian.Uint16(msgHdr[9:11])
+	chID := binary.LittleEndian.Uint16(probe[9:11])
 	if chID != targetCh {
 		return 0, nil, false
 	}
@@ -165,18 +192,24 @@ func readMessageRecordAt(f *os.File, absOffset int64, targetCh uint16, msgHdr []
 		return 0, nil, false
 	}
 	dataLen := int(dataLenU64)
-	logTime := binary.LittleEndian.Uint64(msgHdr[15:23])
+	logTime := binary.LittleEndian.Uint64(probe[15:23])
 	if dataLen == 0 {
 		return logTime, nil, true
 	}
-	if cap(*dataBuf) < dataLen {
-		*dataBuf = make([]byte, dataLen)
+	totalNeeded := mcapMessageHeaderBytes + dataLen
+	if n >= totalNeeded {
+		return logTime, probe[mcapMessageHeaderBytes:totalNeeded], true
 	}
-	payload := (*dataBuf)[:dataLen]
-	if _, err := f.ReadAt(payload, absOffset+mcapMessageHeaderBytes); err != nil {
+	if cap(*dataBuf) < totalNeeded {
+		grown := make([]byte, totalNeeded)
+		copy(grown, probe[:n])
+		*dataBuf = grown
+	}
+	full := (*dataBuf)[:totalNeeded]
+	if _, err := f.ReadAt(full[n:totalNeeded], absOffset+int64(n)); err != nil {
 		return 0, nil, false
 	}
-	return logTime, payload, true
+	return logTime, full[mcapMessageHeaderBytes:totalNeeded], true
 }
 
 // probeFirstTopicFrameFast 对无压缩 MCAP 使用 MessageIndex + ReadAt 仅读取首条左眼消息完成探测。
@@ -191,24 +224,29 @@ func probeFirstTopicFrameFast(f *os.File, reader *mcap.Reader, topic string) (vi
 	}
 
 	var hdrBuf [64]byte
-	var msgHdr [mcapMessageHeaderBytes]byte
 	var idxBuf []byte
 	var dataBuf []byte
 	matchedMsgs := 0
 	var lastErr error
 
-	for _, ci := range plan.chunks {
-		recordsStart, ok := readUncompressedChunkRecordsStart(f, ci, hdrBuf[:])
-		if !ok {
-			return videoProbeResponse{}, mediaFrame{}, false, nil
+	for idx, ci := range plan.chunks {
+		var recordsStart int64
+		if idx == 0 {
+			var ok bool
+			recordsStart, ok = readUncompressedChunkRecordsStart(f, ci, hdrBuf[:])
+			if !ok {
+				return videoProbeResponse{}, mediaFrame{}, false, nil
+			}
+		} else {
+			recordsStart = int64(ci.ChunkStartOffset) + mcapChunkHeaderFixedBytes
 		}
-		idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, hdrBuf[:], &idxBuf)
+		idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, &idxBuf)
 		if !ok {
 			return videoProbeResponse{}, mediaFrame{}, false, nil
 		}
 		for pos := 0; pos+16 <= len(idxEntries); pos += 16 {
 			msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
-			_, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, msgHdr[:], &dataBuf)
+			_, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, &dataBuf)
 			if !ok {
 				return videoProbeResponse{}, mediaFrame{}, false, nil
 			}
@@ -256,7 +294,6 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 	}
 
 	var hdrBuf [64]byte
-	var msgHdr [mcapMessageHeaderBytes]byte
 	var idxBuf []byte
 	var dataBuf []byte
 	var arena []byte
@@ -266,17 +303,23 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 	matchedMsgs := 0
 	var lastErr error
 
-	for _, ci := range plan.chunks {
+	for idx, ci := range plan.chunks {
 		select {
 		case <-ctx.Done():
 			return videoProbeResponse{}, nil, true, ctx.Err()
 		default:
 		}
-		recordsStart, ok := readUncompressedChunkRecordsStart(f, ci, hdrBuf[:])
-		if !ok {
-			return videoProbeResponse{}, nil, false, nil
+		var recordsStart int64
+		if idx == 0 {
+			var ok bool
+			recordsStart, ok = readUncompressedChunkRecordsStart(f, ci, hdrBuf[:])
+			if !ok {
+				return videoProbeResponse{}, nil, false, nil
+			}
+		} else {
+			recordsStart = int64(ci.ChunkStartOffset) + mcapChunkHeaderFixedBytes
 		}
-		idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, hdrBuf[:], &idxBuf)
+		idxEntries, ok := readChannelMessageIndex(f, ci.MessageIndexOffsets[plan.channelID], plan.channelID, &idxBuf)
 		if !ok {
 			return videoProbeResponse{}, nil, false, nil
 		}
@@ -289,7 +332,7 @@ func probeAndCollectVideoSamplesFast(ctx context.Context, f *os.File, reader *mc
 				}
 			}
 			msgOff := binary.LittleEndian.Uint64(idxEntries[pos+8 : pos+16])
-			logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, msgHdr[:], &dataBuf)
+			logTime, payload, ok := readMessageRecordAt(f, recordsStart+int64(msgOff), plan.channelID, &dataBuf)
 			if !ok {
 				return videoProbeResponse{}, nil, false, nil
 			}
