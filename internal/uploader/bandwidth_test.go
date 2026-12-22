@@ -126,3 +126,33 @@ func TestMeterWindowSmoothingAndReset(t *testing.T) {
 		t.Fatalf("5s 窗口速率异常: got=%.0f", spd5)
 	}
 }
+
+func TestMeterHighFrequencyStreamingAccuracy(t *testing.T) {
+	// 模拟流式 32 KiB 回调每 10ms 持续写入 1.2s，验证 0.5s 短窗不会因为原地覆盖末点时间戳而枯竭归零
+	m := NewMeterWithWindow(5.0)
+	const chunkBytes = 100 * 1024 // 100 KiB / 10ms => ~10 MiB/s
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	endAt := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(endAt) {
+		<-ticker.C
+		m.Add(chunkBytes)
+	}
+
+	m.mu.Lock()
+	points := len(m.q)
+	m.mu.Unlock()
+	if points < 8 {
+		t.Fatalf("高频流式写入 1.2s 后应保留多个 100ms 采样桶，实际仅 %d 个点", points)
+	}
+
+	spdShort := m.SpeedWindow(0.5)
+	if spdShort < 5*1024*1024 || spdShort > 16*1024*1024 {
+		t.Fatalf("高频流式写入下 0.5s 实时速率异常（不应归零或失真）: got=%.2f MiB/s", spdShort/(1024*1024))
+	}
+	spdFull := m.SpeedWindow(1.0)
+	if spdFull < 5*1024*1024 || spdFull > 16*1024*1024 {
+		t.Fatalf("高频流式写入下 1.0s 速率异常: got=%.2f MiB/s", spdFull/(1024*1024))
+	}
+}

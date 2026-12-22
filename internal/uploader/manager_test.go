@@ -2085,3 +2085,178 @@ func TestCloudLeaseSoftGraceAndHardLockUpgrade(t *testing.T) {
 		t.Fatalf("缺少租约恢复日志: %s", joined2)
 	}
 }
+
+func TestManagerManifestMismatchFallbackToFullEpisodeFolder(t *testing.T) {
+	mockOSS := newMockOSSServer()
+	ossSrv := httptest.NewServer(mockOSS)
+	defer ossSrv.Close()
+
+	var authMu sync.Mutex
+	var authAttemptManifests [][]ManifestEntry
+	var completed atomic.Bool
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_, _ = w.Write([]byte(`{
+				"requiredVersion":"1.2.19",
+				"latestVersion":"1.2.19",
+				"leaseSeconds":30,
+				"locked":false,
+				"automaticAcceptance":false,
+				"suppliers":[{"name":"TestSupplier","abbr":"testsup"}]
+			}`))
+		case "/api/login":
+			_, _ = w.Write([]byte(`{
+				"token":"tok-full-fallback",
+				"user":{"id":"user-fb","username":"inspector-fb","supplier":"TestSupplier","supplierAbbr":"testsup"}
+			}`))
+		case "/api/bootstrap":
+			_, _ = w.Write([]byte(`{
+				"user":{"id":"user-fb","username":"inspector-fb","supplier":"TestSupplier","supplierAbbr":"testsup"},
+				"tasks":[{"id":"PRT-001","name":"Task 1"}],
+				"items":[],
+				"metaDefaults":{}
+			}`))
+		case "/api/packages", "/api/uploads/progress":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Reviews: []CloudReviewRecord{
+					{
+						ID:       "rev-fb-01",
+						SourceID: "PRT-001/ep-fb-01",
+						Status:   "pass",
+						UserID:   "user-fb",
+					},
+				},
+			})
+		case "/api/uploads/authorize":
+			var req UploadAuthorizeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			authMu.Lock()
+			authAttemptManifests = append(authAttemptManifests, append([]ManifestEntry(nil), req.Manifest...))
+			authMu.Unlock()
+
+			// 模拟云端已按原版全目录清单登记了包含 SYNC.mcap 的文件列表：
+			// 首次过滤清单缺少 SYNC.mcap 时拒绝，回退整文件夹清单后放行授权。
+			hasSync := false
+			for _, item := range req.Manifest {
+				if item.Path == "ep-fb-01.SYNC.mcap" {
+					hasSync = true
+					break
+				}
+			}
+			if !hasSync {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"采集原始文件与已登记清单不同，请核对原始文件；数据和上传断点已保留"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"uploadId":"up-fb-01",
+				"status":"uploading",
+				"resumed":true,
+				"bucket":"prt-embodied-data",
+				"region":"cn-beijing",
+				"endpoint":"oss-cn-beijing.aliyuncs.com",
+				"prefix":"testsup/PRT-001/ep-fb-01/",
+				"credentials":{"accessKeyId":"ak-fb","accessKeySecret":"sk-fb","securityToken":"sts-fb"}
+			}`))
+		case "/api/uploads/up-fb-01/complete":
+			completed.Store(true)
+			_, _ = w.Write([]byte(`{"upload":{"id":"up-fb-01","status":"complete","completedAt":"2026-12-22T15:00:00Z"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dataRoot := t.TempDir()
+	epDir := filepath.Join(dataRoot, "PRT-001", "ep-fb-01")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "ep-fb-01.FIN.mcap"), []byte("fin-mcap-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "ep-fb-01.SYNC.mcap"), []byte("sync-mcap-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"ep-fb-01","task-id":"PRT-001"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"status":"pass","episode_uuid":"ep-fb-01"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:            t.TempDir(),
+		CloudHTTPClient:     cloudSrv.Client(),
+		OSSHTTPClient:       ossSrv.Client(),
+		OverrideOSSEndpoint: ossSrv.URL,
+		UseOSSPathStyle:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:        cloudSrv.URL,
+		ClientVersion: "1.2.19",
+		Concurrency:   1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector-fb", Password: "password123"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.OpenRoot(context.Background(), dataRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Reconcile(context.Background(), ReconcileOptions{Retry: true, Enqueue: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := mgr.cloud.GetUploadState("PRT-001/ep-fb-01")
+		if completed.Load() && st.Status == "completed" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	st, _ := mgr.cloud.GetUploadState("PRT-001/ep-fb-01")
+	if !completed.Load() || st.Status != "completed" {
+		logs, _ := mgr.logBuf.Tail(30)
+		t.Fatalf("清单不一致回退整文件夹上传未完成: status=%s err=%s logs=%v", st.Status, st.Error, logs)
+	}
+
+	authMu.Lock()
+	attempts := len(authAttemptManifests)
+	firstLen := 0
+	secondLen := 0
+	if attempts >= 2 {
+		firstLen = len(authAttemptManifests[0])
+		secondLen = len(authAttemptManifests[1])
+	}
+	authMu.Unlock()
+	if attempts != 2 || firstLen != 3 || secondLen != 4 {
+		t.Fatalf("期望先用 3 文件过滤清单授权被拒后再用 4 文件全量清单重试成功，实际 attempts=%d first=%d second=%d", attempts, firstLen, secondLen)
+	}
+
+	mockOSS.mu.Lock()
+	_, uploadedSync := mockOSS.objects["testsup/PRT-001/ep-fb-01/ep-fb-01.SYNC.mcap"]
+	_, uploadedFin := mockOSS.objects["testsup/PRT-001/ep-fb-01/ep-fb-01.FIN.mcap"]
+	mockOSS.mu.Unlock()
+	if !uploadedFin || !uploadedSync {
+		t.Fatalf("回退全量上传后 OSS 应同时包含 FIN.mcap 与 SYNC.mcap: fin=%v sync=%v", uploadedFin, uploadedSync)
+	}
+	if _, err := os.Stat(filepath.Join(epDir, ".qc_upload.json")); err != nil {
+		t.Fatalf("回退全量上传完成后未生成 .qc_upload.json 回执: %v", err)
+	}
+}

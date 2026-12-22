@@ -514,18 +514,38 @@ func isIgnoredUploadEntry(name string) bool {
 	return false
 }
 
-// CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单（仅保留 *FIN.mcap，排除其他 .mcap 文件）
+// manifestBuildOptions 描述单条数据目录清单构建选项
+type manifestBuildOptions struct {
+	acquire        hashGateAcquireFunc
+	includeAllMcap bool // 为 true 时保留非 *FIN.mcap 的普通 .mcap 文件（兼容原版全目录清单）
+}
+
+// CreateManifest 扫描数据目录并生成与 MCAP Inspector 一致的 SHA-256 文件清单（默认仅保留 *FIN.mcap，排除其他 .mcap 文件）
 func CreateManifest(ctx context.Context, directory string, cache *HashCache) ([]ManifestEntry, error) {
-	manifest, _, err := createManifestWithGateDetailed(ctx, directory, cache, nil)
+	manifest, _, err := createManifestWithOptions(ctx, directory, cache, manifestBuildOptions{})
 	return manifest, err
 }
 
 func createManifestWithGate(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, error) {
-	manifest, _, err := createManifestWithGateDetailed(ctx, directory, cache, acquire)
+	manifest, _, err := createManifestWithOptions(ctx, directory, cache, manifestBuildOptions{acquire: acquire})
 	return manifest, err
 }
 
 func createManifestWithGateDetailed(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, bool, error) {
+	return createManifestWithOptions(ctx, directory, cache, manifestBuildOptions{acquire: acquire})
+}
+
+// createFullManifestWithGate 生成单条数据目录的全量文件清单（不排除 *.SYNC.mcap 等其他普通 .mcap 文件），
+// 用于兼容云端已按原版 MCAP-Inspector 登记过整目录清单的数据包。
+func createFullManifestWithGate(ctx context.Context, directory string, cache *HashCache, acquire hashGateAcquireFunc) ([]ManifestEntry, bool, error) {
+	return createManifestWithOptions(ctx, directory, cache, manifestBuildOptions{
+		acquire:        acquire,
+		includeAllMcap: true,
+	})
+}
+
+func createManifestWithOptions(ctx context.Context, directory string, cache *HashCache, opts manifestBuildOptions) ([]ManifestEntry, bool, error) {
+	acquire := opts.acquire
 	type pendingFile struct {
 		rel  string
 		full string
@@ -556,8 +576,10 @@ func createManifestWithGateDetailed(ctx context.Context, directory string, cache
 			if isIgnoredUploadEntry(name) {
 				continue
 			}
-			if typ := entry.Type(); typ != 0 && typ&os.ModeSymlink == 0 && !typ.IsDir() && isExcludedUploadMcap(name) {
-				continue
+			if !opts.includeAllMcap {
+				if typ := entry.Type(); typ != 0 && typ&os.ModeSymlink == 0 && !typ.IsDir() && isExcludedUploadMcap(name) {
+					continue
+				}
 			}
 			childRel := name
 			if rel != "" {
@@ -580,7 +602,7 @@ func createManifestWithGateDetailed(ctx context.Context, directory string, cache
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("数据目录包含不支持的文件类型")
 			}
-			if isExcludedUploadMcap(name) {
+			if !opts.includeAllMcap && isExcludedUploadMcap(name) {
 				continue
 			}
 			pending = append(pending, pendingFile{

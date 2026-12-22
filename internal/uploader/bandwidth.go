@@ -134,14 +134,19 @@ func (m *Meter) Add(n int64) {
 	m.mu.Lock()
 	prevTotal := m.total
 	m.total += n
+	// 若距离上一次采样已超过完整窗口，丢弃过期历史并重新建立基线
+	if len(m.q) > 0 && now-m.q[len(m.q)-1].t > m.win {
+		m.q = nil
+	}
 	if len(m.q) == 0 {
 		// 首次采样记录基线与当前值，避免首块流量在计算差值时被忽略
 		m.q = append(m.q,
 			meterPoint{t: now, total: prevTotal},
 			meterPoint{t: now, total: m.total},
 		)
-	} else if len(m.q) >= 2 && now-m.q[len(m.q)-1].t < 0.1 {
-		// 高频分片回调原地合并，控制长窗口切片长度
+	} else if len(m.q) >= 2 && now-m.q[len(m.q)-2].t < 0.1 {
+		// 以倒数第二个已定型采样点为锚按 100ms 桶原地合并，
+		// 避免高频流式回调持续覆盖末点时间戳导致滑窗永远只有 2 个点并在 5s 后速率归零
 		m.q[len(m.q)-1] = meterPoint{t: now, total: m.total}
 	} else {
 		m.q = append(m.q, meterPoint{t: now, total: m.total})

@@ -42,14 +42,15 @@ type activeTaskHandle struct {
 
 // episodeFinalizeJob 描述已完成 OSS 传输、移交独立收尾队列执行二次校验、/complete 与回执落盘的上下文
 type episodeFinalizeJob struct {
-	row          EpisodeRow
-	metaBundle   EpisodeMetadataBundle
-	authResp     UploadAuthorizeResponse
-	diskManifest []ManifestEntry
-	totalBytes   int64
-	startedAt    time.Time
-	prepStart    time.Time
-	transferDur  time.Duration
+	row                EpisodeRow
+	metaBundle         EpisodeMetadataBundle
+	authResp           UploadAuthorizeResponse
+	diskManifest       []ManifestEntry
+	fullFolderManifest bool // 是否因云端已登记清单回退为单条数据文件夹全量清单上传
+	totalBytes         int64
+	startedAt          time.Time
+	prepStart          time.Time
+	transferDur        time.Duration
 }
 
 type lastOSSAuthSummary struct {
@@ -67,10 +68,11 @@ type lastOSSAuthSummary struct {
 }
 
 type episodeAuthResult struct {
-	authResp  UploadAuthorizeResponse
-	manifest  []ManifestEntry
-	metaRaw   json.RawMessage
-	completed bool
+	authResp           UploadAuthorizeResponse
+	manifest           []ManifestEntry
+	metaRaw            json.RawMessage
+	completed          bool
+	fullFolderManifest bool // 是否回退采用了单条数据文件夹全量清单
 }
 
 // Manager 协调云端认证、目录对账、并发传输、按需 STS 凭据获取与 SSE 推送
@@ -2701,7 +2703,13 @@ func (m *Manager) finalizeUploadedEpisode(ctx context.Context, job *episodeFinal
 		return err
 	}
 
-	afterManifest, err := CreateManifest(ctx, job.row.Directory, m.hashCache)
+	var afterManifest []ManifestEntry
+	var err error
+	if job.fullFolderManifest {
+		afterManifest, _, err = createFullManifestWithGate(ctx, job.row.Directory, m.hashCache, nil)
+	} else {
+		afterManifest, err = CreateManifest(ctx, job.row.Directory, m.hashCache)
+	}
 	if err != nil {
 		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", err.Error(), job.totalBytes, job.startedAt, "")
 		return err
@@ -3093,15 +3101,32 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	}, true)
 
 	return &episodeFinalizeJob{
-		row:          row,
-		metaBundle:   metaBundle,
-		authResp:     authResp,
-		diskManifest: diskManifest,
-		totalBytes:   totalBytes,
-		startedAt:    startedAt,
-		prepStart:    prepStart,
-		transferDur:  transferDur,
+		row:                row,
+		metaBundle:         metaBundle,
+		authResp:           authResp,
+		diskManifest:       diskManifest,
+		fullFolderManifest: authRes.fullFolderManifest,
+		totalBytes:         totalBytes,
+		startedAt:          startedAt,
+		prepStart:          prepStart,
+		transferDur:        transferDur,
 	}, nil
+}
+
+// isRegisteredManifestMismatchError 判断云端授权是否因本地过滤清单与云端已登记全目录清单不一致而被拒
+func isRegisteredManifestMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *CloudAPIError
+	if errors.As(err, &apiErr) {
+		switch strings.ToUpper(strings.TrimSpace(apiErr.Code)) {
+		case "MANIFEST_MISMATCH", "RESUME_MANIFEST_MISMATCH", "UPLOAD_MANIFEST_MISMATCH":
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "已登记清单不同") || strings.Contains(msg, "与已登记清单")
 }
 
 func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, metaBundle EpisodeMetadataBundle, diskManifest []ManifestEntry, checkActive func() error) (episodeAuthResult, error) {
@@ -3116,6 +3141,14 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 		return episodeAuthResult{}, fmt.Errorf("云端尚未确认合格质检记录，请恢复网络后重试")
 	}
 
+	fullFolderManifest := false
+	for _, entry := range diskManifest {
+		if isExcludedUploadMcap(entry.Path) {
+			fullFolderManifest = true
+			break
+		}
+	}
+
 	authorize := func(metaRaw json.RawMessage) (UploadAuthorizeResponse, error) {
 		return m.cloud.AuthorizeUpload(ctx, UploadAuthorizeRequest{
 			ReviewID:          review.ID,
@@ -3128,6 +3161,20 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 	}
 
 	authResp, err := authorize(metaBundle.Meta)
+	if err != nil && !fullFolderManifest && isRegisteredManifestMismatchError(err) {
+		if actErr := checkActive(); actErr != nil {
+			return episodeAuthResult{}, actErr
+		}
+		m.activeHashWaiters.Add(1)
+		fullManifest, _, fullErr := createFullManifestWithGate(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
+		m.activeHashWaiters.Add(-1)
+		if fullErr == nil && !ManifestEqual(fullManifest, diskManifest) {
+			m.appendLog(fmt.Sprintf("ℹ [%s] 云端已登记清单与过滤清单不一致，自动尝试单条数据文件夹全量清单上传（%d -> %d 个文件）", row.ID, len(diskManifest), len(fullManifest)))
+			diskManifest = fullManifest
+			fullFolderManifest = true
+			authResp, err = authorize(metaBundle.Meta)
+		}
+	}
 	if err != nil {
 		var apiErr *CloudAPIError
 		if errors.As(err, &apiErr) && apiErr.Code == "RESUME_METADATA_MISMATCH" {
@@ -3163,7 +3210,13 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 					}); restErr != nil {
 						return episodeAuthResult{}, restErr
 					}
-					newManifest, merr := CreateManifest(ctx, row.Directory, m.hashCache)
+					var newManifest []ManifestEntry
+					var merr error
+					if fullFolderManifest {
+						newManifest, _, merr = createFullManifestWithGate(ctx, row.Directory, m.hashCache, m.acquireDiskHashGate(row.Directory))
+					} else {
+						newManifest, merr = CreateManifest(ctx, row.Directory, m.hashCache)
+					}
 					if merr != nil {
 						return episodeAuthResult{}, merr
 					}
@@ -3200,7 +3253,7 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 			totalBytes += entry.Size
 		}
 		m.persistUploadRecord(row, authResp, diskManifest, metaBundle, receipt, "completed", "", totalBytes, time.Time{}, authResp.CompletedAt)
-		return episodeAuthResult{authResp: authResp, manifest: diskManifest, metaRaw: metaBundle.Meta, completed: true}, nil
+		return episodeAuthResult{authResp: authResp, manifest: diskManifest, metaRaw: metaBundle.Meta, completed: true, fullFolderManifest: fullFolderManifest}, nil
 	}
 
 	if authResp.Bucket != AllowedBucket || authResp.Region != AllowedRegion || !allowedCloudOSSEndpoint(authResp.Endpoint) || !ValidUploadPrefix(authResp.Prefix) {
@@ -3215,9 +3268,10 @@ func (m *Manager) authorizeEpisodeUpload(ctx context.Context, row EpisodeRow, me
 
 	m.recordLastOSSAuth(row.ID, authResp)
 	return episodeAuthResult{
-		authResp: authResp,
-		manifest: diskManifest,
-		metaRaw:  metaBundle.Meta,
+		authResp:           authResp,
+		manifest:           diskManifest,
+		metaRaw:            metaBundle.Meta,
+		fullFolderManifest: fullFolderManifest,
 	}, nil
 }
 
