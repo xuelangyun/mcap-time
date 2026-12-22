@@ -1710,7 +1710,7 @@ func TestManagerDecoupledFinalizationReleasesTransferSlot(t *testing.T) {
 	}
 }
 
-func TestSelectQueuedRowsBalancedAcrossRoots(t *testing.T) {
+func TestSelectQueuedRowsOrderedByID(t *testing.T) {
 	cloudCli, err := NewCloudClient(CloudClientOptions{StateDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -1718,34 +1718,28 @@ func TestSelectQueuedRowsBalancedAcrossRoots(t *testing.T) {
 	mgr := &Manager{
 		cloud:      cloudCli,
 		queue:      make(map[string]EpisodeRow),
-		queueOrder: make(map[string]uint64),
 		active:     make(map[string]*activeTaskHandle),
 		finalizing: make(map[string]*activeTaskHandle),
 	}
-	// 即使目录 1 任务名字典序全排在目录 2 前面，在按盘均衡调度下仍应跨盘交错选取
+	// 移除多盘负载均衡与入队 FIFO 后，多盘排队也应严格按 ID 升序出队
 	rows := []EpisodeRow{
-		{ID: "PRT-100/ep-a1", Root: `E:\rosbagdata\data_original`},
-		{ID: "PRT-100/ep-a2", Root: `E:\rosbagdata\data_original`},
 		{ID: "PRT-900/ep-b1", Root: `F:\rosbagdata\data_original`},
+		{ID: "PRT-100/ep-a2", Root: `E:\rosbagdata\data_original`},
+		{ID: "PRT-100/ep-a1", Root: `E:\rosbagdata\data_original`},
 		{ID: "PRT-900/ep-b2", Root: `F:\rosbagdata\data_original`},
 	}
 	mgr.mu.Lock()
-	for i, r := range rows {
+	for _, r := range rows {
 		mgr.queue[r.ID] = r
-		mgr.queueOrder[r.ID] = uint64(i + 1)
 	}
-	picked := mgr.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
-		nowMs: time.Now().UnixMilli(),
-		limit: 2,
-		prune: false,
-	})
+	picked := mgr.selectQueuedRowsLocked(time.Now().UnixMilli(), 2, false)
 	mgr.mu.Unlock()
 
 	if len(picked) != 2 {
 		t.Fatalf("期望挑选 2 条，实际 %d", len(picked))
 	}
-	if picked[0].Root == picked[1].Root {
-		t.Fatalf("多盘排队时前 2 条应跨盘交错调度，实际都落在 %s: %+v", picked[0].Root, picked)
+	if picked[0].ID != "PRT-100/ep-a1" || picked[1].ID != "PRT-100/ep-a2" {
+		t.Fatalf("应严格按 ID 升序挑选，实际 %s, %s", picked[0].ID, picked[1].ID)
 	}
 }
 
@@ -2258,5 +2252,279 @@ func TestManagerManifestMismatchFallbackToFullEpisodeFolder(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(epDir, ".qc_upload.json")); err != nil {
 		t.Fatalf("回退全量上传完成后未生成 .qc_upload.json 回执: %v", err)
+	}
+}
+
+func TestManagerBatchQCModeSerialAutoUploadAndUndo(t *testing.T) {
+	mockOSS := newMockOSSServer()
+	var inFlightUploads atomic.Int32
+	var maxInFlight atomic.Int32
+	blockEp1 := make(chan struct{})
+	ep1Started := make(chan struct{})
+	var ep1StartedOnce sync.Once
+
+	ossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "FIN.mcap") {
+			cur := inFlightUploads.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlightUploads.Add(-1)
+			if strings.Contains(r.URL.Path, "ep-qc-1") {
+				ep1StartedOnce.Do(func() { close(ep1Started) })
+				select {
+				case <-blockEp1:
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		mockOSS.ServeHTTP(w, r)
+	}))
+	defer ossSrv.Close()
+	var unblockEp1Once sync.Once
+	unblockEp1 := func() { unblockEp1Once.Do(func() { close(blockEp1) }) }
+	defer unblockEp1()
+
+	var completedMu sync.Mutex
+	completedIDs := make(map[string]bool)
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/policy":
+			_, _ = w.Write([]byte(`{
+				"requiredVersion":"1.2.19",
+				"latestVersion":"1.2.19",
+				"leaseSeconds":30,
+				"locked":false,
+				"automaticAcceptance":false,
+				"suppliers":[{"name":"TestSupplier","abbr":"testsup"}]
+			}`))
+		case r.URL.Path == "/api/login":
+			_, _ = w.Write([]byte(`{
+				"token":"tok-qc-auto",
+				"user":{"id":"user-qc","username":"inspector-qc","supplier":"TestSupplier","supplierAbbr":"testsup"}
+			}`))
+		case r.URL.Path == "/api/bootstrap":
+			_, _ = w.Write([]byte(`{
+				"user":{"id":"user-qc","username":"inspector-qc","supplier":"TestSupplier","supplierAbbr":"testsup"},
+				"tasks":[{"id":"PRT-001","name":"Task 1"}],
+				"items":[],
+				"metaDefaults":{}
+			}`))
+		case r.URL.Path == "/api/packages" || r.URL.Path == "/api/uploads/progress":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.URL.Path == "/api/reviews":
+			var req ReviewSubmission
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"review": CloudReviewRecord{
+					ID:        "rev-" + req.EpisodeID,
+					SourceID:  req.SourceID,
+					EpisodeID: req.EpisodeID,
+					Status:    req.Status,
+					UserID:    "user-qc",
+				},
+			})
+		case r.URL.Path == "/api/uploads/status":
+			_ = json.NewEncoder(w).Encode(UploadStatusResponse{
+				Reviews: []CloudReviewRecord{
+					{ID: "rev-ep-qc-1", SourceID: "PRT-001/ep-qc-1", EpisodeID: "ep-qc-1", Status: "pass", UserID: "user-qc"},
+					{ID: "rev-ep-qc-2", SourceID: "PRT-001/ep-qc-2", EpisodeID: "ep-qc-2", Status: "pass", UserID: "user-qc"},
+				},
+			})
+		case r.URL.Path == "/api/uploads/authorize":
+			var req UploadAuthorizeRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			epUUID := filepath.Base(filepath.FromSlash(req.RelativeDirectory))
+			_ = json.NewEncoder(w).Encode(UploadAuthorizeResponse{
+				UploadID: "up-" + epUUID,
+				Status:   "uploading",
+				Bucket:   AllowedBucket,
+				Region:   AllowedRegion,
+				Endpoint: PublicOSSEndpoint,
+				Prefix:   "testsup/" + req.RelativeDirectory + "/",
+				Credentials: &STSCredentials{
+					AccessKeyID:     "ak-qc",
+					AccessKeySecret: "sk-qc",
+					SecurityToken:   "sts-qc",
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/uploads/") && strings.HasSuffix(r.URL.Path, "/complete"):
+			upID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/uploads/"), "/complete")
+			completedMu.Lock()
+			completedIDs[upID] = true
+			completedMu.Unlock()
+			_, _ = w.Write([]byte(`{"upload":{"id":"` + upID + `","status":"complete","completedAt":"2026-12-22T15:40:00Z"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dataRoot := t.TempDir()
+	makePassEp := func(uuid string) {
+		epDir := filepath.Join(dataRoot, "PRT-001", uuid)
+		if err := os.MkdirAll(epDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, uuid+".FIN.mcap"), []byte("fin-data-"+uuid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, "meta.json"), []byte(`{"episode-uuid":"`+uuid+`","task-id":"PRT-001","environment-id":"env-1","operator-id":"op-1"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, "qc_record.json"), []byte(`{"status":"pass","episode_uuid":"`+uuid+`","inspector":{"id":"user-qc","username":"inspector-qc"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makePassEp("ep-qc-1")
+	makePassEp("ep-qc-2")
+	// 第 3 条保持待质检，随后手动标合格并测试 Z 键撤销取消自动上传
+	ep3Dir := filepath.Join(dataRoot, "PRT-001", "ep-qc-3")
+	if err := os.MkdirAll(ep3Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ep3Dir, "ep-qc-3.FIN.mcap"), []byte("fin-data-ep-qc-3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ep3Dir, "meta.json"), []byte(`{"episode-uuid":"ep-qc-3","task-id":"PRT-001","environment-id":"env-1","operator-id":"op-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:            t.TempDir(),
+		CloudHTTPClient:     cloudSrv.Client(),
+		OSSHTTPClient:       ossSrv.Client(),
+		OverrideOSSEndpoint: ossSrv.URL,
+		UseOSSPathStyle:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// 配置高并发 4 包，验证批量质检模式必须强制收敛为严格 1 条串行上传
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:        cloudSrv.URL,
+		ClientVersion: "1.2.19",
+		Concurrency:   4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector-qc", Password: "password123"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.OpenRoot(context.Background(), dataRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// 进入批量质检模式：已有 2 条 pass 自动入队，但同一时间只能传 ep-qc-1
+	snapOn := mgr.SetBatchQCMode(true)
+	if !snapOn.BatchQCActive {
+		t.Fatalf("开启批量质检模式后 BatchQCActive 应为 true")
+	}
+
+	select {
+	case <-ep1Started:
+	case <-time.After(6 * time.Second):
+		t.Fatalf("进入批量质检后 ep-qc-1 未自动开始上传")
+	}
+	time.Sleep(180 * time.Millisecond)
+
+	// 验证 ep-qc-2 处于排队中而未并发启动
+	mgr.mu.Lock()
+	activeN := len(mgr.active) + len(mgr.finalizing)
+	_, ep2Queued := mgr.queue["PRT-001/ep-qc-2"]
+	mgr.mu.Unlock()
+	if activeN != 1 || !ep2Queued {
+		t.Fatalf("批量质检期间应严格 1 条串行上传且 ep-qc-2 排队等待: active+fin=%d ep2Queued=%v", activeN, ep2Queued)
+	}
+	if gotMax := maxInFlight.Load(); gotMax != 1 {
+		t.Fatalf("批量质检期间最大并发 OSS 上传数应为 1，实际 %d", gotMax)
+	}
+
+	// 手动将 ep-qc-3 设为合格（模拟批量质检点合格）后，测试 Z 键撤销（cancelUpload=true）可安全撤出排队状态
+	ep3File := filepath.Join(ep3Dir, "ep-qc-3.FIN.mcap")
+	ep3Stat, err := os.Stat(ep3File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.library.mu.Lock()
+	mgr.library.timingCache[ep3File] = timingCacheEntry{
+		identity: fileIdentityString(ep3Stat),
+		timing: RecordingTiming{
+			StartTimeNs:     "1700000000000000000",
+			EndTimeNs:       "1700000012000000000",
+			StartTimeUnix:   "1700000000",
+			EndTimeUnix:     "1700000012",
+			DurationSeconds: 12,
+			Source:          "mcap",
+		},
+	}
+	mgr.library.mu.Unlock()
+	mgr.library.mutateEpisode("PRT-001/ep-qc-3", func(cur *EpisodeRow) bool {
+		cur.DurationSeconds = 12
+		return true
+	})
+	revRes, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:         "PRT-001/ep-qc-3",
+		Status:     "pass",
+		AutoUpload: true,
+	})
+	if err != nil {
+		t.Fatalf("批量质检提交 ep-qc-3 合格失败: %v", err)
+	}
+	if !revRes.AutoQueued {
+		t.Fatalf("批量质检标为合格后应自动加入上传队列（warning=%q）", revRes.Warning)
+	}
+	if !mgr.isReserved("PRT-001/ep-qc-3") {
+		t.Fatalf("ep-qc-3 应已进入上传队列")
+	}
+
+	undoRes, err := mgr.UndoManualReviewWithOptions(context.Background(), "PRT-001/ep-qc-3", true)
+	if err != nil {
+		t.Fatalf("批量质检 Z 键撤销刚自动入队的条目失败: %v", err)
+	}
+	if undoRes.Episode.Status != "pending" || mgr.isReserved("PRT-001/ep-qc-3") {
+		t.Fatalf("撤销后 ep-qc-3 应恢复 pending 且移出上传队列: status=%s reserved=%v", undoRes.Episode.Status, mgr.isReserved("PRT-001/ep-qc-3"))
+	}
+
+	// 放行 ep-qc-1，验证 ep-qc-1 完成后再依次自动完成 ep-qc-2，全程最大并发始终为 1
+	unblockEp1()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		completedMu.Lock()
+		done1 := completedIDs["up-ep-qc-1"]
+		done2 := completedIDs["up-ep-qc-2"]
+		completedMu.Unlock()
+		if done1 && done2 && mgr.ActiveCount() == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	completedMu.Lock()
+	done1 := completedIDs["up-ep-qc-1"]
+	done2 := completedIDs["up-ep-qc-2"]
+	done3 := completedIDs["up-ep-qc-3"]
+	completedMu.Unlock()
+	if !done1 || !done2 || done3 {
+		t.Fatalf("期望 ep-qc-1/2 串行完成且已撤销的 ep-qc-3 未上传: done1=%v done2=%v done3=%v", done1, done2, done3)
+	}
+	if gotMax := maxInFlight.Load(); gotMax != 1 {
+		t.Fatalf("批量质检全程最大并发应保持为 1，实际 %d", gotMax)
+	}
+
+	// 关闭批量质检模式，验证 BatchQCActive 复原
+	snapOff := mgr.SetBatchQCMode(false)
+	if snapOff.BatchQCActive {
+		t.Fatalf("退出批量质检模式后 BatchQCActive 应为 false")
 	}
 }

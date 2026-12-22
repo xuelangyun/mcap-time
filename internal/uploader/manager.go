@@ -34,10 +34,9 @@ type ManagerOptions struct {
 }
 
 type activeTaskHandle struct {
-	cancel  context.CancelFunc
-	done    chan struct{}
-	plan    UploadPartPlan
-	diskKey string
+	cancel context.CancelFunc
+	done   chan struct{}
+	plan   UploadPartPlan
 }
 
 // episodeFinalizeJob 描述已完成 OSS 传输、移交独立收尾队列执行二次校验、/complete 与回执落盘的上下文
@@ -93,18 +92,18 @@ type Manager struct {
 	logBuf      *logBuffer
 	sse         *SSEHub
 
-	mu                   sync.Mutex
-	closeOnce            sync.Once
-	queue                map[string]EpisodeRow
-	queueOrder           map[string]uint64
-	queueSeq             uint64
-	active               map[string]*activeTaskHandle
-	finalizing           map[string]*activeTaskHandle
-	queueEpoch           uint64
-	cancelled            map[string]bool
-	batchDoneBytes       int64
-	paused               bool
-	reconciling          bool
+	mu                    sync.Mutex
+	closeOnce             sync.Once
+	queue                 map[string]EpisodeRow
+	active                map[string]*activeTaskHandle
+	finalizing            map[string]*activeTaskHandle
+	queueEpoch            uint64
+	cancelled             map[string]bool
+	batchDoneBytes        int64
+	paused                bool
+	batchQCActive         bool
+	batchQCEnqueueRunning atomic.Bool
+	reconciling           bool
 	summaryEpoch         atomic.Uint64
 	summaryCacheMu       sync.Mutex
 	summaryCache         summaryBaselineCache
@@ -207,7 +206,6 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		hashCache: NewHashCache(2048),
 		meter:     NewMeterWithWindow(30.0),
 		queue:      make(map[string]EpisodeRow),
-		queueOrder: make(map[string]uint64),
 		active:     make(map[string]*activeTaskHandle),
 		finalizing: make(map[string]*activeTaskHandle),
 		cancelled:  make(map[string]bool),
@@ -625,7 +623,7 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 	m.settingsMu.Lock()
 	m.settings = norm
 	m.settingsMu.Unlock()
-	m.fileLimiter.SetLimit(fileConcurrencyForPackages(norm.Concurrency))
+	m.syncFileLimiter(norm.Concurrency)
 	m.appendLog(fmt.Sprintf("已更新上传设置（版本=%s，自动跟随=%v，同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.ClientVersion, norm.AutoFollowVersion, norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
 	m.wake()
 	m.sse.Notify()
@@ -677,11 +675,12 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	}
 	m.mu.Lock()
 	m.queue = make(map[string]EpisodeRow)
-	m.queueOrder = make(map[string]uint64)
 	m.queueEpoch++
 	m.batchDoneBytes = 0
+	m.batchQCActive = false
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
+	m.syncFileLimiter(m.Settings().Concurrency)
 	m.meter.Reset()
 	clearLastOSSAuthWithStore(m.store, m.stateDir, currentUserID)
 	if err := m.cloud.Logout(ctx); err != nil {
@@ -927,7 +926,6 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 	for id, row := range m.queue {
 		if pathCompareKey(row.Root) == key {
 			delete(m.queue, id)
-			delete(m.queueOrder, id)
 			m.queueEpoch++
 		}
 	}
@@ -983,34 +981,48 @@ func (m *Manager) PauseAll() LiveStateSnapshot {
 func (m *Manager) ResumeAll() LiveStateSnapshot {
 	m.mu.Lock()
 	m.paused = false
+	batchQC := m.batchQCActive
 	m.mu.Unlock()
 	m.appendLog("已恢复上传调度")
+	if batchQC && m.cloud.AssertAllowed() == nil {
+		m.triggerBatchQCAutoEnqueue()
+	}
 	m.wake()
 	m.sse.Notify()
 	return m.State()
 }
 
+// cancelAndWaitTask 将指定条目移出队列并循环取消/等待其活跃上传与收尾任务彻底退出，
+// 防止 active -> finalizing 交接窗口遗漏取消导致与后续撤销/重置发生竞态。
+func (m *Manager) cancelAndWaitTask(normID string) {
+	for {
+		m.mu.Lock()
+		m.cancelled[normID] = true
+		if _, existed := m.queue[normID]; existed {
+			delete(m.queue, normID)
+			m.queueEpoch++
+		}
+		handle := m.active[normID]
+		finHandle := m.finalizing[normID]
+		m.mu.Unlock()
+		if handle == nil && finHandle == nil {
+			return
+		}
+		if handle != nil {
+			handle.cancel()
+			<-handle.done
+		}
+		if finHandle != nil {
+			finHandle.cancel()
+			<-finHandle.done
+		}
+	}
+}
+
 // CancelID 撤销指定条目的上传（停止其活跃传输并从队列移除）
 func (m *Manager) CancelID(id string) LiveStateSnapshot {
 	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
-	m.mu.Lock()
-	m.cancelled[normID] = true
-	if _, existed := m.queue[normID]; existed {
-		delete(m.queue, normID)
-		delete(m.queueOrder, normID)
-		m.queueEpoch++
-	}
-	handle := m.active[normID]
-	finHandle := m.finalizing[normID]
-	m.mu.Unlock()
-	if handle != nil {
-		handle.cancel()
-		<-handle.done
-	}
-	if finHandle != nil {
-		finHandle.cancel()
-		<-finHandle.done
-	}
+	m.cancelAndWaitTask(normID)
 	m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
 		st.Status = "cancelled"
 		st.Error = ""
@@ -1020,6 +1032,7 @@ func (m *Manager) CancelID(id string) LiveStateSnapshot {
 		st.SpeedBytesPerSecond = 0
 	}, true)
 	m.appendLog(fmt.Sprintf("已撤销上传：%s", normID))
+	m.wake()
 	m.sse.Notify()
 	return m.State()
 }
@@ -1147,10 +1160,6 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 	if startingFreshBatch {
 		m.batchDoneBytes = 0
 	}
-	if _, existed := m.queue[row.ID]; !existed {
-		m.queueSeq++
-		m.queueOrder[row.ID] = m.queueSeq
-	}
 	m.queue[row.ID] = row
 	m.queueEpoch++
 	m.mu.Unlock()
@@ -1189,145 +1198,214 @@ func (m *Manager) isPaused() bool {
 	return paused
 }
 
-func (m *Manager) enqueueBackLocked(row EpisodeRow) {
-	if _, existed := m.queue[row.ID]; !existed {
-		m.queueSeq++
-		m.queueOrder[row.ID] = m.queueSeq
+func (m *Manager) isBatchQCActive() bool {
+	m.mu.Lock()
+	active := m.batchQCActive
+	m.mu.Unlock()
+	return active
+}
+
+func (m *Manager) syncFileLimiter(pkgConcurrency int) {
+	if m.isBatchQCActive() {
+		m.fileLimiter.SetLimit(fileConcurrencyForPackages(1))
+		return
 	}
+	m.fileLimiter.SetLimit(fileConcurrencyForPackages(pkgConcurrency))
+}
+
+// SetBatchQCMode 切换批量质检单条自动上传模式：
+// 开启时将上传并发收敛为 1（严格一条一条串行上传）并自动将已有合格未上传数据加入队列；
+// 关闭时自动恢复用户设置的并发包数并唤醒队列提速上传。
+func (m *Manager) SetBatchQCMode(active bool) LiveStateSnapshot {
+	settings := m.Settings()
+	m.mu.Lock()
+	changed := m.batchQCActive != active
+	m.batchQCActive = active
+	paused := m.paused
+	m.mu.Unlock()
+
+	if changed {
+		m.syncFileLimiter(settings.Concurrency)
+		if active {
+			m.appendLog("已进入批量质检模式：合格数据自动单条串行上传（并发 1）")
+		} else {
+			m.appendLog(fmt.Sprintf("已退出批量质检模式：恢复默认并发上传（并发 %d）", settings.Concurrency))
+		}
+	}
+	if active {
+		if !paused && m.cloud.AssertAllowed() == nil {
+			m.triggerBatchQCAutoEnqueue()
+		}
+		m.wake()
+	} else {
+		m.wake()
+	}
+	m.sse.Notify()
+	return m.State()
+}
+
+func (m *Manager) triggerBatchQCAutoEnqueue() {
+	if !m.batchQCEnqueueRunning.CompareAndSwap(false, true) {
+		return
+	}
+	m.bgWG.Go(func() {
+		defer m.batchQCEnqueueRunning.Store(false)
+		m.autoEnqueueExistingPassForBatchQC()
+	})
+}
+
+// autoEnqueueExistingPassForBatchQC 在进入批量质检时将磁盘已有合格未上传数据核对并加入单条上传队列（绝不自动验收 pending 数据）
+func (m *Manager) autoEnqueueExistingPassForBatchQC() {
+	if m.ctx.Err() != nil || !m.isBatchQCActive() || m.isPaused() || m.cloud.AssertAllowed() != nil {
+		return
+	}
+	sess, ok := m.cloud.CurrentSessionCopy()
+	if !ok {
+		return
+	}
+	libSnap := m.library.Snapshot()
+	nowMs := time.Now().UnixMilli()
+	var rows []EpisodeRow
+	for _, ep := range libSnap.Episodes {
+		if ep.Status != "pass" || ep.Uploaded || ep.Error != "" || m.isReserved(ep.ID) {
+			continue
+		}
+		if prevState, hasPrev := m.cloud.GetUploadState(ep.ID); hasPrev && (prevState.ManualRetryOnly || prevState.RetryAtUnixMs > nowMs) {
+			continue
+		}
+		rows = append(rows, ep)
+	}
+	if len(rows) == 0 {
+		return
+	}
+
+	queuedTotal := 0
+	for offset := 0; offset < len(rows); offset += 100 {
+		if m.ctx.Err() != nil || !m.isBatchQCActive() || m.isPaused() || m.cloud.AssertAllowed() != nil {
+			break
+		}
+		end := min(offset+100, len(rows))
+		batch := rows[offset:end]
+
+		var sources []UploadStatusSource
+		for _, row := range batch {
+			sourceID := strings.ReplaceAll(row.ID, "\\", "/")
+			if _, cached := m.cloud.HasReview(sourceID, row.UUID); cached {
+				continue
+			}
+			ident, ierr := ComputeRecordingIdentity(row.Directory, row.File)
+			if ierr != nil {
+				continue
+			}
+			sources = append(sources, UploadStatusSource{
+				SourceID: sourceID,
+				Identity: ident,
+			})
+		}
+
+		confirmedMap := make(map[string]UploadStatusConfirmed)
+		reviewMap := make(map[string]CloudReviewRecord)
+		if len(sources) > 0 {
+			stResp, serr := m.cloud.CheckUploadsStatus(m.ctx, UploadStatusRequest{Sources: sources})
+			if serr == nil {
+				for _, u := range stResp.Uploads {
+					confirmedMap[u.SourceID] = u
+				}
+				for _, r := range stResp.Reviews {
+					reviewMap[r.SourceID] = r
+				}
+			}
+		}
+
+		batchQueued := 0
+		for _, row := range batch {
+			if m.ctx.Err() != nil || !m.isBatchQCActive() || m.isPaused() || m.cloud.AssertAllowed() != nil {
+				break
+			}
+			if m.isReserved(row.ID) {
+				continue
+			}
+			sourceID := strings.ReplaceAll(row.ID, "\\", "/")
+			if conf, ok := confirmedMap[sourceID]; ok {
+				_, _ = m.completeLocalReceipt(row, conf.UploadID, conf.Prefix, conf.CompletedAt)
+				continue
+			}
+			if rev, hasRev := reviewMap[sourceID]; hasRev && rev.Status == "pass" && (rev.UserID == sess.User.ID || rev.Resumable) {
+				m.cloud.SaveReviewCache(sourceID, rev)
+			} else if _, cached := m.cloud.HasReview(sourceID, row.UUID); !cached {
+				metaBundle, loadErr := LoadEpisodeMetadataWithStore(m.store, m.legacyRecoveryRoot(), row.Directory)
+				if loadErr != nil || len(metaBundle.Meta) == 0 || metaBundle.Inspection == nil || metaBundle.Inspection.Status != "pass" {
+					continue
+				}
+				insp := metaBundle.Inspection.Inspector
+				if insp == nil || (insp.ID != "" && insp.ID != sess.User.ID) || (insp.ID == "" && insp.Username != sess.User.Username) {
+					continue
+				}
+				if syncErr := m.cloud.RecordReview(m.ctx, buildReviewSubmission(row, metaBundle, "pass")); syncErr != nil {
+					continue
+				}
+			}
+			if q, qerr := m.enqueueRow(row); qerr == nil && q {
+				batchQueued++
+				queuedTotal++
+			}
+		}
+		if batchQueued > 0 {
+			m.wake()
+			m.sse.Notify()
+		}
+	}
+	if queuedTotal > 0 {
+		m.appendLog(fmt.Sprintf("批量质检自动入队：已将 %d 条合格数据加入单条串行上传队列", queuedTotal))
+	}
+}
+
+func (m *Manager) enqueueBackLocked(row EpisodeRow) {
 	m.queue[row.ID] = row
 	m.queueEpoch++
 }
 
-func episodeDiskKey(row EpisodeRow) string {
-	dir := strings.TrimSpace(row.Root)
-	if dir == "" {
-		dir = row.Directory
-	}
-	key, _ := resolveDiskIdentity(dir)
-	if key == "" {
-		return "__default__"
-	}
-	return key
-}
-
-// queuedSelectionOptions 描述按物理盘均衡挑选待传条目的具名参数
-type queuedSelectionOptions struct {
-	nowMs    int64
-	limit    int
-	prune    bool
-	skipList []string
-}
-
-// selectQueuedRowsBalancedLocked 按当前活跃盘负载最少优先、同盘保持入队 FIFO 的策略挑选待传条目，避免多盘并发扎堆同一块盘
-func (m *Manager) selectQueuedRowsBalancedLocked(opts queuedSelectionOptions) []EpisodeRow {
-	if opts.limit <= 0 || len(m.queue) == 0 {
+// selectQueuedRowsLocked 按数据条目 ID 升序从待传队列挑选最多 limit 条就绪数据（不跨盘重排）
+func (m *Manager) selectQueuedRowsLocked(nowMs int64, limit int, prune bool) []EpisodeRow {
+	if limit <= 0 || len(m.queue) == 0 {
 		return nil
 	}
-	var skipSet map[string]struct{}
-	if len(opts.skipList) > 0 {
-		skipSet = make(map[string]struct{}, len(opts.skipList))
-		for _, id := range opts.skipList {
-			skipSet[id] = struct{}{}
-		}
+	ids := make([]string, 0, len(m.queue))
+	for id := range m.queue {
+		ids = append(ids, id)
 	}
+	sort.Strings(ids)
 
-	type queuedItem struct {
-		row   EpisodeRow
-		order uint64
-	}
-	byDisk := make(map[string][]queuedItem, 4)
-	for id, row := range m.queue {
+	picked := make([]EpisodeRow, 0, min(limit, len(ids)))
+	for _, id := range ids {
+		if len(picked) >= limit {
+			break
+		}
 		if _, isActive := m.active[id]; isActive {
 			continue
 		}
 		if _, isFin := m.finalizing[id]; isFin {
 			continue
 		}
-		if skipSet != nil {
-			if _, skipped := skipSet[id]; skipped {
-				continue
-			}
-		}
 		st, _ := m.cloud.GetUploadState(id)
 		if st.ManualRetryOnly {
-			if opts.prune {
+			if prune {
 				delete(m.queue, id)
-				delete(m.queueOrder, id)
 				m.queueEpoch++
 			}
 			continue
 		}
-		if st.RetryAtUnixMs > opts.nowMs {
+		if st.RetryAtUnixMs > nowMs {
 			continue
 		}
 		if st.Status == "completed" || st.Status == "complete" || st.Status == "success" || st.Status == "cancelled" {
-			if opts.prune {
+			if prune {
 				delete(m.queue, id)
-				delete(m.queueOrder, id)
 				m.queueEpoch++
 			}
 			continue
 		}
-		dk := episodeDiskKey(row)
-		byDisk[dk] = append(byDisk[dk], queuedItem{
-			row:   row,
-			order: m.queueOrder[id],
-		})
-	}
-	if len(byDisk) == 0 {
-		return nil
-	}
-
-	diskKeys := make([]string, 0, len(byDisk))
-	for dk, items := range byDisk {
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].order != items[j].order {
-				return items[i].order < items[j].order
-			}
-			return items[i].row.ID < items[j].row.ID
-		})
-		byDisk[dk] = items
-		diskKeys = append(diskKeys, dk)
-	}
-	sort.Strings(diskKeys)
-
-	diskLoad := make(map[string]int, len(diskKeys)+len(m.active))
-	for _, h := range m.active {
-		if h != nil && h.diskKey != "" {
-			diskLoad[h.diskKey]++
-		}
-	}
-
-	picked := make([]EpisodeRow, 0, min(opts.limit, len(m.queue)))
-	for len(picked) < opts.limit {
-		bestDisk := ""
-		bestLoad := 0
-		bestOrder := uint64(0)
-		bestID := ""
-		for _, dk := range diskKeys {
-			items := byDisk[dk]
-			if len(items) == 0 {
-				continue
-			}
-			load := diskLoad[dk]
-			head := items[0]
-			if bestDisk == "" ||
-				load < bestLoad ||
-				(load == bestLoad && head.order < bestOrder) ||
-				(load == bestLoad && head.order == bestOrder && head.row.ID < bestID) {
-				bestDisk = dk
-				bestLoad = load
-				bestOrder = head.order
-				bestID = head.row.ID
-			}
-		}
-		if bestDisk == "" {
-			break
-		}
-		items := byDisk[bestDisk]
-		picked = append(picked, items[0].row)
-		byDisk[bestDisk] = items[1:]
-		diskLoad[bestDisk]++
+		picked = append(picked, m.queue[id])
 	}
 	return picked
 }
@@ -1379,6 +1457,9 @@ func (m *Manager) onCloudStateChanged() {
 	} else {
 		if prevObserved && prevLocked {
 			m.appendLog("✔ 云端租约连接已恢复，自动继续上传调度")
+		}
+		if m.isBatchQCActive() && !m.isPaused() {
+			m.triggerBatchQCAutoEnqueue()
 		}
 		m.wake()
 	}
@@ -1436,25 +1517,25 @@ func (m *Manager) wake() {
 		m.mu.Unlock()
 		return
 	}
-	slots := settings.Concurrency - len(m.active)
-	if len(m.finalizing) >= finLimit {
-		slots = 0
+	var slots int
+	if m.batchQCActive {
+		// 批量质检期间严格单条串行上传（含收尾阶段），一次仅允许 1 条数据在途
+		slots = 1 - (len(m.active) + len(m.finalizing))
+	} else {
+		slots = settings.Concurrency - len(m.active)
+		if len(m.finalizing) >= finLimit {
+			slots = 0
+		}
 	}
 	if slots > 0 {
-		selected := m.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
-			nowMs: time.Now().UnixMilli(),
-			limit: slots,
-			prune: true,
-		})
+		selected := m.selectQueuedRowsLocked(time.Now().UnixMilli(), slots, true)
 		for _, row := range selected {
 			delete(m.queue, row.ID)
-			delete(m.queueOrder, row.ID)
 
 			taskCtx, cancel := context.WithCancel(m.ctx)
 			handle := &activeTaskHandle{
-				cancel:  cancel,
-				done:    make(chan struct{}),
-				diskKey: episodeDiskKey(row),
+				cancel: cancel,
+				done:   make(chan struct{}),
 			}
 			m.active[row.ID] = handle
 			m.queueEpoch++
@@ -1558,7 +1639,7 @@ func (m *Manager) waitForActiveHashing(ctx context.Context) bool {
 }
 
 // runPrehashLoop 在后台持续预热即将出队的下一批待传条目 SHA-256 写入 hashCache：
-// 按与 wake 相同的多盘均衡顺序挑包，读块期间遇活跃任务需要哈希立即释放盘锁让路，并在有活跃上传时轻度限速防抢占 SSD 读带宽。
+// 按与 wake 相同的 ID 顺序挑包，读块期间遇活跃任务需要哈希立即释放盘锁让路，并在有活跃上传或批量质检时轻度限速防抢占 SSD 读带宽。
 func (m *Manager) runPrehashLoop() {
 	warmed := make(map[string]struct{}, 32)
 	for {
@@ -1576,17 +1657,16 @@ func (m *Manager) runPrehashLoop() {
 			m.mu.Unlock()
 			return
 		}
+		if m.batchQCActive {
+			lookAhead = 1
+		}
 		// 仅保留仍在队列中的 warmed 记录，随队列推进持续向前预热后续待传包
 		for id := range warmed {
 			if _, ok := m.queue[id]; !ok {
 				delete(warmed, id)
 			}
 		}
-		candidates := m.selectQueuedRowsBalancedLocked(queuedSelectionOptions{
-			nowMs: time.Now().UnixMilli(),
-			limit: lookAhead,
-			prune: false,
-		})
+		candidates := m.selectQueuedRowsLocked(time.Now().UnixMilli(), lookAhead, false)
 		m.mu.Unlock()
 
 		var target *EpisodeRow
@@ -1660,7 +1740,10 @@ func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) (c
 				return false, false
 			}
 			var chunkPause time.Duration
-			if m.ActiveCount() > 0 {
+			if m.isBatchQCActive() {
+				// 批量质检播放视频期间放慢预哈希节奏，优先保障外接 SSD 顺序读流
+				chunkPause = 8 * time.Millisecond
+			} else if m.ActiveCount() > 0 {
 				// 活跃传输期间每读完 4 MiB 轻度礼让 2ms，避免后台预哈希打满外接 SSD 读队列
 				chunkPause = 2 * time.Millisecond
 			}
@@ -2226,14 +2309,16 @@ type ManualReviewRequest struct {
 	Status        string  `json:"status"`                  // 质检结论：pass 或 fail
 	StartedAt     string  `json:"startedAt,omitempty"`     // 可选：前端开始播放质检时间（ISO8601）
 	TaskVariation *string `json:"taskVariation,omitempty"` // 可选：任务变化与采集物品说明（仅合格时写入 meta.json 的 task_variation；nil 表示保留原值）
+	AutoUpload    bool    `json:"autoUpload,omitempty"`    // 可选：批量质检标为合格后自动加入单条串行上传队列
 }
 
 // ManualReviewResult 描述手动质检完成后的响应
 type ManualReviewResult struct {
-	Episode EpisodeRow         `json:"episode"`           // 更新后的条目快照
-	Warning string             `json:"warning,omitempty"` // 可选告警（例如云端同步待重试或未登录仅本地保存）
-	Patch   *LivePatchSnapshot `json:"patch,omitempty"`   // 轻量增量补丁（单条状态与最新汇总）
-	State   *LiveStateSnapshot `json:"state,omitempty"`   // 兼容旧调用方（默认省略，避免回传整表全量快照）
+	Episode    EpisodeRow         `json:"episode"`              // 更新后的条目快照
+	Warning    string             `json:"warning,omitempty"`    // 可选告警（例如云端同步待重试或未登录仅本地保存）
+	AutoQueued bool               `json:"autoQueued,omitempty"` // 本次合格结果是否已自动加入上传队列
+	Patch      *LivePatchSnapshot `json:"patch,omitempty"`      // 轻量增量补丁（单条状态与最新汇总）
+	State      *LiveStateSnapshot `json:"state,omitempty"`      // 兼容旧调用方（默认省略，避免回传整表全量快照）
 }
 
 // EpisodeDirectory 查询指定条目当前所在的本机目录路径（用于不合格归档前释放媒体句柄与缓存）
@@ -2385,6 +2470,7 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		}, true)
 	}
 
+	reviewSynced := false
 	if canWriteFullMeta && m.cloud.AssertAllowed() == nil {
 		sub := buildReviewSubmission(updatedRow, savedBundle, status)
 		if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
@@ -2394,14 +2480,24 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 			} else {
 				warning = warnMsg
 			}
+		} else {
+			reviewSynced = true
 		}
 	}
 
 	label := "合格"
 	var taskIDs []string
+	var autoQueued bool
 	if status == "fail" {
 		label = "不合格（已移入 fail_data）"
 		taskIDs = []string{id}
+	} else if status == "pass" && (req.AutoUpload || m.isBatchQCActive()) && reviewSynced && !updatedRow.Uploaded && !m.isPaused() && m.cloud.AssertAllowed() == nil {
+		if queued, qerr := m.enqueueRow(updatedRow); qerr == nil && queued {
+			autoQueued = true
+			taskIDs = []string{id}
+			label = "合格（已自动入队上传）"
+			m.wake()
+		}
 	}
 	m.appendLog(fmt.Sprintf("手动质检：%s -> %s", id, label))
 	m.sse.NotifyEpisodePatch(id)
@@ -2410,20 +2506,32 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 	patch, _ := m.capturePatchForSSE([]string{id}, taskIDs)
 	return ManualReviewResult{
-		Episode: updatedRow,
-		Warning: warning,
-		Patch:   &patch,
+		Episode:    updatedRow,
+		Warning:    warning,
+		AutoQueued: autoQueued,
+		Patch:      &patch,
 	}, nil
 }
 
 // UndoManualReview 将未上传的条目恢复为待质检状态（若已移入 fail_data 则移回原目录）
 func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReviewResult, error) {
+	return m.UndoManualReviewWithOptions(ctx, id, false)
+}
+
+// UndoManualReviewWithOptions 将未上传的条目恢复为待质检状态；
+// 当 cancelUpload 为 true（如批量质检 Z 键撤销刚自动入队的条目）时，先安全取消未完成的上传再恢复待质检。
+func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, cancelUpload bool) (ManualReviewResult, error) {
 	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
 	if normID == "" {
 		return ManualReviewResult{}, fmt.Errorf("缺少数据条目 ID")
 	}
+	var cancelledUpload bool
 	if m.isReserved(normID) {
-		return ManualReviewResult{}, fmt.Errorf("该条数据已在上传队列中，请先撤销上传后再重置质检")
+		if !cancelUpload {
+			return ManualReviewResult{}, fmt.Errorf("该条数据已在上传队列中，请先撤销上传后再重置质检")
+		}
+		m.cancelAndWaitTask(normID)
+		cancelledUpload = true
 	}
 	row, err := m.library.Locate(normID)
 	if err != nil {
@@ -2431,6 +2539,16 @@ func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReview
 	}
 	if row.Uploaded {
 		return ManualReviewResult{}, fmt.Errorf("该条数据已完成上传，不能重置质检状态")
+	}
+	if cancelledUpload {
+		m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
+			st.Status = "cancelled"
+			st.Error = ""
+			st.RetryAtUnixMs = 0
+			st.RetryCount = 0
+			st.ManualRetryOnly = false
+			st.SpeedBytesPerSecond = 0
+		}, true)
 	}
 	updatedRow, err := m.library.ReopenToPending(normID)
 	if err != nil {
@@ -2455,9 +2573,17 @@ func (m *Manager) UndoManualReview(ctx context.Context, id string) (ManualReview
 			warning = fmt.Sprintf("本机已重置为待质检，云端同步待重试：%v", syncErr)
 		}
 	}
-	m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
+	var taskIDs []string
+	if cancelledUpload {
+		taskIDs = []string{normID}
+		m.appendLog(fmt.Sprintf("重置手动质检（已同时取消未完成上传）：%s -> 待质检", normID))
+		m.wake()
+		m.sse.NotifyTaskPatch(normID)
+	} else {
+		m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
+	}
 	m.sse.NotifyEpisodePatch(normID)
-	patch, _ := m.capturePatchForSSE([]string{normID}, nil)
+	patch, _ := m.capturePatchForSSE([]string{normID}, taskIDs)
 	return ManualReviewResult{
 		Episode: updatedRow,
 		Warning: warning,
@@ -2658,9 +2784,8 @@ func (m *Manager) processEpisode(ctx context.Context, row EpisodeRow, handle *ac
 func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *activeTaskHandle) {
 	finCtx, finCancel := context.WithCancel(m.ctx)
 	finHandle := &activeTaskHandle{
-		cancel:  finCancel,
-		done:    make(chan struct{}),
-		diskKey: episodeDiskKey(job.row),
+		cancel: finCancel,
+		done:   make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -3014,13 +3139,17 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 
 			var filePlan atomic.Pointer[UploadPartPlan]
 			var lastPartRetryLogNs atomic.Int64
+			partParallelLimit := CalcPerFileParallelLimit(settings.Concurrency)
+			if m.isBatchQCActive() && partParallelLimit > 6 {
+				partParallelLimit = 6
+			}
 			uploadReq := UploadFileRequest{
 				LocalPath:     validatedPath,
 				Key:           objectKey,
 				Size:          item.Size,
 				SHA256:        item.SHA256,
 				CheckpointDir: ckptDir,
-				ParallelLimit: CalcPerFileParallelLimit(settings.Concurrency),
+				ParallelLimit: partParallelLimit,
 				OnPlan: func(plan UploadPartPlan) {
 					planCopy := plan
 					filePlan.Store(&planCopy)
@@ -4456,6 +4585,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	}
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
+	batchQCActive := m.batchQCActive
 	netNotice := m.netWaitNotice
 	lastAuth := m.lastAuth
 	var lastRec *ReconcileResult
@@ -4514,9 +4644,10 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 		Library:      libSnap,
 		Summary:      sum,
 		TasksVersion: m.cloud.TasksVersion(),
-		Tasks:        taskStates,
-		Paused:       paused,
-		ScanProgress: scanProg,
+		Tasks:         taskStates,
+		Paused:        paused,
+		BatchQCActive: batchQCActive,
+		ScanProgress:  scanProg,
 		Reconcile:    lastRec,
 	}, activeCount > 0 || (scanProg != nil && scanProg.Active)
 }

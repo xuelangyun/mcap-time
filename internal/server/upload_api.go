@@ -17,7 +17,12 @@ type uploadEnqueueRequest struct {
 }
 
 type uploadIDRequest struct {
-	ID string `json:"id"` // 单条数据 ID（task/uuid）
+	ID           string `json:"id"`                     // 单条数据 ID（task/uuid）
+	CancelUpload bool   `json:"cancelUpload,omitempty"` // 可选：撤销质检时同步取消尚未完成的自动上传
+}
+
+type uploadQCSessionRequest struct {
+	Active bool `json:"active"` // 是否处于批量质检单条自动上传模式
 }
 
 type uploadReconcileRequest struct {
@@ -382,12 +387,25 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 		if epDir := mgr.EpisodeDirectory(req.ID); epDir != "" && strings.Contains(strings.ToLower(epDir), "fail_data") {
 			globalQCMedia.EvictPath(r.Context(), epDir)
 		}
-		res, err := mgr.UndoManualReview(r.Context(), req.ID)
+		res, err := mgr.UndoManualReviewWithOptions(r.Context(), req.ID, req.CancelUpload)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/qc/session", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadQCSessionRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, mgr.SetBatchQCMode(req.Active))
 	})
 
 	mux.HandleFunc("GET /api/upload/tasks", func(w http.ResponseWriter, r *http.Request) {

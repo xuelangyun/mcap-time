@@ -422,9 +422,10 @@ type LiveStateSnapshot struct {
 	Summary      UploadSummaryStats  `json:"summary"`                // KPI 与总进度汇总
 	TasksVersion uint64              `json:"tasksVersion,omitempty"` // 上传任务全量结构版本号（登录/退出/重置时递增）
 	TasksOmitted bool                `json:"tasksOmitted,omitempty"` // true 表示本次 SSE 省略全量 tasks，前端沿用缓存
-	Tasks        []UploadTaskState   `json:"tasks,omitempty"`        // 上传队列与状态明细
-	Paused       bool                `json:"paused"`                 // 是否手动全局暂停
-	ScanProgress *UploadScanProgress `json:"scanProgress,omitempty"` // 目录扫描实时进度
+	Tasks         []UploadTaskState   `json:"tasks,omitempty"`        // 上传队列与状态明细
+	Paused        bool                `json:"paused"`                 // 是否手动全局暂停
+	BatchQCActive bool                `json:"batchQcActive,omitempty"` // 是否正处于批量质检单条自动上传模式
+	ScanProgress  *UploadScanProgress `json:"scanProgress,omitempty"` // 目录扫描实时进度
 	Reconcile    *ReconcileResult    `json:"reconcile,omitempty"`    // 最近一次对账结果
 	LogSeq       uint64              `json:"logSeq"`                 // 日志单调递增序号
 	Logs         []string            `json:"logs,omitempty"`         // 日志内容（按需增量）

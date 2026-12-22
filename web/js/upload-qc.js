@@ -103,6 +103,7 @@ export function createUploadQCController({
   let batchPassing = false;
   let undoing = false;
   let prefetchActive = false;
+  let qcSessionActive = false;
   let sessionEpoch = 0;
   let batchLoadedAt = 0;
   let slots = [];
@@ -123,6 +124,26 @@ export function createUploadQCController({
   let lastVariationTaskDir = "";
   let variationOpen = false;
   let variationPinned = false;
+
+  function setBatchQCSession(active, { beacon = false } = {}) {
+    const next = Boolean(active);
+    if (qcSessionActive === next) return;
+    qcSessionActive = next;
+    const payload = JSON.stringify({ active: next });
+    if (beacon && !next && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      try {
+        navigator.sendBeacon("/api/upload/qc/session", new Blob([payload], { type: "application/json" }));
+        return;
+      } catch (_) {
+        // 回退普通异步请求
+      }
+    }
+    apiJSON("/api/upload/qc/session", "POST", { active: next })
+      .then((snap) => {
+        if (snap) onStateUpdated?.(snap);
+      })
+      .catch(() => {});
+  }
 
   function resetVariationState({ keepOpen = false } = {}) {
     if (el.uploadQcVariationInput) {
@@ -844,6 +865,7 @@ export function createUploadQCController({
       };
       if (action === "pass") {
         payload.taskVariation = taskVariation;
+        payload.autoUpload = true;
       }
       const res = await apiJSON("/api/upload/review", "POST", payload);
       if (res.patch) {
@@ -880,7 +902,14 @@ export function createUploadQCController({
         return true;
       }
 
-      const detailNote = res.warning || (action === "pass" && taskVariation ? `变化说明：${taskVariation}` : "");
+      const passNotes = [];
+      if (action === "pass" && taskVariation) {
+        passNotes.push(`变化说明：${taskVariation}`);
+      }
+      if (res.autoQueued) {
+        passNotes.push("已加入单条上传队列");
+      }
+      const detailNote = res.warning || passNotes.join(" · ");
       markSlotDecided(slot, action, detailNote);
       return true;
     } catch (err) {
@@ -913,7 +942,7 @@ export function createUploadQCController({
     showError("");
     updateToolbarUI();
     try {
-      const res = await apiJSON("/api/upload/review/undo", "POST", { id: last.id });
+      const res = await apiJSON("/api/upload/review/undo", "POST", { id: last.id, cancelUpload: true });
       if (res.patch) {
         onPatchUpdated?.(res.patch);
       } else if (res.state) {
@@ -1259,6 +1288,7 @@ export function createUploadQCController({
     });
 
     el.uploadQcDialog?.addEventListener("close", () => {
+      setBatchQCSession(false);
       destroyAllSlots();
       allPaused = false;
       batchPassing = false;
@@ -1272,6 +1302,7 @@ export function createUploadQCController({
       if (el.uploadQcDialog?.open) {
         close({ beacon: true });
       } else {
+        setBatchQCSession(false, { beacon: true });
         cancelPrefetchOnce({ beacon: true });
       }
     });
@@ -1289,6 +1320,7 @@ export function createUploadQCController({
     if (!el.uploadQcDialog.open) {
       el.uploadQcDialog.showModal();
     }
+    setBatchQCSession(true);
     selectedStandardTaskDir = "";
     lastVariationTaskDir = "";
     resetVariationState({ keepOpen: false });
@@ -1297,6 +1329,7 @@ export function createUploadQCController({
   }
 
   function close({ beacon = false } = {}) {
+    setBatchQCSession(false, { beacon });
     destroyAllSlots({ beacon });
     if (el.uploadQcDialog?.open) {
       el.uploadQcDialog.close();

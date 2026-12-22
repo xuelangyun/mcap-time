@@ -619,6 +619,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     bindEvents();
     const snap = await apiJSON("/api/upload/state");
     applySnapshot(snap);
+    if (snap?.batchQcActive && !el.uploadQcDialog?.open) {
+      apiJSON("/api/upload/qc/session", "POST", { active: false })
+        .then((nextSnap) => {
+          if (nextSnap) applySnapshot(nextSnap);
+        })
+        .catch(() => {});
+    }
     connectEvents();
   }
 
@@ -1341,7 +1348,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
 
       el.uploadQueueDetail.textContent = `活跃 ${sum.activeCount || 0} · 等待 ${sum.queuedCount || 0} · 暂停或重试 ${sum.retryingCount || 0}`;
-      const slotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
+      const baseSlotInfo = sum.fileSlotLimit > 0 ? `文件槽 ${sum.activeFileSlots || 0}/${sum.fileSlotLimit}` : `包并发 ${snap.settings?.concurrency || 4}`;
+      const slotInfo = snap.batchQcActive ? `批量质检单条上传 · ${baseSlotInfo}` : baseSlotInfo;
       el.uploadTuneDetail.textContent = sum.partSummary ? `${slotInfo} · ${sum.partSummary}` : `${slotInfo} · 8 MiB 分片 · 自动流数（约 24~32 路）`;
     }
 
@@ -1690,6 +1698,36 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         if (!hay.includes(keyword)) continue;
       }
       filtered.push({ ep, task, cls });
+    }
+
+    // 在「上传中」与「全部」视图下，将真正处于活跃传输态（cls === "active"）的正在上传/校验/准备中条目稳定置顶（O(N) 分桶，同状态保持原有顺序）
+    if ((filterMode === "active" || filterMode === "all") && filtered.length > 1) {
+      const uploadingRows = [];
+      const verifyingRows = [];
+      const preparingRows = [];
+      const otherRows = [];
+      for (const item of filtered) {
+        if (item.cls === "active") {
+          const st = item.task?.status;
+          if (st === "uploading") {
+            uploadingRows.push(item);
+            continue;
+          }
+          if (st === "verifying") {
+            verifyingRows.push(item);
+            continue;
+          }
+          if (st === "preparing") {
+            preparingRows.push(item);
+            continue;
+          }
+        }
+        otherRows.push(item);
+      }
+      if (uploadingRows.length + verifyingRows.length + preparingRows.length > 0) {
+        filtered.length = 0;
+        filtered.push(...uploadingRows, ...verifyingRows, ...preparingRows, ...otherRows);
+      }
     }
 
     setText(el.upCountAll, counts.all);
