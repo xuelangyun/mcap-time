@@ -2506,13 +2506,18 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	reviewSynced := false
 	if canWriteFullMeta && m.cloud.AssertAllowed() == nil {
 		sub := buildReviewSubmission(updatedRow, savedBundle, status)
-		if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
+		syncErr := m.cloud.RecordReview(ctx, sub)
+		if syncErr == nil {
+			syncErr = m.cloud.AssertReviewSynced(updatedRow.ID)
+		}
+		if syncErr != nil {
 			warnMsg := fmt.Sprintf("本机质检已保存，云端记录待重试：%v", syncErr)
 			if warning != "" {
 				warning = warning + "；" + warnMsg
 			} else {
 				warning = warnMsg
 			}
+			m.appendLog(fmt.Sprintf("⚠ 手动质检云端同步未完成：%s（%v）", id, syncErr))
 		} else {
 			reviewSynced = true
 		}

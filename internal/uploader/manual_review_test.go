@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUploadLibraryManualReviewAndUndo(t *testing.T) {
@@ -206,5 +207,76 @@ func TestSaveManualReviewMetadataTaskVariation(t *testing.T) {
 	}
 	if got := readVariation(); got != "" {
 		t.Fatalf("expected cleared offline variation, got %q", got)
+	}
+}
+
+func TestSaveManualReviewMetadataAvoidsZeroDuration(t *testing.T) {
+	baseDir := t.TempDir()
+	epDir := filepath.Join(baseDir, "PRT-002", "ep_dur_001")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatalf("mkdir episode: %v", err)
+	}
+	row := EpisodeRow{
+		ID:           "PRT-002/ep_dur_001",
+		UUID:         "ep_dur_001",
+		Directory:    epDir,
+		RelativeFile: "PRT-002/ep_dur_001/FIN.mcap",
+	}
+	task := &CloudTask{ID: "task-002", Name: "测试任务2"}
+	user := CloudUser{ID: "u-1", Username: "tester"}
+	timing := &RecordingTiming{
+		StartTimeUnix:   "1700000000",
+		EndTimeUnix:     "1700000010",
+		StartTimeNs:     "1700000000000000000",
+		EndTimeNs:       "1700000010000000000",
+		DurationSeconds: 10,
+		Source:          "mcap",
+	}
+
+	// 1. 未传 StartedAt 时，后端兜底确保结束时间至少比开始时间晚 1 秒（避免 0 秒记录）
+	b1, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:        row,
+		Decision:   "pass",
+		Task:       task,
+		EnvID:      "site_01",
+		OperatorID: "op01",
+		User:       user,
+		Timing:     timing,
+	})
+	if err != nil {
+		t.Fatalf("save without startedAt: %v", err)
+	}
+	if b1.Inspection == nil || b1.Inspection.InspectionEndedAt == nil {
+		t.Fatalf("expected inspection timestamps, got %+v", b1.Inspection)
+	}
+	s1, err := time.Parse(time.RFC3339Nano, b1.Inspection.InspectionStartedAt)
+	if err != nil {
+		t.Fatalf("parse startedAt: %v", err)
+	}
+	e1, err := time.Parse(time.RFC3339Nano, *b1.Inspection.InspectionEndedAt)
+	if err != nil {
+		t.Fatalf("parse endedAt: %v", err)
+	}
+	if e1.Sub(s1) < time.Second {
+		t.Fatalf("expected non-zero duration >= 1s, got %v (start=%s end=%s)", e1.Sub(s1), b1.Inspection.InspectionStartedAt, *b1.Inspection.InspectionEndedAt)
+	}
+
+	// 2. 传入合法的过去 StartedAt（例如 5 秒前）时，保留原值
+	fiveSecAgo := time.Now().UTC().Add(-5 * time.Second).Format(time.RFC3339Nano)
+	b2, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:        row,
+		Decision:   "pass",
+		Task:       task,
+		EnvID:      "site_01",
+		OperatorID: "op01",
+		User:       user,
+		Timing:     timing,
+		StartedAt:  fiveSecAgo,
+	})
+	if err != nil {
+		t.Fatalf("save with past startedAt: %v", err)
+	}
+	if b2.Inspection.InspectionStartedAt != fiveSecAgo {
+		t.Fatalf("expected preserved startedAt %q, got %q", fiveSecAgo, b2.Inspection.InspectionStartedAt)
 	}
 }

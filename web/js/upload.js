@@ -43,6 +43,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let progressBoxEl = null;
   let pendingSnapshotRender = false;
   let rowCache = new Map();
+  let rowInspectStartMap = new Map();
   let renderedOrder = [];
   let tableRenderVersion = 0;
   let scanningRoots = false;
@@ -482,15 +483,24 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       showError("");
       try {
         if (action === "play-left") {
+          if (rowID) {
+            rowInspectStartMap.set(rowID, new Date().toISOString());
+          }
           if (typeof playFileLeftEye === "function") {
             const fullPath = rowFile ? joinFilePath(rowPath, rowFile) : "";
             await playFileLeftEye(fullPath, rowID);
           }
         } else if (action === "qc-pass" || action === "qc-fail") {
           const status = action === "qc-pass" ? "pass" : "fail";
+          const startedAt = rowInspectStartMap.get(rowID) || new Date(Date.now() - 1000).toISOString();
+          const payload = { id: rowID, status, startedAt };
+          if (status === "pass") {
+            payload.taskVariation = "";
+          }
           actionBtn.disabled = true;
           try {
-            const res = await apiJSON("/api/upload/review", "POST", { id: rowID, status });
+            const res = await apiJSON("/api/upload/review", "POST", payload);
+            rowInspectStartMap.delete(rowID);
             if (res.patch) {
               applyPatch(res.patch);
             } else if (res.state) {
@@ -507,6 +517,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           actionBtn.disabled = true;
           try {
             const res = await apiJSON("/api/upload/review/undo", "POST", { id: rowID });
+            rowInspectStartMap.delete(rowID);
             if (res.patch) {
               applyPatch(res.patch);
             } else if (res.state) {

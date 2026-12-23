@@ -994,7 +994,8 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			metaObj["collection_items"] = []any{}
 		}
 
-		nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+		now := time.Now().UTC()
+		nowISO := now.Format(time.RFC3339Nano)
 		recObj := make(map[string]any)
 		if len(prevRecRaw) > 0 {
 			_ = json.Unmarshal(prevRecRaw, &recObj)
@@ -1002,11 +1003,12 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 		startedAt := strings.TrimSpace(req.StartedAt)
 		if startedAt == "" {
 			if v, ok := recObj["inspection_started_at"].(string); ok && strings.TrimSpace(v) != "" {
-				startedAt = v
+				startedAt = strings.TrimSpace(v)
 			}
 		}
-		if startedAt == "" {
-			startedAt = nowISO
+		// 避免 startedAt 缺失、格式异常或与 endedAt 间隔不足 1 秒导致云端判定为 0 秒质检记录
+		if parsed, perr := time.Parse(time.RFC3339Nano, startedAt); perr != nil || now.Sub(parsed) < time.Second {
+			startedAt = now.Add(-time.Second).Format(time.RFC3339Nano)
 		}
 		delete(recObj, "acceptance_method")
 		recObj["schema_version"] = "1.0.0"
