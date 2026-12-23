@@ -658,13 +658,75 @@ func TestCloudAutoFollowVersion(t *testing.T) {
 		t.Fatalf("跟随后的请求头或回调次数异常: header=%s count=%d", lastHeader, followCount)
 	}
 
-	// policy.Locked 为 true 时仍应尊重锁定
+	// policy.Locked 为 true（非 UPDATE_REQUIRED）时仍应尊重锁定
 	policyLocked = true
 	if err := cc.Refresh(context.Background()); err != nil {
 		t.Fatalf("锁定策略刷新不应返回网络错误: %v", err)
 	}
 	if !cc.Snapshot().Locked {
 		t.Fatalf("policy.Locked 为 true 时应继续锁定")
+	}
+}
+
+func TestCloudAutoFollowVersionUnlocksUpdateRequiredLockAndDefaultEnabled(t *testing.T) {
+	if !defaultUploadSettings().AutoFollowVersion {
+		t.Fatalf("默认上传设置应开启 AutoFollowVersion（不固定版本号）")
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/policy" {
+			calls.Add(1)
+			ver := r.Header.Get("X-Client-Version")
+			if ver != "1.2.21" {
+				_ = json.NewEncoder(w).Encode(CloudPolicy{
+					Locked:          true,
+					Reason:          "UPDATE_REQUIRED",
+					RequiredVersion: "1.2.21",
+					LatestVersion:   "1.2.21",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: "1.2.21",
+				LatestVersion:   "1.2.21",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var followedNew string
+	cc, err := NewCloudClient(CloudClientOptions{
+		StateDir:          t.TempDir(),
+		APIURL:            srv.URL,
+		AppVersion:        "1.2.19",
+		HTTPClient:        srv.Client(),
+		AutoFollowVersion: true,
+		OnVersionFollow: func(oldVer, newVer string) {
+			followedNew = newVer
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.Refresh(context.Background()); err != nil {
+		t.Fatalf("刷新策略失败: %v", err)
+	}
+	snap := cc.Snapshot()
+	if snap.AppVersion != "1.2.21" || followedNew != "1.2.21" {
+		t.Fatalf("应自动更新兼容版本至 1.2.21: current=%s followed=%s", snap.AppVersion, followedNew)
+	}
+	cc.mu.Lock()
+	updateRequired := cc.updateRequired
+	cc.mu.Unlock()
+	if updateRequired || strings.Contains(snap.LockReason, "低于云端要求") || (snap.Policy != nil && snap.Policy.Locked) {
+		t.Fatalf("自动跟随并用新版本重刷策略后不应仍处于版本过期锁定态: updateRequired=%v reason=%s policy=%+v", updateRequired, snap.LockReason, snap.Policy)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("因 UPDATE_REQUIRED 自动更新后应立即重刷一次策略（共 2 次请求），实际 %d 次", got)
 	}
 }
 

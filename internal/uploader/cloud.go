@@ -131,9 +131,11 @@ type CloudClient struct {
 	leaseExpiredAt    time.Time
 	lastVerified      time.Time
 	bootstrappedAt    time.Time
-	sessionEpoch      uint64
-	authorityEpoch    uint64
-	signedOut         bool
+	sessionEpoch       uint64
+	authorityEpoch     uint64
+	configSeq          uint64
+	refreshedConfigSeq uint64
+	signedOut          bool
 	loggingOut        bool
 	refreshing        bool
 	refreshSeq        uint64
@@ -204,6 +206,7 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		onTaskChange:      opts.OnTaskChange,
 		onVersionFollow:   opts.OnVersionFollow,
 		tasksVersion:      1,
+		configSeq:         1,
 		locked:            true,
 		hardLocked:        true,
 		lockReason:        "正在连接云端…",
@@ -693,11 +696,17 @@ func (c *CloudClient) SetAppVersion(ver string) {
 	c.mu.Lock()
 	changed := c.appVersion != trimmed
 	c.appVersion = trimmed
+	var oldRefreshCancel context.CancelFunc
 	if changed {
+		c.configSeq++
 		c.updateRequired = false
 		c.lastVerified = time.Time{}
+		oldRefreshCancel = c.refreshCancel
 	}
 	c.mu.Unlock()
+	if oldRefreshCancel != nil {
+		oldRefreshCancel()
+	}
 	if changed {
 		c.emitChange()
 	}
@@ -708,14 +717,33 @@ func (c *CloudClient) SetAutoFollowVersion(enabled bool) {
 	c.mu.Lock()
 	changed := c.autoFollowVersion != enabled
 	c.autoFollowVersion = enabled
-	if enabled && c.updateRequired {
-		c.updateRequired = false
-		c.lastVerified = time.Time{}
+	if changed && enabled {
+		c.configSeq++
+		if c.updateRequired {
+			c.updateRequired = false
+			c.lastVerified = time.Time{}
+		}
 	}
 	c.mu.Unlock()
 	if changed {
 		c.emitChange()
 	}
+}
+
+// RequestConfigRefresh 标记当前配置需要立即执行一次云端策略刷新（若尚无待执行的配置刷新）
+func (c *CloudClient) RequestConfigRefresh() {
+	c.mu.Lock()
+	if c.refreshedConfigSeq >= c.configSeq {
+		c.configSeq++
+	}
+	c.mu.Unlock()
+}
+
+// NeedsConfigRefresh 判断当前是否存在尚未完成的配置变更或启动首次策略刷新
+func (c *CloudClient) NeedsConfigRefresh() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.apiURL != "" && !c.signedOut && !c.loggingOut && c.refreshedConfigSeq < c.configSeq
 }
 
 func (c *CloudClient) emitChange() {
@@ -752,6 +780,7 @@ func (c *CloudClient) SetAPIURL(raw string) error {
 	}
 	c.apiURL = norm
 	c.authorityEpoch++
+	c.configSeq++
 	oldRefreshCancel := c.refreshCancel
 	c.lastVerified = time.Time{}
 	c.bootstrappedAt = time.Time{}
@@ -1308,6 +1337,7 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	reqCtx, cancel := context.WithCancel(ctx)
 	c.refreshSeq++
 	mySeq := c.refreshSeq
+	myConfigSeq := c.configSeq
 	c.refreshing = true
 	c.refreshSession = c.sessionEpoch
 	c.refreshAuthority = c.authorityEpoch
@@ -1323,8 +1353,12 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 	}
 
 	defer func() {
+		canceled := reqCtx.Err() != nil
 		cancel()
 		c.mu.Lock()
+		if !canceled && myConfigSeq > c.refreshedConfigSeq {
+			c.refreshedConfigSeq = myConfigSeq
+		}
 		if c.refreshSeq == mySeq {
 			c.refreshing = false
 			c.refreshCancel = nil
@@ -1361,49 +1395,82 @@ func (c *CloudClient) Refresh(ctx context.Context) error {
 		return policyErr
 	}
 
-	reqVer := policy.RequiredVersion
-	if reqVer == "" {
-		reqVer = policy.MinimumVersion
-	}
-	if reqVer == "" {
-		c.CheckLease()
-		return fmt.Errorf("云端策略响应无效，将自动重试。")
-	}
-	latestVer := policy.LatestVersion
-	if latestVer == "" && policy.Release != nil {
-		latestVer = policy.Release.Version
-	}
-	if latestVer == "" {
-		latestVer = reqVer
-	}
-	cmpReq, err1 := compareSemver(ver, reqVer)
-	cmpLatest, err2 := compareSemver(ver, latestVer)
-	outdated := (err1 == nil && cmpReq < 0) || (err2 == nil && cmpLatest < 0)
-
 	var followedOld, followedNew string
 	var onFollow func(oldVer, newVer string)
 
-	c.mu.Lock()
-	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut {
-		c.mu.Unlock()
-		return nil
-	}
-	if outdated && c.autoFollowVersion {
-		targetVer := latestVer
+	evaluatePolicy := func() (reqVer, latestVer, targetVer string, outdated bool) {
+		reqVer = strings.TrimSpace(policy.RequiredVersion)
+		if reqVer == "" {
+			reqVer = strings.TrimSpace(policy.MinimumVersion)
+		}
+		latestVer = strings.TrimSpace(policy.LatestVersion)
+		if latestVer == "" && policy.Release != nil {
+			latestVer = strings.TrimSpace(policy.Release.Version)
+		}
+		if latestVer == "" {
+			latestVer = reqVer
+		}
+		targetVer = latestVer
 		if targetVer == "" {
 			targetVer = reqVer
 		}
 		if cmpReqTarget, rErr := compareSemver(targetVer, reqVer); rErr == nil && cmpReqTarget < 0 {
 			targetVer = reqVer
 		}
-		if cmpUp, uErr := compareSemver(ver, targetVer); uErr == nil && cmpUp < 0 {
+		cmpReq, err1 := compareSemver(ver, reqVer)
+		cmpLatest, err2 := compareSemver(ver, latestVer)
+		outdated = (err1 == nil && cmpReq < 0) || (err2 == nil && cmpLatest < 0)
+		return reqVer, latestVer, targetVer, outdated
+	}
+
+	reqVer, latestVer, targetVer, outdated := evaluatePolicy()
+	if reqVer == "" {
+		c.CheckLease()
+		return fmt.Errorf("云端策略响应无效，将自动重试。")
+	}
+
+	needRetryAfterFollow := false
+	c.mu.Lock()
+	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.autoFollowVersion && targetVer != "" && targetVer != ver {
+		if _, vErr := compareSemver(targetVer, targetVer); vErr == nil {
 			followedOld = ver
 			followedNew = targetVer
 			c.appVersion = targetVer
 			ver = targetVer
 			outdated = false
 			onFollow = c.onVersionFollow
+			// 若云端因旧版 X-Client-Version 直接返回 locked + UPDATE_REQUIRED，更新版本后立即重拉一次策略确认解锁
+			if policy.Locked && policy.Reason == "UPDATE_REQUIRED" {
+				needRetryAfterFollow = true
+			}
 		}
+	}
+	c.mu.Unlock()
+
+	if needRetryAfterFollow {
+		if onFollow != nil {
+			onFollow(followedOld, followedNew)
+			onFollow = nil
+		}
+		var retried CloudPolicy
+		if rErr := c.doJSON(reqCtx, http.MethodGet, "/api/policy", nil, hasToken, &retried); rErr == nil {
+			policy = retried
+			reqVer, latestVer, _, outdated = evaluatePolicy()
+			if reqVer == "" {
+				c.CheckLease()
+				return fmt.Errorf("云端策略响应无效，将自动重试。")
+			}
+		}
+	}
+
+	c.mu.Lock()
+	if epoch != c.sessionEpoch || authority != c.authorityEpoch || c.signedOut || c.loggingOut {
+		c.mu.Unlock()
+		return nil
 	}
 	c.policy = &policy
 	if policy.Statistics != nil {

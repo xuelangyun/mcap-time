@@ -537,13 +537,29 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     });
 
+    const syncClientVersionInputState = () => {
+      const autoFollow = Boolean(el.upSetAutoFollowVersion?.checked);
+      if (el.upSetClientVersion) {
+        el.upSetClientVersion.disabled = autoFollow;
+        el.upSetClientVersion.required = !autoFollow;
+        el.upSetClientVersion.title = autoFollow
+          ? "已开启自动更新，版本号将随云端策略自动同步；取消勾选可手动固定版本"
+          : "手动固定上报给云端的兼容客户端版本号";
+      }
+      if (el.upSetClientVersionLabel) {
+        el.upSetClientVersionLabel.textContent = autoFollow ? "自动同步" : "手动固定";
+        el.upSetClientVersionLabel.classList.toggle("is-manual", !autoFollow);
+      }
+    };
+
     el.uploadOpenSettingsBtn.addEventListener("click", () => {
       const s = liveState?.settings || {};
       el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
-      el.upSetClientVersion.value = s.clientVersion || "1.2.19";
+      el.upSetClientVersion.value = liveState?.cloud?.appVersion || s.clientVersion || "1.2.19";
       if (el.upSetAutoFollowVersion) {
-        el.upSetAutoFollowVersion.checked = Boolean(s.autoFollowVersion);
+        el.upSetAutoFollowVersion.checked = s.autoFollowVersion !== false;
       }
+      syncClientVersionInputState();
       el.upSetInternalEndpoint.checked = Boolean(s.useInternalEndpoint);
       el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
       el.upSetConcurrency.value = String(s.concurrency || 4);
@@ -552,6 +568,8 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.upSetError.textContent = "";
       el.uploadSettingsDialog.showModal();
     });
+
+    el.upSetAutoFollowVersion?.addEventListener("change", syncClientVersionInputState);
 
     el.upSetInternalEndpoint.addEventListener("change", () => {
       el.upSetEndpointPreview.textContent = el.upSetInternalEndpoint.checked ? INTERNAL_ENDPOINT : PUBLIC_ENDPOINT;
@@ -562,10 +580,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.upSetError.hidden = true;
       el.upSetSaveBtn.disabled = true;
       try {
+        const autoFollow = Boolean(el.upSetAutoFollowVersion?.checked);
+        const fallbackVer = liveState?.cloud?.appVersion || liveState?.settings?.clientVersion || "1.2.19";
         const saved = await apiJSON("/api/upload/settings", "POST", {
           apiUrl: el.upSetApiUrl.value.trim(),
-          clientVersion: el.upSetClientVersion.value.trim() || "1.2.19",
-          autoFollowVersion: Boolean(el.upSetAutoFollowVersion?.checked),
+          clientVersion: (autoFollow ? fallbackVer : el.upSetClientVersion.value.trim()) || fallbackVer,
+          autoFollowVersion: autoFollow,
           useInternalEndpoint: Boolean(el.upSetInternalEndpoint.checked),
           concurrency: Number(el.upSetConcurrency.value),
           netWaitMinutes: Number(el.upSetNetWaitMinutes.value)

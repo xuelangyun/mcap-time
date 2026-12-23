@@ -276,6 +276,7 @@ export const el = {
   uploadSettingsDialog: document.getElementById("uploadSettingsDialog"),
   uploadSettingsForm: document.getElementById("uploadSettingsForm"),
   upSetApiUrl: document.getElementById("upSetApiUrl"),
+  upSetClientVersionLabel: document.getElementById("upSetClientVersionLabel"),
   upSetClientVersion: document.getElementById("upSetClientVersion"),
   upSetAutoFollowVersion: document.getElementById("upSetAutoFollowVersion"),
   upSetInternalEndpoint: document.getElementById("upSetInternalEndpoint"),

@@ -133,6 +133,7 @@ type Manager struct {
 	internalHealthyUntil time.Time
 	internalRetryAt      time.Time
 	internalProbeCh      chan struct{}
+	cloudRefreshCh       chan struct{}
 }
 
 const bgReconcileMinInterval = 2 * time.Minute
@@ -141,6 +142,7 @@ func defaultUploadSettings() UploadSettings {
 	return UploadSettings{
 		APIURL:              DefaultCloudAPIURL,
 		ClientVersion:       ClientVersion,
+		AutoFollowVersion:   true,
 		UseInternalEndpoint: false,
 		Concurrency:         DefaultUploadConcurrency,
 		NetWaitMinutes:      30,
@@ -205,10 +207,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		library:   NewUploadLibraryWithStore(opts.Store),
 		hashCache: NewHashCache(2048),
 		meter:     NewMeterWithWindow(30.0),
-		queue:      make(map[string]EpisodeRow),
-		active:     make(map[string]*activeTaskHandle),
-		finalizing: make(map[string]*activeTaskHandle),
-		cancelled:  make(map[string]bool),
+		queue:          make(map[string]EpisodeRow),
+		active:         make(map[string]*activeTaskHandle),
+		finalizing:     make(map[string]*activeTaskHandle),
+		cancelled:      make(map[string]bool),
+		cloudRefreshCh: make(chan struct{}, 1),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
@@ -276,9 +279,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	go m.leaseLoop()
 	go m.backgroundLoop()
 
-	m.bgWG.Go(func() {
-		_ = m.cloud.Refresh(m.ctx)
-	})
+	m.triggerCloudRefresh()
 
 	if len(registeredRoots) > 0 {
 		m.bgWG.Go(func() {
@@ -611,6 +612,10 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 	if next.NetWaitMinutes < 0 {
 		return UploadSettings{}, fmt.Errorf("断网等待分钟数不能为负数")
 	}
+	m.settingsMu.RLock()
+	prev := m.settings
+	m.settingsMu.RUnlock()
+
 	norm := normalizeUploadSettings(next)
 	if err := m.cloud.SetAPIURL(norm.APIURL); err != nil {
 		return UploadSettings{}, err
@@ -627,8 +632,14 @@ func (m *Manager) UpdateSettings(next UploadSettings) (UploadSettings, error) {
 	m.appendLog(fmt.Sprintf("已更新上传设置（版本=%s，自动跟随=%v，同时上传 %d 包，内网=%v，断网等待=%g 分钟）", norm.ClientVersion, norm.AutoFollowVersion, norm.Concurrency, norm.UseInternalEndpoint, norm.NetWaitMinutes))
 	m.wake()
 	m.sse.Notify()
-	if snap := m.cloud.Snapshot(); snap.Configured && !snap.Online {
-		go func() { _ = m.cloud.Refresh(m.ctx) }()
+	configChanged := prev.APIURL != norm.APIURL || prev.ClientVersion != norm.ClientVersion || (!prev.AutoFollowVersion && norm.AutoFollowVersion)
+	if snap := m.cloud.Snapshot(); snap.Configured {
+		if configChanged {
+			m.triggerCloudRefresh()
+		} else if !snap.Online || snap.Locked {
+			m.cloud.RequestConfigRefresh()
+			m.triggerCloudRefresh()
+		}
 	}
 	return norm, nil
 }
@@ -1765,7 +1776,14 @@ func (m *Manager) warmEpisodeHashCache(ctx context.Context, directory string) (c
 	return walk(directory)
 }
 
-// leaseLoop 独立维持云端 3 秒心跳续租，避免被后台对账/目录同步阻塞导致 25 秒租约超时锁定
+func (m *Manager) triggerCloudRefresh() {
+	select {
+	case m.cloudRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// leaseLoop 独立维持云端 3 秒心跳续租并串行消费配置刷新信号，避免启动/改设置并发 Refresh 引发去重竞态
 func (m *Manager) leaseLoop() {
 	defer m.bgWG.Done()
 	leaseTicker := time.NewTicker(3 * time.Second)
@@ -1776,6 +1794,10 @@ func (m *Manager) leaseLoop() {
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-m.cloudRefreshCh:
+			if m.cloud.NeedsConfigRefresh() {
+				_ = m.cloud.Refresh(m.ctx)
+			}
 		case <-leaseTicker.C:
 			leaseTickCount++
 			cSnap := m.cloud.Snapshot()

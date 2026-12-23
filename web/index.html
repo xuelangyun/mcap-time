@@ -468,7 +468,7 @@
     </div>
   </main>
 
-  <dialog id="uploadSettingsDialog" closedby="any" aria-labelledby="uploadSettingsTitle">
+  <dialog id="uploadSettingsDialog" class="upload-settings-dialog" closedby="any" aria-labelledby="uploadSettingsTitle">
     <div class="dialog-shell">
       <div class="dialog-header">
         <h2 id="uploadSettingsTitle">数据上传设置</h2>
@@ -477,43 +477,68 @@
         </form>
       </div>
       <form id="uploadSettingsForm" class="upload-settings-body">
-        <label class="filter-field">
-          <span>云端服务地址</span>
-          <input type="url" id="upSetApiUrl" required placeholder="http://8.141.26.175">
-        </label>
-        <label class="scan-option upload-switch-row">
-          <input type="checkbox" id="upSetInternalEndpoint">
-          <span>使用阿里云北京 OSS 内网上传（<code id="upSetEndpointPreview">oss-cn-beijing.aliyuncs.com</code>）</span>
-        </label>
-        <label class="scan-option upload-switch-row">
-          <input type="checkbox" id="upSetAutoFollowVersion">
-          <span>自动跟随云端版本策略（版本号过期时自动更新 <code>X-Client-Version</code> 并记录告警）</span>
-        </label>
-        <div class="upload-settings-grid">
-          <label class="filter-field">
-            <span>兼容客户端版本</span>
-            <input type="text" id="upSetClientVersion" pattern="\d+\.\d+\.\d+" required placeholder="1.2.19">
-          </label>
-          <label class="filter-field">
-            <span>同时上传的数据包数（1-6）</span>
-            <input type="number" id="upSetConcurrency" min="1" max="6" required>
-          </label>
-          <label class="filter-field">
-            <span>断网自动等待恢复上限（分钟，0 表示不等待）</span>
-            <input type="number" id="upSetNetWaitMinutes" min="0" max="1440" step="1" required>
-          </label>
-        </div>
-        <p class="dialog-hint">默认采用 8 MiB 标准分片，并按并发包数自动平摊总分片流（单文件 1~12 路、总计约 24~32 路），无需手动调优。</p>
-        <p class="error-banner" id="upSetError" role="alert" hidden></p>
-        <div class="dialog-footer dialog-footer-end">
-          <div class="dialog-actions">
-            <form method="dialog">
-              <button type="submit" class="btn btn-secondary btn-sm" value="cancel">取消</button>
-            </form>
-            <button type="submit" id="upSetSaveBtn" class="btn btn-primary btn-sm">保存设置</button>
+        <section class="upload-settings-section" aria-label="连接与节点">
+          <div class="upload-settings-section-head">
+            <h3 class="upload-settings-section-title">连接与节点</h3>
           </div>
-        </div>
+          <label class="filter-field">
+            <span>云端服务地址</span>
+            <input type="url" id="upSetApiUrl" required placeholder="http://8.141.26.175">
+          </label>
+          <label class="upload-switch-card">
+            <input type="checkbox" id="upSetInternalEndpoint">
+            <span class="upload-switch-text">
+              <span class="upload-switch-title">使用阿里云北京 OSS 内网上传</span>
+              <span class="upload-switch-sub">当前节点：<code id="upSetEndpointPreview">oss-cn-beijing.aliyuncs.com</code></span>
+            </span>
+          </label>
+        </section>
+
+        <section class="upload-settings-section" aria-label="兼容客户端版本">
+          <div class="upload-settings-section-head">
+            <h3 class="upload-settings-section-title">兼容客户端版本</h3>
+            <span id="upSetClientVersionLabel" class="upload-settings-pill">自动同步</span>
+          </div>
+          <label class="upload-switch-card">
+            <input type="checkbox" id="upSetAutoFollowVersion" checked>
+            <span class="upload-switch-text">
+              <span class="upload-switch-title">自动更新兼容客户端版本（推荐）</span>
+              <span class="upload-switch-sub">随云端策略自动同步上报版本号，不固定写死</span>
+            </span>
+          </label>
+          <label class="filter-field">
+            <span>当前上报版本号</span>
+            <input type="text" id="upSetClientVersion" class="mono" pattern="\d+\.\d+\.\d+" required placeholder="随云端自动更新">
+          </label>
+        </section>
+
+        <section class="upload-settings-section" aria-label="传输与断网容错">
+          <div class="upload-settings-section-head">
+            <h3 class="upload-settings-section-title">传输与断网容错</h3>
+          </div>
+          <div class="upload-settings-grid">
+            <label class="filter-field">
+              <span>同时上传数据包数 <small class="field-sub">1–6 包</small></span>
+              <input type="number" id="upSetConcurrency" min="1" max="6" required>
+            </label>
+            <label class="filter-field">
+              <span>断网自动等待上限 <small class="field-sub">分钟，0 不等待</small></span>
+              <input type="number" id="upSetNetWaitMinutes" min="0" max="1440" step="1" required>
+            </label>
+          </div>
+          <p class="upload-settings-note">默认采用 8 MiB 标准分片，按并发包数自动平摊总分片流（单文件 1~12 路，总计约 24~32 路），无需手动调优。</p>
+        </section>
+
+        <p class="error-banner" id="upSetError" role="alert" hidden></p>
       </form>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" class="btn btn-secondary btn-sm" value="cancel">取消</button>
+          </form>
+          <button type="submit" id="upSetSaveBtn" form="uploadSettingsForm" class="btn btn-primary btn-sm">保存设置</button>
+        </div>
+      </div>
     </div>
   </dialog>
 
