@@ -1056,6 +1056,30 @@ func (c *CloudClient) UpdateUploadState(id string, mutator func(st *UploadTaskSt
 	return st
 }
 
+// DeleteUploadState 删除单条本地上传任务状态（对齐 exe cloud.cjs:reopenReview 中的 delete local.uploads[id]）
+func (c *CloudClient) DeleteUploadState(id string) bool {
+	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
+	if normID == "" {
+		return false
+	}
+	c.mu.Lock()
+	c.normalizeLocalMapsLocked()
+	_, existed := c.local.Uploads[normID]
+	if !existed {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.local.Uploads, normID)
+	c.mu.Unlock()
+	if c.store == nil {
+		_ = c.persistLocalFileFallback()
+	} else if userID := c.currentUserID(); userID != "" {
+		_ = c.store.DeleteUploadTask(userID, normID)
+	}
+	c.emitTaskChange(normID)
+	return true
+}
+
 // AssertReviewSynced 确认指定条目不存在未修复的质检同步失败
 func (c *CloudClient) AssertReviewSynced(id string) error {
 	c.mu.Lock()

@@ -1005,7 +1005,9 @@ func (m *Manager) ResumeAll() LiveStateSnapshot {
 
 // cancelAndWaitTask 将指定条目移出队列并循环取消/等待其活跃上传与收尾任务彻底退出，
 // 防止 active -> finalizing 交接窗口遗漏取消导致与后续撤销/重置发生竞态。
-func (m *Manager) cancelAndWaitTask(normID string) {
+// 返回值表示是否实际中止了运行中的活跃上传或收尾任务（仅在队列中等待尚未开始上传时返回 false）。
+func (m *Manager) cancelAndWaitTask(normID string) bool {
+	var interruptedActive bool
 	for {
 		m.mu.Lock()
 		m.cancelled[normID] = true
@@ -1017,8 +1019,9 @@ func (m *Manager) cancelAndWaitTask(normID string) {
 		finHandle := m.finalizing[normID]
 		m.mu.Unlock()
 		if handle == nil && finHandle == nil {
-			return
+			return interruptedActive
 		}
+		interruptedActive = true
 		if handle != nil {
 			handle.cancel()
 			<-handle.done
@@ -1030,19 +1033,29 @@ func (m *Manager) cancelAndWaitTask(normID string) {
 	}
 }
 
-// CancelID 撤销指定条目的上传（停止其活跃传输并从队列移除）
+// CancelID 撤销指定条目的上传（停止其活跃传输并从队列移除）。
+// 若尚未真正开始上传（如仅在排队中、已传输字节为 0），则直接清理任务记录回到「等待上传」状态，避免误显示「已取消」。
 func (m *Manager) CancelID(id string) LiveStateSnapshot {
 	normID := strings.ReplaceAll(strings.TrimSpace(id), "\\", "/")
-	m.cancelAndWaitTask(normID)
-	m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
-		st.Status = "cancelled"
-		st.Error = ""
-		st.RetryAtUnixMs = 0
-		st.RetryCount = 0
-		st.ManualRetryOnly = false
-		st.SpeedBytesPerSecond = 0
-	}, true)
-	m.appendLog(fmt.Sprintf("已撤销上传：%s", normID))
+	prev, _ := m.cloud.GetUploadState(normID)
+	interruptedActive := m.cancelAndWaitTask(normID)
+	cur, _ := m.cloud.GetUploadState(normID)
+	startedUpload := prev.TransferredBytes > 0 || cur.TransferredBytes > 0 ||
+		(interruptedActive && (prev.Status == "uploading" || prev.Status == "verifying" || cur.Status == "uploading" || cur.Status == "verifying"))
+	if startedUpload {
+		m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
+			st.Status = "cancelled"
+			st.Error = ""
+			st.RetryAtUnixMs = 0
+			st.RetryCount = 0
+			st.ManualRetryOnly = false
+			st.SpeedBytesPerSecond = 0
+		}, true)
+		m.appendLog(fmt.Sprintf("已撤销上传：%s", normID))
+	} else {
+		m.cloud.DeleteUploadState(normID)
+		m.appendLog(fmt.Sprintf("已移出上传队列（尚未开始上传）：%s", normID))
+	}
 	m.wake()
 	m.sse.Notify()
 	return m.State()
@@ -2484,12 +2497,10 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		})
 	}
 
-	// 清除旧的上传失败/暂停提示，避免误导界面
+	// 标记不合格后直接清理历史上传任务记录（不合格条目不上传，不保留旧的失败/暂停/取消记录）
+	var clearedTaskState bool
 	if status == "fail" {
-		m.cloud.UpdateUploadState(id, func(st *UploadTaskState) {
-			st.Status = "cancelled"
-			st.Error = ""
-		}, true)
+		clearedTaskState = m.cloud.DeleteUploadState(id)
 	}
 
 	reviewSynced := false
@@ -2512,7 +2523,9 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	var autoQueued bool
 	if status == "fail" {
 		label = "不合格（已移入 fail_data）"
-		taskIDs = []string{id}
+		if clearedTaskState {
+			taskIDs = []string{id}
+		}
 	} else if status == "pass" && (req.AutoUpload || m.isBatchQCActive()) && reviewSynced && !updatedRow.Uploaded && !m.isPaused() && m.cloud.AssertAllowed() == nil {
 		if queued, qerr := m.enqueueRow(updatedRow); qerr == nil && queued {
 			autoQueued = true
@@ -2562,16 +2575,9 @@ func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, ca
 	if row.Uploaded {
 		return ManualReviewResult{}, fmt.Errorf("该条数据已完成上传，不能重置质检状态")
 	}
-	if cancelledUpload {
-		m.cloud.UpdateUploadState(normID, func(st *UploadTaskState) {
-			st.Status = "cancelled"
-			st.Error = ""
-			st.RetryAtUnixMs = 0
-			st.RetryCount = 0
-			st.ManualRetryOnly = false
-			st.SpeedBytesPerSecond = 0
-		}, true)
-	}
+	// 重置为待质检后直接清理未完成的上传任务记录（对齐 exe reopenReview 的 delete local.uploads[id]），
+	// 无论此前是否已入队/取消/出错，都干净回到「待质检」状态而非残留「已取消」。
+	clearedTaskState := m.cloud.DeleteUploadState(normID)
 	updatedRow, err := m.library.ReopenToPending(normID)
 	if err != nil {
 		return ManualReviewResult{}, err
@@ -2596,11 +2602,13 @@ func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, ca
 		}
 	}
 	var taskIDs []string
-	if cancelledUpload {
+	if cancelledUpload || clearedTaskState {
 		taskIDs = []string{normID}
-		m.appendLog(fmt.Sprintf("重置手动质检（已同时取消未完成上传）：%s -> 待质检", normID))
-		m.wake()
 		m.sse.NotifyTaskPatch(normID)
+	}
+	if cancelledUpload {
+		m.appendLog(fmt.Sprintf("重置手动质检（已同时移出未完成上传）：%s -> 待质检", normID))
+		m.wake()
 	} else {
 		m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
 	}
@@ -4563,20 +4571,24 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 		}
 	}
 	var tasks []UploadTaskState
+	var removedTaskIDs []string
 	if len(taskIDs) > 0 {
 		tasks = make([]UploadTaskState, 0, len(taskIDs))
 		for _, id := range taskIDs {
 			if st, ok := m.cloud.GetUploadState(id); ok {
 				tasks = append(tasks, st)
+			} else {
+				removedTaskIDs = append(removedTaskIDs, id)
 			}
 		}
 	}
 
 	return LivePatchSnapshot{
-		Summary:  rt.summary,
-		Episodes: episodes,
-		Tasks:    tasks,
-		Paused:   rt.paused,
+		Summary:        rt.summary,
+		Episodes:       episodes,
+		Tasks:          tasks,
+		RemovedTaskIDs: removedTaskIDs,
+		Paused:         rt.paused,
 	}, rt.active
 }
 

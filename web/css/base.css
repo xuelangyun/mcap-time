@@ -968,6 +968,18 @@ tbody td.tabular {
   color: var(--warn-text);
 }
 
+.badge-info {
+  border-color: color-mix(in srgb, var(--primary) 26%, transparent);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.badge-muted {
+  border-color: var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+
 .badge-err {
   border-color: var(--err-border);
   background: var(--err-bg);

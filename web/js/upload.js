@@ -870,6 +870,14 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       if (!Array.isArray(liveState.library.episodes)) liveState.library.episodes = [];
       upsertEpisodes(liveState.library.episodes, liveEpisodeIndexMap, patch.episodes);
     }
+    if (Array.isArray(patch.removedTaskIds) && patch.removedTaskIds.length > 0 && Array.isArray(liveState.tasks)) {
+      const removedSet = new Set(patch.removedTaskIds);
+      liveState.tasks = liveState.tasks.filter((t) => !removedSet.has(t.id));
+      for (const id of removedSet) {
+        pendingProgressIds.delete(id);
+      }
+      rebuildTaskIndexes(liveState.tasks);
+    }
     if (Array.isArray(patch.tasks) && patch.tasks.length > 0) {
       if (!Array.isArray(liveState.tasks)) liveState.tasks = [];
       upsertById(liveState.tasks, liveTaskIndexMap, patch.tasks, liveTaskMap);
@@ -1543,6 +1551,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
 
     const cStatus = createTableCell(tr, "上传状态", "upload-col-status");
+    const showTaskStatus = Boolean(
+      task &&
+      ep.status !== "fail" &&
+      !(ep.status === "pending" && task.status === "cancelled") &&
+      !(task.status === "cancelled" && !(task.transferredBytes > 0))
+    );
     if (ep.uploaded) {
       const okBadge = document.createElement("span");
       okBadge.className = "badge badge-ok";
@@ -1553,13 +1567,22 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       errSpan.className = "upload-row-err";
       errSpan.textContent = ep.error;
       cStatus.appendChild(errSpan);
-    } else if (task) {
+    } else if (showTaskStatus) {
       const stWrap = document.createElement("div");
       stWrap.className = "upload-row-status";
       const head = document.createElement("div");
       head.className = "upload-row-status-head";
       const badge = document.createElement("span");
-      badge.className = `badge ${task.status === "error" ? "badge-err" : task.status === "completed" ? "badge-ok" : "badge-warn"}`;
+      const badgeTone = task.status === "error"
+        ? "badge-err"
+        : task.status === "completed"
+          ? "badge-ok"
+          : (task.status === "uploading" || task.status === "verifying" || task.status === "preparing")
+            ? "badge-info"
+            : task.status === "queued"
+              ? "badge-warn"
+              : "badge-muted";
+      badge.className = `badge ${badgeTone}`;
       badge.textContent = UPLOAD_STATUS_LABELS[task.status] || task.status;
       head.appendChild(badge);
 

@@ -2590,3 +2590,120 @@ func TestManagerBatchQCModeSerialAutoUploadAndUndo(t *testing.T) {
 		t.Fatalf("退出批量质检模式后 BatchQCActive 应为 false")
 	}
 }
+
+func TestManualReviewFailDoesNotCreateSyntheticCancelledUploadTask(t *testing.T) {
+	rootDir := t.TempDir()
+	epDir := filepath.Join(rootDir, "PRT-001", "ep-fail-recheck")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "ep-fail-recheck.FIN.mcap"), []byte("dummy-mcap"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.OpenRoot(context.Background(), rootDir); err != nil {
+		t.Fatal(err)
+	}
+	const epID = "PRT-001/ep-fail-recheck"
+
+	// 1. 从未上传过的条目首次标为不合格，不应凭空生成 cancelled 上传任务记录
+	res1, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:     epID,
+		Status: "fail",
+	})
+	if err != nil {
+		t.Fatalf("首次标记不合格失败: %v", err)
+	}
+	if res1.Episode.Status != "fail" {
+		t.Fatalf("期望状态为 fail，实际 %s", res1.Episode.Status)
+	}
+	if st, ok := mgr.cloud.GetUploadState(epID); ok {
+		t.Fatalf("从未上传过的不合格条目不应生成上传任务状态，实际得到: %+v", st)
+	}
+
+	// 2. 点击重新质检恢复待检，再次标为不合格，仍不应生成 cancelled 上传任务记录
+	undoRes, err := mgr.UndoManualReview(context.Background(), epID)
+	if err != nil {
+		t.Fatalf("重新质检恢复待检失败: %v", err)
+	}
+	if undoRes.Episode.Status != "pending" {
+		t.Fatalf("期望恢复为 pending，实际 %s", undoRes.Episode.Status)
+	}
+	res2, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:     epID,
+		Status: "fail",
+	})
+	if err != nil {
+		t.Fatalf("重新质检后再次标记不合格失败: %v", err)
+	}
+	if res2.Episode.Status != "fail" {
+		t.Fatalf("期望状态为 fail，实际 %s", res2.Episode.Status)
+	}
+	if st, ok := mgr.cloud.GetUploadState(epID); ok {
+		t.Fatalf("重新质检后再次标不合格不应生成上传任务状态，实际得到: %+v", st)
+	}
+
+	// 3. 若此前确实存在失败的上传任务记录，重新质检或改判不合格时应直接清理该任务记录并通过 patch 通知移除
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.Status = "error"
+		st.Error = "network timeout"
+		st.RetryCount = 2
+		st.RetryAtUnixMs = time.Now().Add(time.Minute).UnixMilli()
+		st.ManualRetryOnly = true
+	}, true)
+	undoRes2, err := mgr.UndoManualReview(context.Background(), epID)
+	if err != nil {
+		t.Fatalf("二次恢复待检失败: %v", err)
+	}
+	if st, ok := mgr.cloud.GetUploadState(epID); ok {
+		t.Fatalf("重新质检恢复待检后应清理旧的上传任务记录，实际仍存在: %+v", st)
+	}
+	if undoRes2.Patch == nil || len(undoRes2.Patch.RemovedTaskIDs) != 1 || undoRes2.Patch.RemovedTaskIDs[0] != epID {
+		t.Fatalf("重新质检清理任务记录后应返回 removedTaskIds=[%s]，实际: %+v", epID, undoRes2.Patch)
+	}
+
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.Status = "error"
+		st.Error = "network timeout"
+	}, true)
+	res3, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:     epID,
+		Status: "fail",
+	})
+	if err != nil {
+		t.Fatalf("带旧错误记录再次标记不合格失败: %v", err)
+	}
+	if st, ok := mgr.cloud.GetUploadState(epID); ok {
+		t.Fatalf("改判不合格后应直接删除旧上传任务记录而非保留 cancelled，实际: %+v", st)
+	}
+	if res3.Patch == nil || len(res3.Patch.RemovedTaskIDs) != 1 || res3.Patch.RemovedTaskIDs[0] != epID {
+		t.Fatalf("改判不合格清理任务记录后应返回 removedTaskIds=[%s]，实际: %+v", epID, res3.Patch)
+	}
+
+	// 4. CancelID：仅排队尚未开始上传（transferredBytes=0）时直接删除任务记录回到等待上传；已产生传输字节时才保留 cancelled
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.Status = "queued"
+		st.TransferredBytes = 0
+	}, true)
+	mgr.CancelID(epID)
+	if st, ok := mgr.cloud.GetUploadState(epID); ok {
+		t.Fatalf("尚未开始上传的排队任务取消后应直接删除任务记录，实际得到: %+v", st)
+	}
+
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.Status = "uploading"
+		st.TransferredBytes = 1024 * 1024
+	}, true)
+	mgr.CancelID(epID)
+	if st, ok := mgr.cloud.GetUploadState(epID); !ok || st.Status != "cancelled" {
+		t.Fatalf("已开始传输的任务取消后应保留 cancelled 状态，实际: ok=%v st=%+v", ok, st)
+	}
+}

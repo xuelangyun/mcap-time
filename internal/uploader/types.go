@@ -297,10 +297,11 @@ type LiveProgressSnapshot struct {
 
 // LivePatchSnapshot 描述单条状态跃迁（event: patch）推送的轻量增量补丁
 type LivePatchSnapshot struct {
-	Summary  UploadSummaryStats `json:"summary"`            // 最新 KPI 与总进度汇总
-	Episodes []EpisodeRow       `json:"episodes,omitempty"` // 本轮发生原地变更的完整条目列表
-	Tasks    []UploadTaskState  `json:"tasks,omitempty"`    // 本轮发生持久状态跃迁的完整任务列表
-	Paused   bool               `json:"paused"`             // 是否手动全局暂停
+	Summary        UploadSummaryStats `json:"summary"`                  // 最新 KPI 与总进度汇总
+	Episodes       []EpisodeRow       `json:"episodes,omitempty"`       // 本轮发生原地变更的完整条目列表
+	Tasks          []UploadTaskState  `json:"tasks,omitempty"`          // 本轮发生持久状态跃迁的完整任务列表
+	RemovedTaskIDs []string           `json:"removedTaskIds,omitempty"` // 本轮被清理/移除的上传任务 ID 列表
+	Paused         bool               `json:"paused"`                   // 是否手动全局暂停
 }
 
 // UploadSummaryStats 描述上传面板顶部 KPI 汇总与总进度
