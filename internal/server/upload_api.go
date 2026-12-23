@@ -31,6 +31,10 @@ type uploadReconcileRequest struct {
 	IncludeUploaded bool  `json:"includeUploaded"` // 是否同时复核本地已标“已上传”的条目
 }
 
+type uploadPauseRequest struct {
+	Mode string `json:"mode,omitempty"` // immediate（立即暂停）| after_active（等待当前上传结束后暂停）
+}
+
 type uploadOSSCredentialsRequest struct {
 	EpisodeID string `json:"episodeId,omitempty"` // 可选：指定用于申请 STS 凭据的合格条目 ID
 }
@@ -202,12 +206,52 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
+		if strings.TrimSpace(req.Path) != "" {
+			globalQCMedia.EvictPath(r.Context(), req.Path)
+		}
 		state, err := mgr.RemoveRoot(r.Context(), req.Path)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, state)
+	})
+
+	mux.HandleFunc("POST /api/upload/roots/eject", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadRootRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		for _, dir := range mgr.RelatedRootsForDisk(req.Path) {
+			globalQCMedia.EvictPath(r.Context(), dir)
+		}
+		res, err := mgr.SafeEjectRoot(r.Context(), req.Path)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/roots/eject-all", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		for _, dir := range mgr.MountedRoots() {
+			globalQCMedia.EvictPath(r.Context(), dir)
+		}
+		res, err := mgr.SafeEjectAllRoots(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("POST /api/upload/refresh", func(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +358,11 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			unavailable(w)
 			return
 		}
-		writeJSON(w, http.StatusOK, mgr.PauseAll())
+		var req uploadPauseRequest
+		if r.ContentLength != 0 {
+			_ = decodeJSONBody(r, &req)
+		}
+		writeJSON(w, http.StatusOK, mgr.PauseWithMode(req.Mode))
 	})
 
 	mux.HandleFunc("POST /api/upload/resume", func(w http.ResponseWriter, r *http.Request) {

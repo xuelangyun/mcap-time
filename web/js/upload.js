@@ -273,6 +273,57 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     });
 
     el.uploadRootsList?.addEventListener("click", async (evt) => {
+      const ejectAllBtn = evt.target.closest("[data-eject-all]");
+      if (ejectAllBtn) {
+        const activeCount = liveState?.summary?.activeCount || 0;
+        if (activeCount > 0 && !window.confirm(`当前仍有 ${activeCount} 条数据正在上传，一键安全退出将先暂停并保留断点，随后卸载全部已挂载磁盘，是否继续？`)) {
+          return;
+        }
+        showError("");
+        ejectAllBtn.disabled = true;
+        const prevText = ejectAllBtn.textContent;
+        ejectAllBtn.textContent = "卸载中...";
+        try {
+          const res = await apiJSON("/api/upload/roots/eject-all", "POST", {});
+          if (res?.state) applySnapshot(res.state);
+          showNotice(res?.message || "已安全卸载全部已挂载磁盘，可放心拔出");
+        } catch (err) {
+          applySnapshot(await apiJSON("/api/upload/state").catch(() => liveState));
+          showError(err.message || "一键安全退出磁盘失败");
+        } finally {
+          ejectAllBtn.disabled = false;
+          ejectAllBtn.textContent = prevText;
+        }
+        return;
+      }
+
+      const ejectBtn = evt.target.closest("[data-eject-root]");
+      if (ejectBtn) {
+        const rootPath = ejectBtn.dataset.ejectRoot || "";
+        const diskLabel = ejectBtn.dataset.diskLabel || rootPath;
+        if (!rootPath) return;
+        const activeCount = liveState?.summary?.activeCount || 0;
+        if (activeCount > 0 && !window.confirm(`当前仍有 ${activeCount} 条数据正在上传，安全退出磁盘 ${diskLabel} 将先停止该盘任务并保留断点，随后卸载磁盘，是否继续？`)) {
+          return;
+        }
+        showError("");
+        ejectBtn.disabled = true;
+        const prevText = ejectBtn.textContent;
+        ejectBtn.textContent = "卸载中...";
+        try {
+          const res = await apiJSON("/api/upload/roots/eject", "POST", { path: rootPath });
+          if (res?.state) applySnapshot(res.state);
+          showNotice(res?.message || `磁盘 ${diskLabel} 已安全卸载，可放心拔出`);
+        } catch (err) {
+          applySnapshot(await apiJSON("/api/upload/state").catch(() => liveState));
+          showError(err.message || `安全退出磁盘 ${diskLabel} 失败`);
+        } finally {
+          ejectBtn.disabled = false;
+          ejectBtn.textContent = prevText;
+        }
+        return;
+      }
+
       const btn = evt.target.closest("[data-remove-root]");
       if (!btn) return;
       const rootPath = btn.dataset.removeRoot || "";
@@ -423,11 +474,27 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadOpenSettingsBtn.click();
     });
 
+    el.uploadPauseAfterActiveBtn?.addEventListener("click", async () => {
+      showError("");
+      const isDraining = Boolean(liveState?.paused && liveState?.pauseDraining);
+      const mode = isDraining ? "immediate" : "after_active";
+      try {
+        const snap = await apiJSON("/api/upload/pause", "POST", { mode });
+        applySnapshot(snap);
+      } catch (err) {
+        showError(err.message || "切换上传暂停模式失败");
+      }
+    });
+
     el.uploadPauseResumeBtn.addEventListener("click", async () => {
       showError("");
       const isPaused = Boolean(liveState?.paused);
       try {
-        const snap = await apiJSON(isPaused ? "/api/upload/resume" : "/api/upload/pause", "POST", {});
+        const snap = await apiJSON(
+          isPaused ? "/api/upload/resume" : "/api/upload/pause",
+          "POST",
+          isPaused ? {} : { mode: "immediate" }
+        );
         applySnapshot(snap);
       } catch (err) {
         showError(err.message || "切换上传状态失败");
@@ -875,6 +942,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     if (!patch || !liveState) return;
     liveState.summary = patch.summary || liveState.summary;
     liveState.paused = Boolean(patch.paused);
+    liveState.pauseDraining = Boolean(patch.pauseDraining);
 
     if (Array.isArray(patch.episodes) && patch.episodes.length > 0) {
       if (!liveState.library) liveState.library = { episodes: [] };
@@ -906,6 +974,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     if (!prog || !liveState) return;
     liveState.summary = prog.summary || liveState.summary;
     liveState.paused = Boolean(prog.paused);
+    liveState.pauseDraining = Boolean(prog.pauseDraining);
     liveState.scanProgress = prog.scanProgress || null;
 
     const activeTasks = prog.activeTasks || [];
@@ -1223,6 +1292,13 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
         ? `${diskPrefix}${dir.path}（${dir.error}）`
         : (dir.scanning ? `${diskPrefix}${dir.path}（正在顺序扫描…）` : `${diskPrefix}${dir.path}`);
 
+      if (dir.diskLabel) {
+        const diskEl = document.createElement("span");
+        diskEl.className = "upload-root-chip-disk mono";
+        diskEl.textContent = dir.diskLabel;
+        chip.appendChild(diskEl);
+      }
+
       const nameEl = document.createElement("span");
       nameEl.className = "upload-root-chip-path mono";
       nameEl.textContent = dir.path;
@@ -1235,21 +1311,40 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       } else if (dir.scanning) {
         metaEl.textContent = dir.count > 0 ? `扫描中 · ${dir.count} 条` : "扫描中…";
       } else {
-        const dupPart = dir.duplicates > 0 ? ` · 跳过 ${dir.duplicates} 重复` : "";
+        const dupPart = dir.duplicates > 0 ? ` · 去重 ${dir.duplicates}` : "";
         metaEl.textContent = `${dir.count || 0} 条${dupPart}`;
       }
       chip.appendChild(metaEl);
+
+      const ejectBtn = document.createElement("button");
+      ejectBtn.type = "button";
+      ejectBtn.className = "upload-root-chip-eject";
+      ejectBtn.dataset.ejectRoot = dir.path;
+      ejectBtn.dataset.diskLabel = dir.diskLabel || dir.name || dir.path;
+      ejectBtn.title = `停止该盘任务并安全卸载磁盘 ${dir.diskLabel || dir.path}`;
+      ejectBtn.setAttribute("aria-label", `安全退出磁盘 ${dir.diskLabel || dir.path}`);
+      ejectBtn.textContent = "安全退出";
+      chip.appendChild(ejectBtn);
 
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
       rmBtn.className = "upload-root-chip-remove";
       rmBtn.dataset.removeRoot = dir.path;
-      rmBtn.title = `移除目录 ${dir.path}`;
+      rmBtn.title = `仅从列表移除目录 ${dir.path}（不卸载磁盘）`;
       rmBtn.setAttribute("aria-label", `移除目录 ${dir.name || dir.path}`);
       rmBtn.textContent = "×";
       chip.appendChild(rmBtn);
 
       frag.appendChild(chip);
+    }
+    if (dirs.length > 1) {
+      const ejectAllBtn = document.createElement("button");
+      ejectAllBtn.type = "button";
+      ejectAllBtn.className = "upload-roots-eject-all";
+      ejectAllBtn.dataset.ejectAll = "1";
+      ejectAllBtn.title = "停止全部任务并一键安全卸载所有已挂载磁盘";
+      ejectAllBtn.textContent = "一键退出全部";
+      frag.appendChild(ejectAllBtn);
     }
     el.uploadRootsList.replaceChildren(frag);
     el.uploadRootsList.hidden = false;
@@ -1289,8 +1384,30 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
     el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
-    el.uploadPauseResumeBtn.disabled = !hasRoots && (sum.activeCount || 0) === 0 && (sum.queuedCount || 0) === 0;
-    el.uploadPauseResumeBtn.textContent = snap.paused ? "继续上传" : "暂停上传";
+    const isPaused = Boolean(snap.paused);
+    const isPauseDraining = Boolean(isPaused && snap.pauseDraining);
+    const activeCount = sum.activeCount || 0;
+    const queuedCount = sum.queuedCount || 0;
+    if (el.uploadPauseAfterActiveBtn) {
+      if (isPauseDraining) {
+        el.uploadPauseAfterActiveBtn.hidden = false;
+        el.uploadPauseAfterActiveBtn.disabled = false;
+        el.uploadPauseAfterActiveBtn.textContent = "立即暂停";
+        el.uploadPauseAfterActiveBtn.title = "不再等待，立即中止当前在途上传并保留断点";
+      } else if (!isPaused && activeCount > 0) {
+        el.uploadPauseAfterActiveBtn.hidden = false;
+        el.uploadPauseAfterActiveBtn.disabled = false;
+        el.uploadPauseAfterActiveBtn.textContent = "传完暂停";
+        el.uploadPauseAfterActiveBtn.title = "停止派发新任务，等待当前正在上传中的任务完成后自动暂停";
+      } else {
+        el.uploadPauseAfterActiveBtn.hidden = true;
+      }
+    }
+    el.uploadPauseResumeBtn.disabled = !isPaused && !hasRoots && activeCount === 0 && queuedCount === 0;
+    el.uploadPauseResumeBtn.textContent = isPaused ? "继续上传" : (activeCount > 0 ? "立即暂停" : "暂停上传");
+    el.uploadPauseResumeBtn.title = isPauseDraining
+      ? "取消等待暂停并恢复后续上传调度"
+      : (isPaused ? "恢复全局上传调度" : "立即中止当前在途上传并保留断点");
 
     if (!progressBoxEl) {
       progressBoxEl = el.uploadTotalProgress.closest(".upload-progress-box");
@@ -1347,17 +1464,21 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.uploadTotalProgress.value = sum.liveProgress || 0;
       el.uploadProgressStats.textContent = `${pct}% · ${formatBytes(sum.transferredBytes || 0)} / ${formatBytes(sum.totalBatchBytes || 0)}`;
       const isAllDone = sum.passCount > 0 && sum.uploadedCount === sum.passCount && (sum.activeCount || 0) === 0;
-      const isActive = !snap.paused && hasActiveTransfer;
-      const isIdle = !snap.paused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
+      const isActive = (!isPaused || isPauseDraining) && hasActiveTransfer;
+      const isIdle = !isPaused && !isActive && !isAllDone && (sum.retryingCount || 0) === 0 && (sum.transferredBytes || 0) === 0;
       if (progressBox) {
-        progressBox.classList.toggle("is-paused", Boolean(snap.paused));
-        progressBox.classList.toggle("is-active", isActive);
-        progressBox.classList.toggle("is-done", !snap.paused && isAllDone);
+        progressBox.classList.toggle("is-paused", isPaused && !isPauseDraining);
+        progressBox.classList.toggle("is-draining", isPauseDraining);
+        progressBox.classList.toggle("is-active", isActive && !isPauseDraining);
+        progressBox.classList.toggle("is-done", !isPaused && isAllDone);
         progressBox.classList.toggle("is-idle", isIdle);
       }
       const etaText = formatETA(sum.etaSeconds);
       const finishClock = sum.etaSeconds > 0 ? formatFinishClock(sum.etaFinishUnixMs) : "";
-      if (snap.paused) {
+      if (isPauseDraining) {
+        el.uploadProgressLabel.textContent = `等待当前 ${sum.activeCount || 0} 条上传结束后暂停…`;
+        el.uploadProgressLabel.title = "已停止派发新任务，当前在途上传完成后将自动暂停";
+      } else if (isPaused) {
         el.uploadProgressLabel.textContent = "上传已全局暂停";
         el.uploadProgressLabel.title = "";
       } else if (sum.networkWaitNotice) {

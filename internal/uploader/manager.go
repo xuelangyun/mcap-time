@@ -29,14 +29,16 @@ type ManagerOptions struct {
 	OverrideOSSEndpoint     string                                        // 测试用：覆盖 OSS 上传地址
 	ProbeInternalEndpoint   func(ctx context.Context) bool                // 测试用：自定义 OSS 内网可达性探测函数
 	UseOSSPathStyle         bool                                          // 测试用：启用 OSS PathStyle
-	OnUploaded              func(episodeID string, receipt UploadReceipt) // 单条上传状态确认回调（更新已入库状态）
-	OnActualUploadCompleted func(info ActualUploadCompletedInfo)          // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
+	OnUploaded              func(episodeID string, receipt UploadReceipt)             // 单条上传状态确认回调（更新已入库状态）
+	OnActualUploadCompleted func(info ActualUploadCompletedInfo)                      // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
+	EjectDiskFunc           func(ctx context.Context, rootPath string) (string, error) // 测试用：覆盖操作系统级磁盘卸载行为
 }
 
 type activeTaskHandle struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	plan   UploadPartPlan
+	root   string
 }
 
 // episodeFinalizeJob 描述已完成 OSS 传输、移交独立收尾队列执行二次校验、/complete 与回执落盘的上下文
@@ -99,8 +101,10 @@ type Manager struct {
 	finalizing            map[string]*activeTaskHandle
 	queueEpoch            uint64
 	cancelled             map[string]bool
+	ejectingRoots         map[string]int
 	batchDoneBytes        int64
 	paused                bool
+	pauseDraining         bool
 	batchQCActive         bool
 	batchQCEnqueueRunning atomic.Bool
 	reconciling           bool
@@ -211,6 +215,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		active:         make(map[string]*activeTaskHandle),
 		finalizing:     make(map[string]*activeTaskHandle),
 		cancelled:      make(map[string]bool),
+		ejectingRoots:  make(map[string]int),
 		cloudRefreshCh: make(chan struct{}, 1),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
@@ -688,6 +693,7 @@ func (m *Manager) Logout(ctx context.Context) (LiveStateSnapshot, error) {
 	m.queue = make(map[string]EpisodeRow)
 	m.queueEpoch++
 	m.batchDoneBytes = 0
+	m.pauseDraining = false
 	m.batchQCActive = false
 	m.lastAuth = lastOSSAuthSummary{}
 	m.mu.Unlock()
@@ -922,29 +928,275 @@ func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapsh
 	return m.State(), nil
 }
 
-// RemoveRoot 移除指定的已挂载上传目录，并从待传队列中清理归属该目录的未启动任务
+// MountedRoots 返回当前已挂载的上传目录路径列表（轻量只读，不构造全量快照）
+func (m *Manager) MountedRoots() []string {
+	return m.library.Roots()
+}
+
+// RemoveRoot 移除指定的已挂载上传目录，安全停止归属该目录的在途任务并从待传队列中清理
 func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSnapshot, error) {
 	trimmed := strings.TrimSpace(rootPath)
 	if trimmed == "" {
 		return LiveStateSnapshot{}, fmt.Errorf("缺少待移除的目录路径")
 	}
+	m.stopTasksForRoots([]string{trimmed})
 	snap, removed := m.library.RemoveRoot(trimmed)
 	if !removed {
 		return m.State(), nil
 	}
-	key := pathCompareKey(trimmed)
-	m.mu.Lock()
-	for id, row := range m.queue {
-		if pathCompareKey(row.Root) == key {
-			delete(m.queue, id)
-			m.queueEpoch++
-		}
-	}
-	m.mu.Unlock()
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
 	m.appendLog(fmt.Sprintf("已移除上传目录：%s（剩余 %d 个目录，%d 条数据）", trimmed, len(snap.Directories), len(snap.Episodes)))
 	m.sse.Notify()
 	return m.State(), nil
+}
+
+// RelatedRootsForDisk 返回与指定目录位于同一物理磁盘上的所有已挂载上传目录（用于安全卸载磁盘前统一释放占用）
+func (m *Manager) RelatedRootsForDisk(rootPath string) []string {
+	trimmed := strings.TrimSpace(rootPath)
+	if trimmed == "" {
+		return nil
+	}
+	targetKey := pathCompareKey(trimmed)
+	targetDiskKey, _ := resolveDiskIdentity(trimmed)
+	snap := m.library.Snapshot()
+	var matchedDiskKey string
+	for _, dir := range snap.Directories {
+		if pathCompareKey(dir.Path) == targetKey {
+			matchedDiskKey = dir.DiskKey
+			break
+		}
+	}
+	if matchedDiskKey == "" {
+		matchedDiskKey = targetDiskKey
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, dir := range snap.Directories {
+		if pathCompareKey(dir.Path) == targetKey || (matchedDiskKey != "" && dir.DiskKey == matchedDiskKey) {
+			k := pathCompareKey(dir.Path)
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, dir.Path)
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// stopTasksForRoots 清理指定挂载目录对应的队列条目，并中止等待其活跃与收尾上传任务彻底退出（保留断点、不误报失败也不重新入队）
+func (m *Manager) stopTasksForRoots(roots []string) {
+	if len(roots) == 0 {
+		return
+	}
+	rootKeys := make(map[string]bool, len(roots))
+	for _, r := range roots {
+		if k := pathCompareKey(r); k != "" {
+			rootKeys[k] = true
+		}
+	}
+	if len(rootKeys) == 0 {
+		return
+	}
+
+	m.mu.Lock()
+	if m.ejectingRoots == nil {
+		m.ejectingRoots = make(map[string]int, len(rootKeys))
+	}
+	for k := range rootKeys {
+		m.ejectingRoots[k]++
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		for k := range rootKeys {
+			if m.ejectingRoots[k] <= 1 {
+				delete(m.ejectingRoots, k)
+			} else {
+				m.ejectingRoots[k]--
+			}
+		}
+		drainedNow := m.finishPauseDrainingIfIdleLocked()
+		m.mu.Unlock()
+		if drainedNow {
+			m.meter.Reset()
+			m.appendLog("当前在途上传已全部结束，已自动暂停后续上传")
+		}
+	}()
+
+	for {
+		m.mu.Lock()
+		for id, row := range m.queue {
+			if rootKeys[pathCompareKey(row.Root)] {
+				delete(m.queue, id)
+				m.queueEpoch++
+			}
+		}
+		var handles []*activeTaskHandle
+		for _, h := range m.active {
+			if rootKeys[pathCompareKey(h.root)] {
+				handles = append(handles, h)
+			}
+		}
+		for _, h := range m.finalizing {
+			if rootKeys[pathCompareKey(h.root)] {
+				handles = append(handles, h)
+			}
+		}
+		m.mu.Unlock()
+		if len(handles) == 0 {
+			return
+		}
+		for _, h := range handles {
+			h.cancel()
+		}
+		for _, h := range handles {
+			<-h.done
+		}
+	}
+}
+
+func (m *Manager) ejectDiskAndDetachRoots(ctx context.Context, targetPath string, affectedRoots []string) (diskLabel string, ejected []string, offline bool, err error) {
+	ejectFn := m.opts.EjectDiskFunc
+	var ejectErr error
+	if ejectFn != nil {
+		diskLabel, ejectErr = ejectFn(ctx, targetPath)
+	} else {
+		diskLabel, ejectErr = ejectDiskForPath(ctx, targetPath, m.stateDir)
+	}
+
+	offline = errors.Is(ejectErr, errDiskAlreadyOffline)
+	if ejectErr != nil && !offline {
+		m.appendLog(fmt.Sprintf("⚠ 安全退出磁盘失败（%s）：%v", targetPath, ejectErr))
+		return diskLabel, nil, false, ejectErr
+	}
+
+	for _, r := range affectedRoots {
+		if _, removed := m.library.RemoveRoot(r); removed {
+			ejected = append(ejected, r)
+		}
+	}
+	if diskLabel == "" {
+		_, diskLabel = resolveDiskIdentity(targetPath)
+	}
+	if offline {
+		m.appendLog(fmt.Sprintf("磁盘 %s 已离线，已从上传目录移除 %d 个挂载项", diskLabel, len(ejected)))
+	} else {
+		m.appendLog(fmt.Sprintf("磁盘 %s 已安全卸载，可放心拔出（已移除 %d 个挂载目录）", diskLabel, len(ejected)))
+	}
+	return diskLabel, ejected, offline, nil
+}
+
+// SafeEjectRoot 对指定已挂载目录所在磁盘执行一键安全退出：
+// 先中止扫描并安全停止该物理盘上所有挂载目录的在途上传（保留断点），再调用系统级磁盘卸载；
+// 卸载成功（或磁盘已离线）后从已挂载目录列表移除该盘全部目录并持久化。
+func (m *Manager) SafeEjectRoot(ctx context.Context, rootPath string) (EjectDiskResult, error) {
+	trimmed := strings.TrimSpace(rootPath)
+	if trimmed == "" {
+		return EjectDiskResult{}, fmt.Errorf("缺少待安全退出的目录路径")
+	}
+	affectedRoots := m.RelatedRootsForDisk(trimmed)
+	m.cancelActiveScan()
+	m.stopTasksForRoots(affectedRoots)
+
+	diskLabel, ejected, offline, err := m.ejectDiskAndDetachRoots(ctx, trimmed, affectedRoots)
+	if err != nil {
+		m.sse.Notify()
+		return EjectDiskResult{}, err
+	}
+	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	m.sse.Notify()
+
+	var msg string
+	if offline {
+		msg = fmt.Sprintf("磁盘 %s 已离线，已移除 %d 个挂载目录", diskLabel, len(ejected))
+	} else {
+		msg = fmt.Sprintf("磁盘 %s 已安全卸载，可放心拔出", diskLabel)
+	}
+	return EjectDiskResult{
+		State:        m.State(),
+		DiskLabel:    diskLabel,
+		EjectedRoots: ejected,
+		Offline:      offline,
+		Message:      msg,
+	}, nil
+}
+
+// SafeEjectAllRoots 按物理磁盘去重，一次性停止任务后依次安全卸载全部已挂载磁盘（仅落盘一次 SQLite 与构造一次状态快照）
+func (m *Manager) SafeEjectAllRoots(ctx context.Context) (EjectDiskResult, error) {
+	snap := m.library.Snapshot()
+	if len(snap.Directories) == 0 {
+		return EjectDiskResult{
+			State:   m.State(),
+			Message: "当前没有已挂载的上传目录",
+		}, nil
+	}
+
+	type diskGroup struct {
+		target string
+		roots  []string
+	}
+	groupIndex := make(map[string]int, len(snap.Directories))
+	groups := make([]diskGroup, 0, len(snap.Directories))
+	allRoots := make([]string, 0, len(snap.Directories))
+	for _, d := range snap.Directories {
+		allRoots = append(allRoots, d.Path)
+		key := d.DiskKey
+		if key == "" {
+			key = pathCompareKey(d.Path)
+		}
+		if idx, ok := groupIndex[key]; ok {
+			groups[idx].roots = append(groups[idx].roots, d.Path)
+		} else {
+			groupIndex[key] = len(groups)
+			groups = append(groups, diskGroup{
+				target: d.Path,
+				roots:  []string{d.Path},
+			})
+		}
+	}
+
+	m.cancelActiveScan()
+	m.stopTasksForRoots(allRoots)
+
+	var (
+		ejectedRoots []string
+		ejectedDisks []string
+		errs         []string
+	)
+	for _, g := range groups {
+		diskLabel, ejected, _, err := m.ejectDiskAndDetachRoots(ctx, g.target, g.roots)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if diskLabel != "" {
+			ejectedDisks = append(ejectedDisks, diskLabel)
+		}
+		ejectedRoots = append(ejectedRoots, ejected...)
+	}
+
+	if len(ejectedRoots) > 0 {
+		saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	}
+	m.sse.Notify()
+
+	if len(errs) > 0 {
+		return EjectDiskResult{
+			State:        m.State(),
+			DiskLabel:    strings.Join(ejectedDisks, "、"),
+			EjectedRoots: ejectedRoots,
+		}, fmt.Errorf("部分磁盘安全退出失败：%s", strings.Join(errs, "；"))
+	}
+	msg := fmt.Sprintf("已安全卸载全部磁盘（%s），可放心拔出", strings.Join(ejectedDisks, "、"))
+	return EjectDiskResult{
+		State:        m.State(),
+		DiskLabel:    strings.Join(ejectedDisks, "、"),
+		EjectedRoots: ejectedRoots,
+		Message:      msg,
+	}, nil
 }
 
 // RefreshLibrary 重新扫描所有已挂载的上传目录（按挂载盘各自单线程顺序扫描，仅核对云端状态，不自动上传）
@@ -976,14 +1228,42 @@ func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error)
 	return m.State(), nil
 }
 
-// PauseAll 全局暂停上传队列并停止当前正在执行的传输（保留断点）
+// PauseAll 全局立即暂停上传队列并停止当前正在执行的传输（保留断点）
 func (m *Manager) PauseAll() LiveStateSnapshot {
+	return m.PauseWithMode(PauseModeImmediate)
+}
+
+// PauseWithMode 按指定模式暂停上传：
+// - immediate（默认）：立即中止当前在途传输并保留断点；
+// - after_active：停止派发新任务，等待当前正在上传/收尾中的任务全部结束后自动进入完全暂停。
+func (m *Manager) PauseWithMode(mode string) LiveStateSnapshot {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if norm == PauseModeAfterActive {
+		m.mu.Lock()
+		activeCount := len(m.active) + len(m.finalizing)
+		m.paused = true
+		if activeCount > 0 {
+			m.pauseDraining = true
+			m.mu.Unlock()
+			m.appendLog(fmt.Sprintf("已设为等待当前 %d 条在途上传结束后暂停（不再启动新任务）", activeCount))
+			m.sse.Notify()
+			return m.State()
+		}
+		m.pauseDraining = false
+		m.mu.Unlock()
+		m.meter.Reset()
+		m.appendLog("当前无正在上传中的任务，已暂停上传队列")
+		m.sse.Notify()
+		return m.State()
+	}
+
 	m.mu.Lock()
 	m.paused = true
+	m.pauseDraining = false
 	m.mu.Unlock()
 	m.stopActiveTasks()
 	m.meter.Reset()
-	m.appendLog("已暂停全部上传任务（已保留续传断点）")
+	m.appendLog("已立即暂停全部上传任务（已保留续传断点）")
 	m.sse.Notify()
 	return m.State()
 }
@@ -991,16 +1271,31 @@ func (m *Manager) PauseAll() LiveStateSnapshot {
 // ResumeAll 恢复全局上传并唤醒队列
 func (m *Manager) ResumeAll() LiveStateSnapshot {
 	m.mu.Lock()
+	wasDraining := m.pauseDraining
 	m.paused = false
+	m.pauseDraining = false
 	batchQC := m.batchQCActive
 	m.mu.Unlock()
-	m.appendLog("已恢复上传调度")
+	if wasDraining {
+		m.appendLog("已取消等待暂停并恢复上传调度")
+	} else {
+		m.appendLog("已恢复上传调度")
+	}
 	if batchQC && m.cloud.AssertAllowed() == nil {
 		m.triggerBatchQCAutoEnqueue()
 	}
 	m.wake()
 	m.sse.Notify()
 	return m.State()
+}
+
+// finishPauseDrainingIfIdleLocked 在持锁状态下检测“等待当前传完后暂停”是否已全部收尾
+func (m *Manager) finishPauseDrainingIfIdleLocked() bool {
+	if m.pauseDraining && len(m.active) == 0 && len(m.finalizing) == 0 {
+		m.pauseDraining = false
+		return true
+	}
+	return false
 }
 
 // cancelAndWaitTask 将指定条目移出队列并循环取消/等待其活跃上传与收尾任务彻底退出，
@@ -1560,6 +1855,7 @@ func (m *Manager) wake() {
 			handle := &activeTaskHandle{
 				cancel: cancel,
 				done:   make(chan struct{}),
+				root:   row.Root,
 			}
 			m.active[row.ID] = handle
 			m.queueEpoch++
@@ -1583,7 +1879,13 @@ func (m *Manager) wake() {
 						delete(m.active, ep.ID)
 						m.queueEpoch++
 					}
+					drainedNow := m.finishPauseDrainingIfIdleLocked()
 					m.mu.Unlock()
+					if drainedNow {
+						m.meter.Reset()
+						m.appendLog("当前在途上传已全部结束，已自动暂停后续上传")
+						m.sse.Notify()
+					}
 					m.wake()
 					m.sse.NotifyTaskPatch(ep.ID)
 				}()
@@ -2715,13 +3017,14 @@ func (m *Manager) handleEpisodeFailure(row EpisodeRow, err error) {
 	m.mu.Lock()
 	isCancelled := m.cancelled[row.ID]
 	paused := m.paused
+	isEjecting := m.ejectingRoots[pathCompareKey(row.Root)] > 0
 	m.mu.Unlock()
 	cSnap := m.cloud.Snapshot()
 
 	nextStatus := "error"
 	if isCancelled {
 		nextStatus = "cancelled"
-	} else if paused || cSnap.Locked || m.ctx.Err() != nil {
+	} else if isEjecting || paused || cSnap.Locked || m.ctx.Err() != nil {
 		nextStatus = "paused"
 	}
 
@@ -2736,13 +3039,15 @@ func (m *Manager) handleEpisodeFailure(row EpisodeRow, err error) {
 			m.appendLog(fmt.Sprintf("✘ %s 失败（%d 秒后自动重试）：%v", row.ID, int(delay.Seconds()), err))
 		}
 	} else if nextStatus == "paused" {
-		m.mu.Lock()
-		m.enqueueBackLocked(row)
-		m.mu.Unlock()
+		if !isEjecting {
+			m.mu.Lock()
+			m.enqueueBackLocked(row)
+			m.mu.Unlock()
+		}
 		m.cloud.UpdateUploadState(row.ID, func(st *UploadTaskState) {
 			st.Status = "paused"
-			// 暂停、退出或云端锁定主动取消在途传输时，不把底层 context canceled 写进错误字段误导界面
-			if errors.Is(err, context.Canceled) {
+			// 暂停、安全退出或云端锁定主动取消在途传输时，不把底层 context canceled 写进错误字段误导界面
+			if isEjecting || errors.Is(err, context.Canceled) {
 				st.Error = ""
 			} else {
 				st.Error = err.Error()
@@ -2821,6 +3126,7 @@ func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *active
 	finHandle := &activeTaskHandle{
 		cancel: finCancel,
 		done:   make(chan struct{}),
+		root:   job.row.Root,
 	}
 
 	m.mu.Lock()
@@ -2842,7 +3148,13 @@ func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *active
 				delete(m.finalizing, job.row.ID)
 				m.queueEpoch++
 			}
+			drainedNow := m.finishPauseDrainingIfIdleLocked()
 			m.mu.Unlock()
+			if drainedNow {
+				m.meter.Reset()
+				m.appendLog("当前在途上传已全部结束，已自动暂停后续上传")
+				m.sse.Notify()
+			}
 			m.wake()
 			m.sse.NotifyTaskPatch(job.row.ID)
 		}()
@@ -4461,11 +4773,12 @@ func (m *Manager) loadOrBuildSummaryBaseline(queueEpoch uint64) summaryBaseline 
 }
 
 type runtimeSummarySnapshot struct {
-	summary   UploadSummaryStats
-	activeIDs []string
-	paused    bool
-	scanProg  *UploadScanProgress
-	active    bool
+	summary       UploadSummaryStats
+	activeIDs     []string
+	paused        bool
+	pauseDraining bool
+	scanProg      *UploadScanProgress
+	active        bool
 }
 
 // captureRuntimeSummary 统一采集当前汇总指标与活跃任务 ID（命中基线缓存时零全量遍历，仅按活跃 ID O(1) 定位）
@@ -4488,6 +4801,7 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	}
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
+	pauseDraining := m.pauseDraining
 	netNotice := m.netWaitNotice
 	scanActive := m.scanProgress != nil && m.scanProgress.Active
 	var scanProg *UploadScanProgress
@@ -4519,11 +4833,12 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	}, m.cloud.GetUploadState)
 
 	return runtimeSummarySnapshot{
-		summary:   sum,
-		activeIDs: activeIDs,
-		paused:    paused,
-		scanProg:  scanProg,
-		active:    activeCount > 0 || scanActive,
+		summary:       sum,
+		activeIDs:     activeIDs,
+		paused:        paused,
+		pauseDraining: pauseDraining,
+		scanProg:      scanProg,
+		active:        activeCount > 0 || scanActive,
 	}
 }
 
@@ -4555,10 +4870,11 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	}
 
 	return LiveProgressSnapshot{
-		Summary:      rt.summary,
-		ActiveTasks:  activeTasks,
-		Paused:       rt.paused,
-		ScanProgress: rt.scanProg,
+		Summary:       rt.summary,
+		ActiveTasks:   activeTasks,
+		Paused:        rt.paused,
+		PauseDraining: rt.pauseDraining,
+		ScanProgress:  rt.scanProg,
 	}, rt.active
 }
 
@@ -4594,6 +4910,7 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 		Tasks:          tasks,
 		RemovedTaskIDs: removedTaskIDs,
 		Paused:         rt.paused,
+		PauseDraining:  rt.pauseDraining,
 	}, rt.active
 }
 
@@ -4624,6 +4941,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	}
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
+	pauseDraining := m.pauseDraining
 	batchQCActive := m.batchQCActive
 	netNotice := m.netWaitNotice
 	lastAuth := m.lastAuth
@@ -4685,6 +5003,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 		TasksVersion: m.cloud.TasksVersion(),
 		Tasks:         taskStates,
 		Paused:        paused,
+		PauseDraining: pauseDraining,
 		BatchQCActive: batchQCActive,
 		ScanProgress:  scanProg,
 		Reconcile:    lastRec,

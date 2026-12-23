@@ -61,14 +61,30 @@ func TestUploadAPIRoutes(t *testing.T) {
 		t.Fatalf("合法设置保存失败: %d %s", rec3.Code, rec3.Body.String())
 	}
 
-	// 4) 暂停与恢复
-	for _, path := range []string{"/api/upload/pause", "/api/upload/resume"} {
-		r := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString("{}"))
+	// 4) 暂停（立即暂停 / 等待当前完成暂停）与恢复
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/upload/pause", `{"mode":"after_active"}`},
+		{"/api/upload/resume", `{}`},
+		{"/api/upload/pause", `{"mode":"immediate"}`},
+		{"/api/upload/resume", `{}`},
+	} {
+		r := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBufferString(tc.body))
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
-			t.Fatalf("POST %s 返回 %d", path, w.Code)
+			t.Fatalf("POST %s (%s) 返回 %d", tc.path, tc.body, w.Code)
 		}
+	}
+
+	// 4.5) 一键安全退出空目录列表应正常返回 200
+	ejectAllReq := httptest.NewRequest(http.MethodPost, "/api/upload/roots/eject-all", bytes.NewBufferString("{}"))
+	ejectAllRec := httptest.NewRecorder()
+	handler.ServeHTTP(ejectAllRec, ejectAllReq)
+	if ejectAllRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/upload/roots/eject-all 返回 %d: %s", ejectAllRec.Code, ejectAllRec.Body.String())
 	}
 
 	// 5) 未登录状态下按需获取 OSS 凭据应返回 400 错误

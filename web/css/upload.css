@@ -192,6 +192,12 @@
   margin-inline: 0.12rem;
 }
 
+.upload-pause-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
 .upload-toolbar-card .stats-actions-right {
   min-width: 0;
   flex: 1 1 260px;
@@ -257,6 +263,18 @@
   background: color-mix(in srgb, var(--surface) 88%, var(--accent, #2563eb) 12%);
 }
 
+.upload-root-chip-disk {
+  flex: none;
+  padding: 0.06rem 0.34rem;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
 .upload-root-chip-path {
   max-width: 300px;
   overflow: hidden;
@@ -273,6 +291,59 @@
 
 .upload-root-chip.is-error .upload-root-chip-meta {
   color: var(--err-text);
+}
+
+.upload-root-chip-eject {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.12rem 0.44rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 0.7rem;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.upload-root-chip-eject:hover:not(:disabled) {
+  border-color: var(--warn-border, #f59e0b);
+  background: var(--warn-bg, #fffbeb);
+  color: var(--warn-text, #b45309);
+}
+
+.upload-root-chip-eject:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.upload-roots-eject-all {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.24rem 0.56rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.upload-roots-eject-all:hover:not(:disabled) {
+  border-color: var(--warn-border, #f59e0b);
+  background: var(--warn-bg, #fffbeb);
+  color: var(--warn-text, #b45309);
+}
+
+.upload-roots-eject-all:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .upload-root-chip-remove {
@@ -339,7 +410,8 @@
   background: linear-gradient(180deg, #f5f8ff 0%, var(--surface-subtle) 100%);
 }
 
-.upload-progress-box.is-paused {
+.upload-progress-box.is-paused,
+.upload-progress-box.is-draining {
   border-inline-start-color: #d97706;
   background: linear-gradient(180deg, #fffaf0 0%, var(--surface-subtle) 100%);
 }

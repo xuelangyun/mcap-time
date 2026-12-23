@@ -240,6 +240,7 @@ export const el = {
   uploadOssFetchCredBtn: document.getElementById("uploadOssFetchCredBtn"),
   uploadOssCopyConfigBtn: document.getElementById("uploadOssCopyConfigBtn"),
   uploadOssEditBtn: document.getElementById("uploadOssEditBtn"),
+  uploadPauseAfterActiveBtn: document.getElementById("uploadPauseAfterActiveBtn"),
   uploadPauseResumeBtn: document.getElementById("uploadPauseResumeBtn"),
   uploadRootNote: document.getElementById("uploadRootNote"),
   uploadRootsList: document.getElementById("uploadRootsList"),

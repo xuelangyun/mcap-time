@@ -368,7 +368,10 @@
             <span class="upload-btn-divider" aria-hidden="true"></span>
             <button type="button" id="uploadCheckOnlyBtn" class="btn btn-secondary btn-sm" disabled>核对云端状态</button>
             <button type="button" id="uploadReconcileBtn" class="btn btn-primary btn-sm" disabled>开始上传全部合格数据</button>
-            <button type="button" id="uploadPauseResumeBtn" class="btn btn-secondary btn-sm" disabled>暂停上传</button>
+            <div class="upload-pause-group" role="group" aria-label="上传暂停控制">
+              <button type="button" id="uploadPauseAfterActiveBtn" class="btn btn-secondary btn-sm" hidden title="停止派发新任务，等待当前正在上传中的任务完成后自动暂停">传完暂停</button>
+              <button type="button" id="uploadPauseResumeBtn" class="btn btn-secondary btn-sm" disabled title="立即中止当前在途上传并保留断点">暂停上传</button>
+            </div>
           </div>
           <div class="stats-actions-right">
             <div class="upload-root-pill">

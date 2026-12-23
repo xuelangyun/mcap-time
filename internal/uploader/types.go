@@ -287,12 +287,28 @@ type ActiveTaskProgress struct {
 	CurrentFile         string  `json:"currentFile,omitempty"`         // 当前正在传输的相对文件
 }
 
+// 上传暂停模式常量
+const (
+	PauseModeImmediate   = "immediate"    // 立即中止在途上传并保留续传断点
+	PauseModeAfterActive = "after_active" // 停止派发新任务，等待当前正在上传中的任务结束后自动暂停
+)
+
+// EjectDiskResult 描述已挂载目录一键安全退出（卸载物理磁盘）的结果
+type EjectDiskResult struct {
+	State        LiveStateSnapshot `json:"state"`                  // 最新实时状态快照
+	DiskLabel    string            `json:"diskLabel,omitempty"`    // 被安全退出的磁盘标签（如 E: / DISK1）
+	EjectedRoots []string          `json:"ejectedRoots,omitempty"` // 本次一并移除的已挂载目录列表
+	Offline      bool              `json:"offline,omitempty"`      // 磁盘在退出前是否已处于离线状态
+	Message      string            `json:"message,omitempty"`      // 人类可读的结果提示
+}
+
 // LiveProgressSnapshot 描述高频 SSE（event: progress）推送的轻量进度快照
 type LiveProgressSnapshot struct {
-	Summary      UploadSummaryStats   `json:"summary"`                // KPI 与总进度汇总
-	ActiveTasks  []ActiveTaskProgress `json:"activeTasks,omitempty"`  // 仅当前活跃任务进度
-	Paused       bool                 `json:"paused"`                 // 是否手动全局暂停
-	ScanProgress *UploadScanProgress  `json:"scanProgress,omitempty"` // 目录扫描实时进度
+	Summary       UploadSummaryStats   `json:"summary"`                 // KPI 与总进度汇总
+	ActiveTasks   []ActiveTaskProgress `json:"activeTasks,omitempty"`   // 仅当前活跃任务进度
+	Paused        bool                 `json:"paused"`                  // 是否手动全局暂停
+	PauseDraining bool                 `json:"pauseDraining,omitempty"` // 是否正等待在途上传结束后自动暂停
+	ScanProgress  *UploadScanProgress  `json:"scanProgress,omitempty"`  // 目录扫描实时进度
 }
 
 // LivePatchSnapshot 描述单条状态跃迁（event: patch）推送的轻量增量补丁
@@ -302,6 +318,7 @@ type LivePatchSnapshot struct {
 	Tasks          []UploadTaskState  `json:"tasks,omitempty"`          // 本轮发生持久状态跃迁的完整任务列表
 	RemovedTaskIDs []string           `json:"removedTaskIds,omitempty"` // 本轮被清理/移除的上传任务 ID 列表
 	Paused         bool               `json:"paused"`                   // 是否手动全局暂停
+	PauseDraining  bool               `json:"pauseDraining,omitempty"`  // 是否正等待在途上传结束后自动暂停
 }
 
 // UploadSummaryStats 描述上传面板顶部 KPI 汇总与总进度
@@ -423,8 +440,9 @@ type LiveStateSnapshot struct {
 	Summary      UploadSummaryStats  `json:"summary"`                // KPI 与总进度汇总
 	TasksVersion uint64              `json:"tasksVersion,omitempty"` // 上传任务全量结构版本号（登录/退出/重置时递增）
 	TasksOmitted bool                `json:"tasksOmitted,omitempty"` // true 表示本次 SSE 省略全量 tasks，前端沿用缓存
-	Tasks         []UploadTaskState   `json:"tasks,omitempty"`        // 上传队列与状态明细
-	Paused        bool                `json:"paused"`                 // 是否手动全局暂停
+	Tasks         []UploadTaskState   `json:"tasks,omitempty"`         // 上传队列与状态明细
+	Paused        bool                `json:"paused"`                  // 是否手动全局暂停
+	PauseDraining bool                `json:"pauseDraining,omitempty"` // 是否正等待在途上传结束后自动暂停
 	BatchQCActive bool                `json:"batchQcActive,omitempty"` // 是否正处于批量质检单条自动上传模式
 	ScanProgress  *UploadScanProgress `json:"scanProgress,omitempty"` // 目录扫描实时进度
 	Reconcile    *ReconcileResult    `json:"reconcile,omitempty"`    // 最近一次对账结果
