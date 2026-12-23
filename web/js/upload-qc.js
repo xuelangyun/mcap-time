@@ -22,10 +22,30 @@ import {
 import { createSlotPlayerController } from "./qc/slot-player.js";
 
 const STORAGE_VARIATION_MEMORY_KEY = "mcap_time_qc_variation_memory_v1";
+const STORAGE_STANDARD_COLLAPSED_KEY = "mcap_time_qc_standard_collapsed_v1";
 const MAX_VARIATION_HISTORY = 100;
 const MAX_VARIATION_TASKS = 200;
 const MAX_VARIATION_LENGTH = 2048;
 const MAX_VARIATION_CHIPS = 5;
+
+function readStoredBoolean(key, fallback = false) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+    return fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeStoredBoolean(key, value) {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch (_) {
+    // 忽略隐私模式或配额限制
+  }
+}
 
 function normalizeVariationKey(text) {
   const s = String(text ?? "").trim();
@@ -119,6 +139,8 @@ export function createUploadQCController({
   let cloudTaskHints = { loggedIn: false, tasksCount: 0, byTaskDir: {} };
   let selectedStandardTaskDir = "";
   let taskHintsLoaded = false;
+  let standardCollapsed = readStoredBoolean(STORAGE_STANDARD_COLLAPSED_KEY, false);
+  let hasTaskStandardContent = false;
   let variationMemory = readVariationMemory();
   let lastVariationTaskKey = "";
   let lastVariationTaskDir = "";
@@ -285,6 +307,31 @@ export function createUploadQCController({
     }
   }
 
+  function syncTaskStandardVisibility() {
+    const shouldShow = hasTaskStandardContent && !standardCollapsed;
+    if (el.uploadQcTaskStandard) {
+      el.uploadQcTaskStandard.hidden = !shouldShow;
+    }
+    if (el.uploadQcStandardToggleBtn) {
+      el.uploadQcStandardToggleBtn.disabled = !hasTaskStandardContent;
+      el.uploadQcStandardToggleBtn.classList.toggle("is-active", shouldShow);
+      el.uploadQcStandardToggleBtn.setAttribute("aria-expanded", String(shouldShow));
+      el.uploadQcStandardToggleBtn.setAttribute("aria-pressed", String(shouldShow));
+      el.uploadQcStandardToggleBtn.title = shouldShow
+        ? "快捷键 T：收起云端任务清单"
+        : "快捷键 T：展开云端任务清单";
+    }
+  }
+
+  function toggleTaskStandard(forceCollapsed = null) {
+    if (!hasTaskStandardContent) return;
+    const next = typeof forceCollapsed === "boolean" ? forceCollapsed : !standardCollapsed;
+    if (standardCollapsed === next) return;
+    standardCollapsed = next;
+    writeStoredBoolean(STORAGE_STANDARD_COLLAPSED_KEY, standardCollapsed);
+    syncTaskStandardVisibility();
+  }
+
   function renderTaskStandard() {
     if (!el.uploadQcTaskStandard) return;
     const dirs = [];
@@ -314,11 +361,13 @@ export function createUploadQCController({
     }
 
     if (dirs.length === 0) {
-      el.uploadQcTaskStandard.hidden = true;
+      hasTaskStandardContent = false;
+      syncTaskStandardVisibility();
       lastVariationTaskDir = "";
       syncVariationUI("");
       return;
     }
+    hasTaskStandardContent = true;
 
     if (!selectedStandardTaskDir || !dirs.includes(selectedStandardTaskDir)) {
       selectedStandardTaskDir = dirs[0];
@@ -355,9 +404,22 @@ export function createUploadQCController({
       }
       if (el.uploadQcTaskStandardMeta) {
         const parts = [];
-        if (std.sceneName) parts.push(std.sceneName);
+        if (std.sceneName) parts.push(`场景：${std.sceneName}`);
         if (std.suggestedDuration) parts.push(`建议时长：${std.suggestedDuration}`);
-        el.uploadQcTaskStandardMeta.textContent = parts.join(" · ");
+        if (parts.length > 0) {
+          const frag = document.createDocumentFragment();
+          for (const part of parts) {
+            const pill = document.createElement("span");
+            pill.className = "qc-task-meta-pill";
+            pill.textContent = part;
+            frag.appendChild(pill);
+          }
+          el.uploadQcTaskStandardMeta.replaceChildren(frag);
+          el.uploadQcTaskStandardMeta.hidden = false;
+        } else {
+          el.uploadQcTaskStandardMeta.replaceChildren();
+          el.uploadQcTaskStandardMeta.hidden = true;
+        }
       }
       if (el.uploadQcTaskStandardText) {
         const hasInstr = Boolean(std.instruction);
@@ -391,7 +453,8 @@ export function createUploadQCController({
         el.uploadQcTaskStandardTitle.textContent = activeDir || "任务描述与操作要求";
       }
       if (el.uploadQcTaskStandardMeta) {
-        el.uploadQcTaskStandardMeta.textContent = "";
+        el.uploadQcTaskStandardMeta.replaceChildren();
+        el.uploadQcTaskStandardMeta.hidden = true;
       }
       if (el.uploadQcTaskStandardText) {
         el.uploadQcTaskStandardText.textContent = !taskHintsLoaded
@@ -408,7 +471,7 @@ export function createUploadQCController({
         el.uploadQcTaskStandardReview.replaceChildren();
       }
     }
-    el.uploadQcTaskStandard.hidden = false;
+    syncTaskStandardVisibility();
     const switchedTaskDir = Boolean(lastVariationTaskDir && activeDir && lastVariationTaskDir !== activeDir);
     lastVariationTaskDir = activeDir;
     if (switchedTaskDir && String(el.uploadQcVariationInput?.value || "").trim()) {
@@ -1130,6 +1193,16 @@ export function createUploadQCController({
       toggleVariationBar();
     });
 
+    el.uploadQcStandardToggleBtn?.addEventListener("click", () => {
+      toggleTaskStandard();
+      el.uploadQcStandardToggleBtn?.blur();
+    });
+
+    el.uploadQcTaskStandardCloseBtn?.addEventListener("click", () => {
+      toggleTaskStandard(true);
+      el.uploadQcTaskStandardCloseBtn?.blur();
+    });
+
     el.uploadQcTogglePlayBtn?.addEventListener("click", () => {
       toggleAllPlayPause();
     });
@@ -1272,6 +1345,11 @@ export function createUploadQCController({
       if (evt.key === "v" || evt.key === "V") {
         evt.preventDefault();
         toggleVariationBar();
+        return;
+      }
+      if (evt.key === "t" || evt.key === "T") {
+        evt.preventDefault();
+        toggleTaskStandard();
         return;
       }
       const digitMatch = /^Digit([1-4])$/.exec(evt.code || "");

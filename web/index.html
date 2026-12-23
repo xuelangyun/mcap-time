@@ -736,7 +736,7 @@
           <h2 id="uploadQcTitle">批量质检</h2>
           <span id="uploadQcStats" class="qc-stats tabular" aria-live="polite">本轮已检 0（合格 0 / 不合格 0）· 队列剩余 0</span>
         </div>
-        <span class="qc-shortcut-hint">Enter 其余全合格 · 1-4 不合格 · V 变化说明 · Z 撤销 · R 重播 · 空格 暂停 · ←/→ 3秒 · 双击放大</span>
+        <span class="qc-shortcut-hint">Enter 其余全合格 · 1-4 不合格 · V 变化说明 · T 任务清单 · Z 撤销 · R 重播 · 空格 暂停 · ←/→ 3秒 · 双击放大</span>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭手动质检工作台">关闭</button>
         </form>
@@ -780,28 +780,12 @@
         <div class="qc-toolbar-actions">
           <button type="button" id="uploadQcPassRestBtn" class="btn btn-primary btn-sm" title="快捷键 Enter：将本批尚未判定的条目全部标为合格并切下一批" disabled>其余全合格</button>
           <button type="button" id="uploadQcVariationToggleBtn" class="btn btn-secondary btn-sm" title="快捷键 V：合格且有物品变化时展开补充说明（选填）" aria-expanded="false">变化说明</button>
+          <button type="button" id="uploadQcStandardToggleBtn" class="btn btn-secondary btn-sm" title="快捷键 T：展开或收起云端任务清单" aria-expanded="false" aria-pressed="false" aria-controls="uploadQcTaskStandard">任务清单</button>
           <button type="button" id="uploadQcTogglePlayBtn" class="btn btn-secondary btn-sm">全部暂停</button>
           <button type="button" id="uploadQcRestartBtn" class="btn btn-secondary btn-sm" title="快捷键 R：当前视频全部从头播放" disabled>从头播放</button>
           <button type="button" id="uploadQcUndoBtn" class="btn btn-secondary btn-sm" disabled>撤销上一条</button>
         </div>
       </div>
-
-      <section id="uploadQcTaskStandard" class="qc-task-standard" aria-label="云端任务标准" hidden>
-        <div class="qc-task-standard-head">
-          <div class="qc-task-standard-title-wrap">
-            <strong id="uploadQcTaskStandardTitle" class="qc-task-standard-title">任务描述与操作要求</strong>
-            <div id="uploadQcTaskStandardTabs" class="qc-task-standard-tabs" role="tablist" aria-label="当前批次任务切换" hidden></div>
-          </div>
-          <div class="qc-task-standard-meta-wrap">
-            <span id="uploadQcTaskStandardMeta" class="qc-task-standard-meta"></span>
-            <span class="qc-task-standard-badge">云端任务清单</span>
-          </div>
-        </div>
-        <div class="qc-task-standard-body">
-          <p id="uploadQcTaskStandardText" class="qc-task-standard-text"></p>
-          <div id="uploadQcTaskStandardReview" class="qc-task-standard-review" hidden></div>
-        </div>
-      </section>
 
       <div id="uploadQcVariationBar" class="qc-variation-bar" hidden>
         <div class="qc-variation-row">
@@ -820,7 +804,25 @@
       <p class="error-banner qc-banner qc-toast" id="uploadQcError" role="alert" hidden></p>
       <p class="status-notice qc-banner qc-toast" id="uploadQcNotice" aria-live="polite" hidden></p>
 
-      <div id="uploadQcGrid" class="qc-grid" data-slots="2" role="region" aria-label="多条数据左眼质检播放列表"></div>
+      <div id="uploadQcWorkspace" class="qc-workspace">
+        <div id="uploadQcGrid" class="qc-grid" data-slots="2" role="region" aria-label="多条数据左眼质检播放列表"></div>
+
+        <aside id="uploadQcTaskStandard" class="qc-task-standard" aria-label="云端任务清单" hidden>
+          <div class="qc-task-standard-head">
+            <div class="qc-task-standard-head-top">
+              <span class="qc-task-standard-badge">云端任务清单</span>
+              <button type="button" id="uploadQcTaskStandardCloseBtn" class="btn btn-ghost btn-sm qc-task-standard-close" title="快捷键 T：收起云端任务清单" aria-label="收起云端任务清单">收起</button>
+            </div>
+            <strong id="uploadQcTaskStandardTitle" class="qc-task-standard-title">任务描述与操作要求</strong>
+            <div id="uploadQcTaskStandardTabs" class="qc-task-standard-tabs" role="tablist" aria-label="当前批次任务切换" hidden></div>
+            <div id="uploadQcTaskStandardMeta" class="qc-task-standard-meta" hidden></div>
+          </div>
+          <div class="qc-task-standard-body">
+            <p id="uploadQcTaskStandardText" class="qc-task-standard-text"></p>
+            <div id="uploadQcTaskStandardReview" class="qc-task-standard-review" hidden></div>
+          </div>
+        </aside>
+      </div>
     </div>
   </dialog>
 
