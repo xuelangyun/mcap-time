@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -116,15 +117,18 @@ func registerCloudStatsRoutes(mux *http.ServeMux, mgr *cloudpg.Manager) {
 			writeUnavailable(w)
 			return
 		}
-		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-		w.Header().Set("Content-Disposition", `attachment; filename="mcap-cloud-duration-report.xlsx"`)
-		w.Header().Set("Cache-Control", "no-store")
-		if err := mgr.WriteStatsExcel(r.Context(), w, parseStatsFilter(r)); err != nil {
+		var buf bytes.Buffer
+		if err := mgr.WriteStatsExcel(r.Context(), &buf, parseStatsFilter(r)); err != nil {
 			if errors.Is(err, cloudpg.ErrCloudUnavailable) {
 				writeUnavailable(w)
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: fmt.Sprintf("导出云端 Excel 失败: %v", err)})
+			return
 		}
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+		w.Header().Set("Content-Disposition", `attachment; filename="mcap-cloud-duration-report.xlsx"`)
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(buf.Bytes())
 	})
 }

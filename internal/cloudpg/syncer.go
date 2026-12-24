@@ -229,10 +229,11 @@ func (m *Manager) runLoop() {
 		case <-m.ctx.Done():
 			return
 		case <-m.wakeCh:
-			if !m.isOnline() && time.Now().Before(nextRetryAt) {
+			wasOffline := !m.isOnline()
+			if wasOffline && time.Now().Before(nextRetryAt) {
 				continue
 			}
-			if err := m.syncOnce(m.ctx, false); err != nil {
+			if err := m.syncOnce(m.ctx, wasOffline); err != nil {
 				m.markOffline(err)
 				nextRetryAt = time.Now().Add(backoffSteps[backoffIdx])
 				if backoffIdx < len(backoffSteps)-1 {
@@ -241,6 +242,9 @@ func (m *Manager) runLoop() {
 			} else {
 				backoffIdx = 0
 				nextRetryAt = time.Time{}
+				if wasOffline {
+					lastHeartbeat = time.Now()
+				}
 			}
 		case <-ticker.C:
 			if !m.isOnline() {
