@@ -297,6 +297,7 @@ const (
 type EjectDiskResult struct {
 	State        LiveStateSnapshot `json:"state"`                  // 最新实时状态快照
 	DiskLabel    string            `json:"diskLabel,omitempty"`    // 被安全退出的磁盘标签（如 E: / DISK1）
+	EjectedDisks []string          `json:"ejectedDisks,omitempty"` // 本次安全退出的磁盘标签列表
 	EjectedRoots []string          `json:"ejectedRoots,omitempty"` // 本次一并移除的已挂载目录列表
 	Offline      bool              `json:"offline,omitempty"`      // 磁盘在退出前是否已处于离线状态
 	Message      string            `json:"message,omitempty"`      // 人类可读的结果提示

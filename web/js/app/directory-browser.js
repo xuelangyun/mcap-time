@@ -3,7 +3,7 @@
  * 使用请求取消避免快速切换目录时旧响应覆盖新状态，并通过事件委托管理目录项；
  * 在盘符/根入口列表内直接合并置顶外挂磁盘 rosbagdata/data_original 目录并自动勾选。
  */
-export function createDirectoryBrowser({ state, el }) {
+export function createDirectoryBrowser({ state, el, onDiskEjected }) {
   let activeRequest = null;
   let currentEntries = [];
   let detectedDirs = [];
@@ -20,6 +20,75 @@ export function createDirectoryBrowser({ state, el }) {
       return `${trimmed[0].toLowerCase()}:\\`;
     }
     return trimmed.replace(/\\+$/, "").toLowerCase();
+  }
+
+  function isLikelyEjectablePath(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return false;
+    // Windows 盘符：默认隐藏 C: 系统盘按钮（后端仍会做二次保护校验）
+    if (/^[a-zA-Z]:/.test(trimmed)) {
+      return trimmed[0].toUpperCase() !== "C";
+    }
+    // Unix：仅对外挂常见挂载目录展示快捷退出按钮（/media, /run/media, /mnt, /Volumes）
+    const slash = trimmed.replace(/\\/g, "/");
+    return /^\/(media|run\/media|mnt|Volumes)(\/|$)/.test(slash);
+  }
+
+  function diskLabelForPath(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (/^[a-zA-Z]:/.test(trimmed)) {
+      return `${trimmed[0].toUpperCase()}:`;
+    }
+    const parts = trimmed.replace(/\\/g, "/").split("/").filter(Boolean);
+    return parts[parts.length - 1] || trimmed;
+  }
+
+  async function ejectDiskByPath(targetPath, triggerBtn) {
+    const trimmed = String(targetPath || "").trim();
+    if (!trimmed) return;
+    const label = diskLabelForPath(trimmed);
+    const activeUploads = state.uploadActiveCount || 0;
+    if (activeUploads > 0 && !window.confirm(`当前仍有 ${activeUploads} 条数据正在上传，安全退出磁盘 ${label} 将先停止该盘任务并保留断点，随后卸载磁盘，是否继续？`)) {
+      return;
+    }
+    el.dirError.hidden = true;
+    const prevText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "卸载中...";
+    }
+    try {
+      const resp = await fetch("/api/fs/eject", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: trimmed })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `安全退出磁盘 ${label} 失败`);
+      }
+      if (typeof onDiskEjected === "function") {
+        onDiskEjected({
+          targetPaths: [trimmed],
+          diskLabels: Array.isArray(data.ejectedDisks) && data.ejectedDisks.length ? data.ejectedDisks : [data.diskLabel || label],
+          ejectedRoots: Array.isArray(data.ejectedRoots) ? data.ejectedRoots : [],
+          message: data.message || `磁盘 ${label} 已安全卸载，可放心拔出`
+        });
+      }
+      // 刷新根入口列表以移除已卸载的盘符与外挂目录
+      await redetect();
+      if (el.dirFooterHint) {
+        el.dirFooterHint.textContent = data.message || `磁盘 ${label} 已安全卸载，可放心拔出`;
+      }
+    } catch (err) {
+      el.dirError.textContent = err.message || `安全退出磁盘 ${label} 失败`;
+      el.dirError.hidden = false;
+    } finally {
+      if (triggerBtn && triggerBtn.isConnected) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
+    }
   }
 
   function updateFooterAndConfirm() {
@@ -96,6 +165,19 @@ export function createDirectoryBrowser({ state, el }) {
 
     li.appendChild(label);
 
+    const actions = document.createElement("div");
+    actions.className = "dir-row-actions";
+
+    if (isLikelyEjectablePath(d.path)) {
+      const ejectBtn = document.createElement("button");
+      ejectBtn.type = "button";
+      ejectBtn.className = "dir-eject-btn";
+      ejectBtn.dataset.ejectPath = d.path;
+      ejectBtn.title = `安全卸载磁盘 ${diskLabelForPath(d.path)}`;
+      ejectBtn.textContent = "安全退出";
+      actions.appendChild(ejectBtn);
+    }
+
     if (rootEntry) {
       const browseBtn = document.createElement("button");
       browseBtn.type = "button";
@@ -103,7 +185,11 @@ export function createDirectoryBrowser({ state, el }) {
       browseBtn.dataset.directoryPath = rootEntry.path;
       browseBtn.title = `进入 ${rootEntry.name}`;
       browseBtn.textContent = "进入 →";
-      li.appendChild(browseBtn);
+      actions.appendChild(browseBtn);
+    }
+
+    if (actions.childNodes.length > 0) {
+      li.appendChild(actions);
     }
 
     return li;
@@ -174,6 +260,39 @@ export function createDirectoryBrowser({ state, el }) {
 
   function createNormalDirItem(entry) {
     const li = document.createElement("li");
+    if (state.dirBrowseIsRoot && isLikelyEjectablePath(entry.path)) {
+      li.className = "dir-root-row";
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "dir-root-main-btn";
+      mainBtn.dataset.directoryPath = entry.path;
+
+      const name = document.createElement("span");
+      name.className = "mono";
+      name.textContent = entry.name;
+      mainBtn.appendChild(name);
+
+      const actions = document.createElement("div");
+      actions.className = "dir-row-actions";
+
+      const ejectBtn = document.createElement("button");
+      ejectBtn.type = "button";
+      ejectBtn.className = "dir-eject-btn";
+      ejectBtn.dataset.ejectPath = entry.path;
+      ejectBtn.title = `安全卸载磁盘 ${diskLabelForPath(entry.path)}`;
+      ejectBtn.textContent = "安全退出";
+
+      const browseBtn = document.createElement("button");
+      browseBtn.type = "button";
+      browseBtn.className = "dir-browse-btn";
+      browseBtn.dataset.directoryPath = entry.path;
+      browseBtn.textContent = "进入 →";
+
+      actions.append(ejectBtn, browseBtn);
+      li.append(mainBtn, actions);
+      return li;
+    }
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = "dir-item-btn";
@@ -239,6 +358,14 @@ export function createDirectoryBrowser({ state, el }) {
 
       el.dirCurrentPath.textContent = data.isRootList ? "盘符 / 根入口" : data.currentPath;
       el.dirUpBtn.disabled = Boolean(data.isRootList);
+      if (el.dirEjectCurrentBtn) {
+        const showNavEject = !data.isRootList && isLikelyEjectablePath(data.currentPath);
+        el.dirEjectCurrentBtn.hidden = !showNavEject;
+        el.dirEjectCurrentBtn.dataset.ejectPath = showNavEject ? data.currentPath : "";
+        if (showNavEject) {
+          el.dirEjectCurrentBtn.title = `停止占用并安全卸载磁盘 ${diskLabelForPath(data.currentPath)}`;
+        }
+      }
 
       if (autoDetect && Array.isArray(data.detectedDataDirs)) {
         detectedDirs = data.detectedDataDirs;
@@ -280,7 +407,18 @@ export function createDirectoryBrowser({ state, el }) {
 
   // 目录项使用容器级事件委托，避免每次刷新都为每个子目录创建监听器。
   function bindEvents() {
+    el.dirEjectCurrentBtn?.addEventListener("click", () => {
+      const target = el.dirEjectCurrentBtn.dataset.ejectPath || state.dirBrowseCurrent || "";
+      if (!target) return;
+      void ejectDiskByPath(target, el.dirEjectCurrentBtn);
+    });
+
     el.dirList.addEventListener("click", (evt) => {
+      const ejectBtn = evt.target.closest?.("button[data-eject-path]");
+      if (ejectBtn && el.dirList.contains(ejectBtn)) {
+        void ejectDiskByPath(ejectBtn.dataset.ejectPath || "", ejectBtn);
+        return;
+      }
       const button = evt.target.closest?.("button[data-directory-path]");
       if (!button || !el.dirList.contains(button)) return;
       void loadDirectory(button.dataset.directoryPath || "", false, { clearSelectedDetected: true });

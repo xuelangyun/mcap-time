@@ -147,6 +147,82 @@ dialog[open] .dialog-shell {
   white-space: nowrap;
 }
 
+.dir-row-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.dir-root-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.34rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.dir-root-row:hover {
+  background: var(--primary-soft);
+  border-color: #c9dbff;
+}
+
+.dir-root-main-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-root-row:hover .dir-root-main-btn {
+  color: var(--primary);
+}
+
+.dir-eject-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.14rem 0.46rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 0.72rem;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.dir-eject-btn:hover:not(:disabled) {
+  border-color: var(--warn-border, #f59e0b);
+  background: var(--warn-bg, #fffbeb);
+  color: var(--warn-text, #b45309);
+}
+
+.dir-eject-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.dir-nav-eject-btn {
+  padding: 0.24rem 0.56rem;
+  font-size: 0.76rem;
+}
+
 .dir-browse-btn {
   flex: 0 0 auto;
   padding: 0;

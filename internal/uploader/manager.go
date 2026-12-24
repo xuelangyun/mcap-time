@@ -1089,6 +1089,115 @@ func (m *Manager) ejectDiskAndDetachRoots(ctx context.Context, targetPath string
 	return diskLabel, ejected, offline, nil
 }
 
+// EjectDiskPath 对指定路径所在物理磁盘执行系统级安全卸载（供未启用上传管理器时的兜底调用）
+func EjectDiskPath(ctx context.Context, rootPath, stateDir string) (diskLabel string, offline bool, err error) {
+	label, e := ejectDiskForPath(ctx, rootPath, stateDir)
+	if errors.Is(e, errDiskAlreadyOffline) {
+		return label, true, nil
+	}
+	return label, false, e
+}
+
+// SafeEjectPaths 对任意一组目录路径按物理磁盘去重并执行系统级安全卸载：
+// 若目标磁盘上有已挂载的上传目录，会自动中止扫描与在途上传（保留断点）并移除挂载项；
+// 若目标磁盘未在上传列表中，仍直接执行系统级卸载。
+func (m *Manager) SafeEjectPaths(ctx context.Context, rawPaths []string) (EjectDiskResult, error) {
+	type diskGroup struct {
+		target string
+		roots  []string
+	}
+	groupIndex := make(map[string]int, len(rawPaths))
+	groups := make([]diskGroup, 0, len(rawPaths))
+	allAffectedRoots := make([]string, 0, len(rawPaths))
+	seenAffected := make(map[string]bool)
+
+	for _, raw := range rawPaths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		related := m.RelatedRootsForDisk(trimmed)
+		diskKey, _ := resolveDiskIdentity(trimmed)
+		if diskKey == "" {
+			diskKey = pathCompareKey(trimmed)
+		}
+		if _, ok := groupIndex[diskKey]; !ok {
+			groupIndex[diskKey] = len(groups)
+			groups = append(groups, diskGroup{
+				target: trimmed,
+				roots:  related,
+			})
+		} else {
+			idx := groupIndex[diskKey]
+			groups[idx].roots = append(groups[idx].roots, related...)
+		}
+		for _, r := range related {
+			k := pathCompareKey(r)
+			if k != "" && !seenAffected[k] {
+				seenAffected[k] = true
+				allAffectedRoots = append(allAffectedRoots, r)
+			}
+		}
+	}
+	if len(groups) == 0 {
+		return EjectDiskResult{}, fmt.Errorf("缺少待安全退出的目录路径")
+	}
+
+	m.cancelActiveScan()
+	m.stopTasksForRoots(allAffectedRoots)
+
+	var (
+		ejectedRoots []string
+		ejectedDisks []string
+		errs         []string
+		allOffline   = true
+	)
+	for _, g := range groups {
+		diskLabel, ejected, offline, err := m.ejectDiskAndDetachRoots(ctx, g.target, g.roots)
+		if err != nil {
+			errs = append(errs, err.Error())
+			allOffline = false
+			continue
+		}
+		if !offline {
+			allOffline = false
+		}
+		if diskLabel != "" {
+			ejectedDisks = append(ejectedDisks, diskLabel)
+		}
+		ejectedRoots = append(ejectedRoots, ejected...)
+	}
+
+	if len(ejectedRoots) > 0 {
+		saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	}
+	m.sse.Notify()
+
+	joinedDisks := strings.Join(ejectedDisks, "、")
+	if len(errs) > 0 {
+		return EjectDiskResult{
+			DiskLabel:    joinedDisks,
+			EjectedDisks: ejectedDisks,
+			EjectedRoots: ejectedRoots,
+		}, fmt.Errorf("%s", strings.Join(errs, "；"))
+	}
+	var msg string
+	if allOffline {
+		msg = fmt.Sprintf("磁盘 %s 已离线", joinedDisks)
+	} else if len(ejectedDisks) > 1 {
+		msg = fmt.Sprintf("已安全卸载全部磁盘（%s），可放心拔出", joinedDisks)
+	} else {
+		msg = fmt.Sprintf("磁盘 %s 已安全卸载，可放心拔出", joinedDisks)
+	}
+	return EjectDiskResult{
+		DiskLabel:    joinedDisks,
+		EjectedDisks: ejectedDisks,
+		EjectedRoots: ejectedRoots,
+		Offline:      allOffline,
+		Message:      msg,
+	}, nil
+}
+
 // SafeEjectRoot 对指定已挂载目录所在磁盘执行一键安全退出：
 // 先中止扫描并安全停止该物理盘上所有挂载目录的在途上传（保留断点），再调用系统级磁盘卸载；
 // 卸载成功（或磁盘已离线）后从已挂载目录列表移除该盘全部目录并持久化。

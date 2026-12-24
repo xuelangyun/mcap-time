@@ -133,6 +133,7 @@ export const el = {
   dirUpBtn: document.getElementById("dirUpBtn"),
   dirRedetectBtn: document.getElementById("dirRedetectBtn"),
   dirCurrentPath: document.getElementById("dirCurrentPath"),
+  dirEjectCurrentBtn: document.getElementById("dirEjectCurrentBtn"),
   dirError: document.getElementById("dirError"),
   dirList: document.getElementById("dirList"),
   dirFooterHint: document.getElementById("dirFooterHint"),

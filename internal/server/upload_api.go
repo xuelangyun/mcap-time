@@ -39,6 +39,20 @@ type uploadOSSCredentialsRequest struct {
 	EpisodeID string `json:"episodeId,omitempty"` // 可选：指定用于申请 STS 凭据的合格条目 ID
 }
 
+type ejectFSRequest struct {
+	Path  string   `json:"path,omitempty"`  // 单个目标目录路径
+	Paths []string `json:"paths,omitempty"` // 多个目标目录路径（按物理磁盘去重）
+}
+
+type ejectFSResponse struct {
+	OK           bool     `json:"ok"`
+	DiskLabel    string   `json:"diskLabel,omitempty"`
+	EjectedDisks []string `json:"ejectedDisks,omitempty"`
+	EjectedRoots []string `json:"ejectedRoots,omitempty"`
+	Offline      bool     `json:"offline,omitempty"`
+	Message      string   `json:"message"`
+}
+
 // registerUploadRoutes 注册独立「数据上传」模块的 HTTP 接口与 SSE 事件流
 func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 	unavailable := func(w http.ResponseWriter) {

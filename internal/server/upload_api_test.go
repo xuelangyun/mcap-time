@@ -79,12 +79,19 @@ func TestUploadAPIRoutes(t *testing.T) {
 		}
 	}
 
-	// 4.5) 一键安全退出空目录列表应正常返回 200
+	// 4.5) 一键安全退出空目录列表应正常返回 200；通用 /api/fs/eject 缺参应返回 400
 	ejectAllReq := httptest.NewRequest(http.MethodPost, "/api/upload/roots/eject-all", bytes.NewBufferString("{}"))
 	ejectAllRec := httptest.NewRecorder()
 	handler.ServeHTTP(ejectAllRec, ejectAllReq)
 	if ejectAllRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/upload/roots/eject-all 返回 %d: %s", ejectAllRec.Code, ejectAllRec.Body.String())
+	}
+
+	fsEjectEmptyReq := httptest.NewRequest(http.MethodPost, "/api/fs/eject", bytes.NewBufferString("{}"))
+	fsEjectEmptyRec := httptest.NewRecorder()
+	handler.ServeHTTP(fsEjectEmptyRec, fsEjectEmptyReq)
+	if fsEjectEmptyRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/fs/eject 缺参应返回 400, 实际=%d", fsEjectEmptyRec.Code)
 	}
 
 	// 5) 未登录状态下按需获取 OSS 凭据应返回 400 错误

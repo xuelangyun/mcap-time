@@ -536,6 +536,92 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已删除数据目录"})
 	})
 
+	mux.HandleFunc("POST /api/fs/eject", func(w http.ResponseWriter, r *http.Request) {
+		var req ejectFSRequest
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		var targets []string
+		if p := strings.TrimSpace(req.Path); p != "" {
+			targets = append(targets, p)
+		}
+		for _, p := range req.Paths {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				targets = append(targets, trimmed)
+			}
+		}
+		if len(targets) == 0 {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "缺少待安全退出的目录路径"})
+			return
+		}
+
+		// 先释放质检视频缓存与转码句柄，防止占盘导致系统卸载失败
+		evicted := make(map[string]bool, len(targets))
+		evictOnce := func(p string) {
+			if p == "" || evicted[p] {
+				return
+			}
+			evicted[p] = true
+			globalQCMedia.EvictPath(r.Context(), p)
+		}
+		for _, p := range targets {
+			evictOnce(p)
+			if cfg.Uploader != nil {
+				for _, rel := range cfg.Uploader.RelatedRootsForDisk(p) {
+					evictOnce(rel)
+				}
+			}
+		}
+
+		if cfg.Uploader != nil {
+			res, err := cfg.Uploader.SafeEjectPaths(r.Context(), targets)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, ejectFSResponse{
+				OK:           true,
+				DiskLabel:    res.DiskLabel,
+				EjectedDisks: res.EjectedDisks,
+				EjectedRoots: res.EjectedRoots,
+				Offline:      res.Offline,
+				Message:      res.Message,
+			})
+			return
+		}
+
+		var (
+			disks      []string
+			allOffline = true
+		)
+		for _, p := range targets {
+			label, offline, err := uploader.EjectDiskPath(r.Context(), p, "")
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+				return
+			}
+			if !offline {
+				allOffline = false
+			}
+			if label != "" {
+				disks = append(disks, label)
+			}
+		}
+		joined := strings.Join(disks, "、")
+		msg := fmt.Sprintf("磁盘 %s 已安全卸载，可放心拔出", joined)
+		if allOffline {
+			msg = fmt.Sprintf("磁盘 %s 已离线", joined)
+		}
+		writeJSON(w, http.StatusOK, ejectFSResponse{
+			OK:           true,
+			DiskLabel:    joined,
+			EjectedDisks: disks,
+			Offline:      allOffline,
+			Message:      msg,
+		})
+	})
+
 	registerVideoPlayback(mux)
 	registerStatsRoutes(mux, cfg.Store)
 	registerUploadRoutes(mux, cfg.Uploader)

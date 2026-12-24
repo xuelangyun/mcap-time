@@ -30,7 +30,14 @@ const scanResults = createScanResultsController({
   requestDeleteItem
 });
 
-const directoryBrowser = createDirectoryBrowser({ state, el });
+const directoryBrowser = createDirectoryBrowser({
+  state,
+  el,
+  onDiskEjected: ({ targetPaths, diskLabels, message }) => {
+    removeScanPathsForEjectedDisks(targetPaths, diskLabels);
+    if (message) showNotice(message);
+  }
+});
 const loadDirectory = directoryBrowser.loadDirectory;
 
 const updaterController = createUpdaterController({
@@ -201,7 +208,20 @@ function bindEvents() {
     state.paths = [];
     renderPathTags();
   });
-  el.pathTags.addEventListener("click", (evt) => {
+  el.pathTags.addEventListener("click", async (evt) => {
+    const ejectAllBtn = evt.target.closest("[data-eject-all-scan-paths]");
+    if (ejectAllBtn) {
+      if (!state.paths.length) return;
+      await handleEjectScanPaths(state.paths.slice(), ejectAllBtn);
+      return;
+    }
+    const ejectBtn = evt.target.closest("[data-eject-scan-path]");
+    if (ejectBtn) {
+      const targetPath = ejectBtn.dataset.ejectScanPath || "";
+      if (!targetPath) return;
+      await handleEjectScanPaths([targetPath], ejectBtn);
+      return;
+    }
     const removeBtn = evt.target.closest("[data-remove-path]");
     if (!removeBtn) return;
     state.paths.splice(Number(removeBtn.dataset.removePath), 1);
@@ -323,6 +343,80 @@ function addPath(path) {
   renderPathTags();
 }
 
+function getPathDiskKey(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  if (/^[a-zA-Z]:/.test(trimmed)) {
+    return `${trimmed[0].toUpperCase()}:`;
+  }
+  const slash = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parts = slash.split("/").filter(Boolean);
+  if (parts.length >= 3 && (parts[0] === "media" || parts[0] === "run")) {
+    return `/${parts.slice(0, 3).join("/")}`;
+  }
+  if (parts.length >= 2 && (parts[0] === "mnt" || parts[0] === "Volumes")) {
+    return `/${parts.slice(0, 2).join("/")}`;
+  }
+  return slash.toLowerCase();
+}
+
+function removeScanPathsForEjectedDisks(targetPaths = [], diskLabels = []) {
+  if (!state.paths.length) return;
+  const ejectedKeys = new Set();
+  for (const p of targetPaths) {
+    const k = getPathDiskKey(p);
+    if (k) ejectedKeys.add(k);
+  }
+  const labelSet = new Set(diskLabels.map((s) => String(s || "").trim().toUpperCase()).filter(Boolean));
+  const next = state.paths.filter((p) => {
+    const key = getPathDiskKey(p);
+    if (ejectedKeys.has(key)) return false;
+    if (/^[a-zA-Z]:/.test(p) && labelSet.has(`${p[0].toUpperCase()}:`)) return false;
+    return true;
+  });
+  if (next.length !== state.paths.length) {
+    state.paths = next;
+    renderPathTags();
+  }
+}
+
+async function handleEjectScanPaths(targetPaths, triggerBtn) {
+  if (!targetPaths.length) return;
+  if (el.scanBtn?.disabled) {
+    showNotice("当前正在扫描统计，请等待扫描完成后再安全退出磁盘。");
+    return;
+  }
+  const activeUploads = state.uploadActiveCount || 0;
+  if (activeUploads > 0 && !window.confirm(`当前仍有 ${activeUploads} 条数据正在上传，安全退出磁盘将先停止该盘任务并保留断点，随后卸载磁盘，是否继续？`)) {
+    return;
+  }
+  showError("");
+  const prevText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "卸载中...";
+  }
+  try {
+    const resp = await fetch("/api/fs/eject", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(targetPaths.length === 1 ? { path: targetPaths[0] } : { paths: targetPaths })
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || "安全退出磁盘失败");
+    }
+    removeScanPathsForEjectedDisks(targetPaths, Array.isArray(data.ejectedDisks) ? data.ejectedDisks : []);
+    showNotice(data.message || "磁盘已安全卸载，可放心拔出");
+  } catch (err) {
+    showError(err.message || "安全退出磁盘失败");
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevText;
+    }
+  }
+}
+
 function renderPathTags() {
   el.pathTags.replaceChildren();
   el.clearPathsBtn.hidden = state.paths.length === 0;
@@ -340,15 +434,32 @@ function renderPathTags() {
     label.className = "path-tag-label";
     label.textContent = path;
     label.title = path;
+    const eject = document.createElement("button");
+    eject.type = "button";
+    eject.className = "path-tag-eject";
+    eject.dataset.ejectScanPath = path;
+    eject.title = `安全卸载目录所在磁盘（${path}）`;
+    eject.setAttribute("aria-label", `安全退出磁盘 ${path}`);
+    eject.textContent = "安全退出";
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "path-tag-remove";
     remove.dataset.removePath = String(index);
+    remove.title = `仅从列表移除目录 ${path}（不卸载磁盘）`;
     remove.setAttribute("aria-label", `删除目录 ${path}`);
     remove.textContent = "×";
-    tag.append(label, remove);
+    tag.append(label, eject, remove);
     el.pathTags.appendChild(tag);
   });
+  if (state.paths.length > 1) {
+    const ejectAll = document.createElement("button");
+    ejectAll.type = "button";
+    ejectAll.className = "path-tags-eject-all";
+    ejectAll.dataset.ejectAllScanPaths = "1";
+    ejectAll.title = "一键安全卸载所有已选目录对应的磁盘";
+    ejectAll.textContent = "一键退出全部";
+    el.pathTags.appendChild(ejectAll);
+  }
 }
 
 function renderScanProgress(prog) {
