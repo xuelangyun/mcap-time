@@ -29,7 +29,7 @@ const (
 
 var (
 	reEpisodeTimestamp = regexp.MustCompile(`^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?(?:$|_)`)
-	reTaskPRT          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(PRT)[_-]*(\d+)(?:$|[^0-9])`)
+	reTaskPRT          = regexp.MustCompile(`(?i)(?:^|[^a-z])(PRT)[_-]*(\d+)(?:$|[^0-9])`)
 	reSiteCode         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(site|siet)[_-]*(\d+)(?:$|[^a-z0-9])`)
 	reTrailingOperator = regexp.MustCompile(`(?i)(?:^|[_-])((?:op|operator|collector)[_-]*\d+)$`)
 )

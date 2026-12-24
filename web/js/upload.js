@@ -562,6 +562,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
           const startedAt = rowInspectStartMap.get(rowID) || new Date(Date.now() - 1000).toISOString();
           const payload = { id: rowID, status, startedAt };
           if (status === "pass") {
+            payload.taskOutcome = "Success";
             payload.taskVariation = "";
           }
           actionBtn.disabled = true;
@@ -574,7 +575,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
               applySnapshot(res.state);
             }
             const label = status === "pass"
-              ? "已标记合格"
+              ? `已记录质检合格，任务结果为 ${payload.taskOutcome}`
               : "已标记不合格：整个 UUID 目录已移入 fail_data，不会上传。";
             showNotice(res.warning ? `${rowID} ${label}（${res.warning}）` : `${rowID} · ${label}`);
           } finally {
@@ -633,7 +634,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadOpenSettingsBtn.addEventListener("click", () => {
       const s = liveState?.settings || {};
       el.upSetApiUrl.value = s.apiUrl || "http://8.141.26.175";
-      el.upSetClientVersion.value = liveState?.cloud?.appVersion || s.clientVersion || "1.2.19";
+      el.upSetClientVersion.value = liveState?.cloud?.appVersion || s.clientVersion || "1.2.23";
       if (el.upSetAutoFollowVersion) {
         el.upSetAutoFollowVersion.checked = s.autoFollowVersion !== false;
       }
@@ -659,7 +660,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       el.upSetSaveBtn.disabled = true;
       try {
         const autoFollow = Boolean(el.upSetAutoFollowVersion?.checked);
-        const fallbackVer = liveState?.cloud?.appVersion || liveState?.settings?.clientVersion || "1.2.19";
+        const fallbackVer = liveState?.cloud?.appVersion || liveState?.settings?.clientVersion || "1.2.23";
         const saved = await apiJSON("/api/upload/settings", "POST", {
           apiUrl: el.upSetApiUrl.value.trim(),
           clientVersion: (autoFollow ? fallbackVer : el.upSetClientVersion.value.trim()) || fallbackVer,

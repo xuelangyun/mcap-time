@@ -280,3 +280,144 @@ func TestSaveManualReviewMetadataAvoidsZeroDuration(t *testing.T) {
 		t.Fatalf("expected preserved startedAt %q, got %q", fiveSecAgo, b2.Inspection.InspectionStartedAt)
 	}
 }
+
+func TestSaveManualReviewMetadata1223Rules(t *testing.T) {
+	baseDir := t.TempDir()
+	epDir := filepath.Join(baseDir, "20261224PRT-001", "galbot_0999_20261224_123456")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatalf("mkdir episode: %v", err)
+	}
+
+	// 1. 预置含合法与非法设备字段、device_sn、以及 operator-consent=no 的 meta.json
+	origMeta := map[string]any{
+		"robot-id":               "galbot_0797",
+		"device_sn":              "galbot_0888",
+		"robot_model":            "InvalidBrand X1", // 非法值，应被 defaults 合法值覆盖
+		"device_kit_id":          "kit_valid_01",    // 合法值，应保留
+		"episode_camera_shutter": "bad_shutter",     // 非法值，应被 defaults 合法值覆盖
+		"operator-consent":       "no",
+	}
+	origBytes, _ := json.Marshal(origMeta)
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), origBytes, 0o600); err != nil {
+		t.Fatalf("write meta.json: %v", err)
+	}
+
+	row := EpisodeRow{
+		ID:           "20261224PRT-001/galbot_0999_20261224_123456",
+		Task:         "20261224PRT-001",
+		UUID:         "galbot_0999_20261224_123456",
+		Directory:    epDir,
+		FileName:     "galbot_0999_20261224_123456.FIN.mcap",
+		RelativeFile: "20261224PRT-001/galbot_0999_20261224_123456/galbot_0999_20261224_123456.FIN.mcap",
+	}
+	task := &CloudTask{ID: "PRT-001", TaskName: "测试任务", SceneName: "客厅"}
+	user := CloudUser{ID: "u-1", Username: "tester", Supplier: "wxtq"}
+	timing := &RecordingTiming{
+		StartTimeUnix:   "1700000000",
+		EndTimeUnix:     "1700000010",
+		StartTimeNs:     "1700000000000000000",
+		EndTimeNs:       "1700000010000000000",
+		DurationSeconds: 10,
+		Source:          "mcap",
+	}
+
+	// 1a. PRT 正则支持数字紧邻 PRT
+	inf := InferCollection(row.Task, []CloudTask{*task})
+	if inf.TaskID != "PRT-001" {
+		t.Fatalf("expected PRT-001 from %q, got %+v", row.Task, inf)
+	}
+
+	// 1b. operator-consent=no 时 pass 被拦截
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:         row,
+		Decision:    "pass",
+		Task:        task,
+		EnvID:       "site_01",
+		OperatorID:  "op01",
+		User:        user,
+		Timing:      timing,
+		TaskOutcome: TaskOutcomeSuccess,
+	}); err == nil || !strings.Contains(err.Error(), "操作员未同意") {
+		t.Fatalf("expected operator-consent error, got %v", err)
+	}
+
+	// 2. 移除 operator-consent 后测试：设备字段保护、非法设备字段覆盖、录制编号回填 robot-id、source_recording_id 校验与 task_outcome 落盘
+	delete(origMeta, "operator-consent")
+	origBytes, _ = json.Marshal(origMeta)
+	if err := os.WriteFile(filepath.Join(epDir, "meta.json"), origBytes, 0o600); err != nil {
+		t.Fatalf("rewrite meta.json: %v", err)
+	}
+
+	// 2a. source_recording_id 等于自身录制编号应报错
+	selfSrc := "galbot_0999_20261224_123456"
+	if _, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:               row,
+		Decision:          "pass",
+		Task:              task,
+		EnvID:             "site_01",
+		OperatorID:        "op01",
+		User:              user,
+		Timing:            timing,
+		TaskOutcome:       TaskOutcomeRecovered,
+		SourceRecordingID: &selfSrc,
+	}); err == nil || !strings.Contains(err.Error(), "源录制编号") {
+		t.Fatalf("expected self source_recording_id error, got %v", err)
+	}
+
+	// 2b. 合法 source_recording_id + task_outcome 正常落盘
+	validSrc := "galbot_0999_20261224_120000"
+	bundle, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:               row,
+		Decision:          "pass",
+		Task:              task,
+		EnvID:             "site_01",
+		OperatorID:        "op01",
+		User:              user,
+		Timing:            timing,
+		TaskOutcome:       TaskOutcomeRecovered,
+		SourceRecordingID: &validSrc,
+	})
+	if err != nil {
+		t.Fatalf("save 1.2.23 metadata failed: %v", err)
+	}
+
+	var savedMeta map[string]any
+	if err := json.Unmarshal(bundle.Meta, &savedMeta); err != nil {
+		t.Fatalf("unmarshal saved meta: %v", err)
+	}
+	if savedMeta["task_outcome"] != TaskOutcomeRecovered || savedMeta["task_outcome_confirmed"] != true {
+		t.Fatalf("unexpected task_outcome fields: %+v", savedMeta)
+	}
+	if savedMeta["source_recording_id"] != validSrc || savedMeta["source_recording_id_confirmed"] != true {
+		t.Fatalf("unexpected source_recording_id fields: %+v", savedMeta)
+	}
+	if savedMeta["operator-consent"] != "yes" {
+		t.Fatalf("expected operator-consent default yes, got %v", savedMeta["operator-consent"])
+	}
+	if savedMeta["robot-id"] != "galbot_0999" {
+		t.Fatalf("expected robot-id extracted from recording dir, got %v", savedMeta["robot-id"])
+	}
+	if savedMeta["device_kit_id"] != "kit_valid_01" {
+		t.Fatalf("expected valid device_kit_id preserved, got %v", savedMeta["device_kit_id"])
+	}
+	if savedMeta["robot_model"] != "Galbot G1" {
+		t.Fatalf("expected invalid robot_model replaced by default Galbot G1, got %v", savedMeta["robot_model"])
+	}
+	if _, ok := savedMeta["episode_camera_shutter"].(map[string]any); !ok {
+		t.Fatalf("expected invalid episode_camera_shutter replaced by default map, got %T (%v)", savedMeta["episode_camera_shutter"], savedMeta["episode_camera_shutter"])
+	}
+
+	var savedRec map[string]any
+	if err := json.Unmarshal(bundle.Inspection.Raw, &savedRec); err != nil {
+		t.Fatalf("unmarshal qc_record: %v", err)
+	}
+	if savedRec["task_outcome"] != TaskOutcomeRecovered {
+		t.Fatalf("expected qc_record task_outcome=%q, got %v", TaskOutcomeRecovered, savedRec["task_outcome"])
+	}
+
+	// 3. buildReviewSubmission 透传 timing.fileName
+	sub := buildReviewSubmission(row, bundle, "pass")
+	if sub.Timing.FileName != row.FileName {
+		t.Fatalf("expected review timing fileName=%q, got %q", row.FileName, sub.Timing.FileName)
+	}
+}

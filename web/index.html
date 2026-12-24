@@ -806,6 +806,16 @@
           </select>
         </div>
 
+        <div class="qc-control-group">
+          <label class="qc-control-label" for="uploadQcOutcomeSelect">任务结果 *</label>
+          <select id="uploadQcOutcomeSelect" class="qc-scope-select" aria-label="任务结果（合格必填）" title="任务结果描述录制中的执行情况，质检合格状态决定能否上传。">
+            <option value="">请选择录制中的任务结果</option>
+            <option value="Success" selected>Success · 顺利完成</option>
+            <option value="Failure">Failure · 未完成</option>
+            <option value="Recovered">Recovered · 先失败、纠正后完成</option>
+          </select>
+        </div>
+
         <div class="qc-toolbar-actions">
           <button type="button" id="uploadQcPassRestBtn" class="btn btn-primary btn-sm" title="快捷键 Enter：将本批尚未判定的条目全部标为合格并切下一批" disabled>其余全合格</button>
           <button type="button" id="uploadQcVariationToggleBtn" class="btn btn-secondary btn-sm" title="快捷键 V：合格且有物品变化时展开补充说明（选填）" aria-expanded="false">变化说明</button>
@@ -826,6 +836,10 @@
             <span>连续沿用</span>
           </label>
           <button type="button" id="uploadQcVariationClearBtn" class="btn btn-ghost btn-sm qc-variation-clear" hidden>清空</button>
+        </div>
+        <div class="qc-variation-row">
+          <label class="qc-variation-label" for="uploadQcSourceRecordingInput">源录制编号（仅切分录制填写）</label>
+          <input type="text" id="uploadQcSourceRecordingInput" class="qc-variation-input" maxlength="160" placeholder="可留空；仅切分录制填写切分前完整编号（如 galbot_0797_20261224_120000）" autocomplete="off">
         </div>
         <div id="uploadQcVariationChips" class="qc-variation-chips" role="group" aria-label="历史变化说明快捷选择" hidden></div>
       </div>

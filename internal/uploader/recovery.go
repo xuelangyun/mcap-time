@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	rePRTIdent       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])PRT[\s_-]*(\d+)(?:$|[^0-9])`)
+	rePRTIdent       = regexp.MustCompile(`(?i)(?:^|[^a-z])PRT[\s_-]*(\d+)(?:$|[^0-9])`)
 	reAltPRTIdent    = regexp.MustCompile(`(?i)^(?:PTR|RPT)[\s_-]*(\d+)(?:$|[_+\s-])`)
 	reLeadNumIdent   = regexp.MustCompile(`^(\d{1,3})[_+\s-]`)
 	reSiteIdent      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:site|siet|场景)[\s_-]*(\d+)(?:$|[^a-z0-9])`)
@@ -684,12 +684,16 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 			return err
 		}
 
-		metaObj := make(map[string]any)
+		prevObj := make(map[string]any)
 		if len(prevMetaRaw) > 0 {
-			_ = json.Unmarshal(prevMetaRaw, &metaObj)
+			_ = json.Unmarshal(prevMetaRaw, &prevObj)
 		}
+		if isOperatorConsentDenied(prevObj) {
+			return newManualFixError("原始录制标明操作员未同意，请先核对采集记录。")
+		}
+		metaObj := cloneJSONValue(prevObj).(map[string]any)
+		defaultsObj := make(map[string]any)
 		if len(req.Defaults) > 0 {
-			defaultsObj := make(map[string]any)
 			if err := json.Unmarshal(req.Defaults, &defaultsObj); err == nil {
 				for _, drop := range []string{"robot-id", "robot_model", "device_kit_id", "software_baseline", "city", "state_province", "country"} {
 					delete(defaultsObj, drop)
@@ -703,12 +707,12 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 		if scene == "" {
 			scene = req.Task.SceneNameAlt
 		}
-		metaObj["episode-uuid"] = filepath.Base(filepath.ToSlash(req.Row.Directory))
-		if srcRec := strings.TrimSpace(req.Row.RelativeFile); srcRec != "" {
-			if _, ok := metaObj["source_recording_id"]; !ok {
-				metaObj["source_recording_id"] = filepath.ToSlash(srcRec)
-			}
-		}
+		directoryName := filepath.Base(filepath.ToSlash(req.Row.Directory))
+		rec, hasRec := resolveRecordingFromRow(directoryName, req.Row)
+		applyProtectedDeviceAndConsentFields(metaObj, prevObj, defaultsObj, rec, hasRec)
+		metaObj["episode-uuid"] = directoryName
+		prevSource, _ := prevObj["source_recording_id"].(string)
+		metaObj["source_recording_id"] = strings.TrimSpace(prevSource)
 		if tID != "" {
 			metaObj["task-id"] = tID
 		}
@@ -775,6 +779,9 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 		recObj["task_id"] = tID
 		recObj["selected_items"] = metaObj["collection_items"]
 		recObj["source_recording_id"] = metaObj["source_recording_id"]
+		if outcome, ok := metaObj["task_outcome"].(string); ok && IsTaskOutcome(outcome) {
+			recObj["task_outcome"] = outcome
+		}
 
 		metaBytes, err := jsonMarshalNoEscapeIndent(metaObj)
 		if err != nil {
@@ -880,20 +887,85 @@ func SaveEpisodeTaskVariation(store *statsdb.Store, recoveryRoot, directory, tas
 	})
 }
 
+// SaveEpisodeOfflineReviewFields 在未登录或元信息不完整时，将合格质检填写的 task_outcome / task_variation / source_recording_id 写入本机 meta.json
+func SaveEpisodeOfflineReviewFields(store *statsdb.Store, recoveryRoot string, row EpisodeRow, taskVariation *string, taskOutcome string, sourceRecordingID *string) error {
+	var variation string
+	if taskVariation != nil {
+		v, err := normalizeTaskVariation(*taskVariation)
+		if err != nil {
+			return err
+		}
+		variation = v
+	}
+	outcome := strings.TrimSpace(taskOutcome)
+	if outcome != "" && !IsTaskOutcome(outcome) {
+		return fmt.Errorf("任务结果只能是 Success、Failure 或 Recovered。")
+	}
+	directoryName := filepath.Base(filepath.ToSlash(row.Directory))
+	rec, hasRec := resolveRecordingFromRow(directoryName, row)
+	if sourceRecordingID != nil {
+		src := strings.TrimSpace(*sourceRecordingID)
+		if src != "" {
+			if _, ok := ParseRecordingName(src); !ok || (hasRec && src == rec.ID) {
+				return fmt.Errorf("源录制编号应填写切分前录制的完整编号。")
+			}
+		}
+	}
+	return exclusiveEpisodeMeta(row.Directory, func() error {
+		if err := restoreMetadataJournal(store, recoveryRoot, row.Directory); err != nil {
+			return err
+		}
+		metaPath := filepath.Join(row.Directory, metaJSONFile)
+		prevMetaRaw, err := readJSONObjectBytes(metaPath)
+		if err != nil {
+			return err
+		}
+		metaObj := make(map[string]any)
+		if len(prevMetaRaw) > 0 {
+			_ = json.Unmarshal(prevMetaRaw, &metaObj)
+		}
+		if isOperatorConsentDenied(metaObj) {
+			return fmt.Errorf("原始录制标明操作员未同意，请先核对采集记录。")
+		}
+		if taskVariation != nil {
+			metaObj["task_variation"] = variation
+		}
+		if IsTaskOutcome(outcome) {
+			metaObj["task_outcome"] = outcome
+			metaObj["task_outcome_confirmed"] = true
+		}
+		if sourceRecordingID != nil {
+			metaObj["source_recording_id"] = strings.TrimSpace(*sourceRecordingID)
+			metaObj["source_recording_id_confirmed"] = true
+		}
+		if len(metaObj) == 0 {
+			return nil
+		}
+		metaBytes, err := jsonMarshalNoEscapeIndent(metaObj)
+		if err != nil {
+			return err
+		}
+		metaBytes = append(metaBytes, '\n')
+		return AtomicWriteFile(metaPath, metaBytes, 0o600)
+	})
+}
+
 // SaveManualReviewMetadataRequest 描述手动质检写入本地 meta.json 与 qc_record.json 的参数（对齐 exe metadata.cjs）
 type SaveManualReviewMetadataRequest struct {
-	Store         *statsdb.Store
-	RecoveryRoot  string
-	Row           EpisodeRow
-	Decision      string           // pass 或 fail
-	Task          *CloudTask       // 可选：匹配到的云端任务（fail 时允许为 nil）
-	EnvID         string           // 可选：场景编号（fail 时允许为空）
-	OperatorID    string           // 采集员编号
-	User          CloudUser        // 当前质检员账号
-	Timing        *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
-	Defaults      json.RawMessage  // 可选：云端固定元数据默认值
-	StartedAt     string           // 可选：前端开始质检时间 ISO8601
-	TaskVariation *string          // 可选：任务变化与采集物品说明（pass 时覆盖写入 meta.json；nil 表示保留原值）
+	Store             *statsdb.Store
+	RecoveryRoot      string
+	Row               EpisodeRow
+	Decision          string           // pass 或 fail
+	Task              *CloudTask       // 可选：匹配到的云端任务（fail 时允许为 nil）
+	EnvID             string           // 可选：场景编号（fail 时允许为空）
+	OperatorID        string           // 采集员编号
+	User              CloudUser        // 当前质检员账号
+	Timing            *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
+	Defaults          json.RawMessage  // 可选：云端固定元数据默认值
+	StartedAt         string           // 可选：前端开始质检时间 ISO8601
+	TaskVariation     *string          // 可选：任务变化与采集物品说明（pass 时覆盖写入 meta.json；nil 表示保留原值）
+	TaskOutcome       string           // 可选/合格必填：任务结果（Success / Failure / Recovered）
+	SourceRecordingID *string          // 可选：切分录制的源录制编号（nil 表示保留原值）
 }
 
 // SaveManualReviewMetadata 在手动质检流程中备份并原子写入 meta.json 与 qc_record.json
@@ -915,20 +987,22 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			return err
 		}
 
-		metaObj := make(map[string]any)
+		prevObj := make(map[string]any)
 		if len(prevMetaRaw) > 0 {
-			_ = json.Unmarshal(prevMetaRaw, &metaObj)
+			_ = json.Unmarshal(prevMetaRaw, &prevObj)
 		}
+		if req.Decision == "pass" && isOperatorConsentDenied(prevObj) {
+			return fmt.Errorf("原始录制标明操作员未同意，请先核对采集记录。")
+		}
+		metaObj := cloneJSONValue(prevObj).(map[string]any)
+		defaultsObj := defaultFixedMetadata()
 		if len(req.Defaults) > 0 {
-			defaultsObj := make(map[string]any)
-			if err := json.Unmarshal(req.Defaults, &defaultsObj); err == nil {
-				for k, v := range defaultsObj {
-					if _, exists := metaObj[k]; !exists {
-						metaObj[k] = v
-					}
-				}
+			cloudDefaults := make(map[string]any)
+			if err := json.Unmarshal(req.Defaults, &cloudDefaults); err == nil {
+				maps.Copy(defaultsObj, cloudDefaults)
 			}
 		}
+		maps.Copy(metaObj, defaultsObj)
 
 		var tID, scene, lbl, instr string
 		if req.Task != nil {
@@ -940,11 +1014,40 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			lbl = taskLabel(*req.Task)
 			instr = req.Task.Instruction
 		}
-		metaObj["episode-uuid"] = filepath.Base(filepath.ToSlash(req.Row.Directory))
-		if srcRec := strings.TrimSpace(req.Row.RelativeFile); srcRec != "" {
-			if _, ok := metaObj["source_recording_id"]; !ok {
-				metaObj["source_recording_id"] = filepath.ToSlash(srcRec)
+		directoryName := filepath.Base(filepath.ToSlash(req.Row.Directory))
+		rec, hasRec := resolveRecordingFromRow(directoryName, req.Row)
+		applyProtectedDeviceAndConsentFields(metaObj, prevObj, defaultsObj, rec, hasRec)
+		metaObj["episode-uuid"] = directoryName
+
+		if req.SourceRecordingID != nil {
+			src := strings.TrimSpace(*req.SourceRecordingID)
+			if src != "" {
+				if _, ok := ParseRecordingName(src); !ok || (hasRec && src == rec.ID) {
+					return fmt.Errorf("源录制编号应填写切分前录制的完整编号。")
+				}
 			}
+			metaObj["source_recording_id"] = src
+			metaObj["source_recording_id_confirmed"] = true
+		} else {
+			prevSource, _ := prevObj["source_recording_id"].(string)
+			metaObj["source_recording_id"] = strings.TrimSpace(prevSource)
+		}
+
+		reqOutcome := strings.TrimSpace(req.TaskOutcome)
+		if reqOutcome != "" && !IsTaskOutcome(reqOutcome) {
+			return fmt.Errorf("任务结果只能是 Success、Failure 或 Recovered。")
+		}
+		outcome := reqOutcome
+		if outcome == "" {
+			if prevOutcome, ok := prevObj["task_outcome"].(string); ok {
+				outcome = strings.TrimSpace(prevOutcome)
+			}
+		}
+		if IsTaskOutcome(outcome) {
+			metaObj["task_outcome"] = outcome
+		}
+		if IsTaskOutcome(reqOutcome) {
+			metaObj["task_outcome_confirmed"] = true
 		}
 		if tID != "" {
 			metaObj["task-id"] = tID
@@ -1063,6 +1166,9 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 		}
 		recObj["selected_items"] = metaObj["collection_items"]
 		recObj["source_recording_id"] = metaObj["source_recording_id"]
+		if outcome, ok := metaObj["task_outcome"].(string); ok && IsTaskOutcome(outcome) {
+			recObj["task_outcome"] = outcome
+		}
 
 		metaBytes, err := jsonMarshalNoEscapeIndent(metaObj)
 		if err != nil {

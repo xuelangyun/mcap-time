@@ -175,6 +175,13 @@ dialog.qc-dialog::backdrop {
   font-size: 0.82rem;
 }
 
+.qc-scope-select.is-non-success {
+  border-color: #d97706;
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+  font-weight: 600;
+}
+
 .qc-toolbar-actions {
   display: inline-flex;
   align-items: center;

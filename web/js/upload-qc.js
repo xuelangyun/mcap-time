@@ -171,6 +171,9 @@ export function createUploadQCController({
     if (el.uploadQcVariationInput) {
       el.uploadQcVariationInput.value = "";
     }
+    if (el.uploadQcSourceRecordingInput) {
+      el.uploadQcSourceRecordingInput.value = "";
+    }
     variationPinned = false;
     if (el.uploadQcVariationPin) {
       el.uploadQcVariationPin.checked = false;
@@ -188,15 +191,29 @@ export function createUploadQCController({
     }
   }
 
+  function syncOutcomeUI() {
+    if (!el.uploadQcOutcomeSelect) return;
+    const val = String(el.uploadQcOutcomeSelect.value || "").trim();
+    el.uploadQcOutcomeSelect.classList.toggle("is-non-success", val !== "Success");
+  }
+
+  function resetOutcomeToDefault() {
+    if (!el.uploadQcOutcomeSelect) return;
+    el.uploadQcOutcomeSelect.value = "Success";
+    syncOutcomeUI();
+  }
+
   function toggleVariationBar() {
     const val = String(el.uploadQcVariationInput?.value || "").trim();
+    const srcVal = String(el.uploadQcSourceRecordingInput?.value || "").trim();
     if (!variationOpen) {
       openVariationBar({ focus: true });
       return;
     }
-    if (val.length === 0) {
+    if (val.length === 0 && srcVal.length === 0) {
       variationOpen = false;
       el.uploadQcVariationInput?.blur();
+      el.uploadQcSourceRecordingInput?.blur();
       syncVariationUI(lastVariationTaskKey);
       return;
     }
@@ -207,7 +224,8 @@ export function createUploadQCController({
   function syncVariationUI(taskKey = lastVariationTaskKey) {
     lastVariationTaskKey = taskKey || "";
     const val = String(el.uploadQcVariationInput?.value || "").trim();
-    const hasVal = val.length > 0;
+    const srcVal = String(el.uploadQcSourceRecordingInput?.value || "").trim();
+    const hasVal = val.length > 0 || srcVal.length > 0;
     const shouldShow = variationOpen || hasVal;
     if (el.uploadQcVariationBar) {
       el.uploadQcVariationBar.hidden = !shouldShow;
@@ -217,7 +235,7 @@ export function createUploadQCController({
       el.uploadQcVariationToggleBtn.classList.toggle("is-armed", hasVal);
       el.uploadQcVariationToggleBtn.setAttribute("aria-expanded", String(shouldShow));
       el.uploadQcVariationToggleBtn.textContent = hasVal
-        ? (variationPinned ? "变化说明（沿用）" : "变化说明（已填）")
+        ? (val.length > 0 && variationPinned ? "变化说明（沿用）" : "变化说明（已填）")
         : "变化说明";
     }
     if (el.uploadQcVariationClearBtn) {
@@ -959,11 +977,23 @@ export function createUploadQCController({
 
     if (action !== "pass" && action !== "fail") return false;
     let taskVariation;
+    let taskOutcome = "";
+    let sourceRecordingId;
     if (action === "pass") {
+      taskOutcome = String(el.uploadQcOutcomeSelect?.value || "").trim();
+      if (!["Success", "Failure", "Recovered"].includes(taskOutcome)) {
+        showError("请先选择任务结果。");
+        el.uploadQcOutcomeSelect?.focus();
+        return false;
+      }
       taskVariation = String(el.uploadQcVariationInput?.value || "").trim();
       if (Array.from(taskVariation).length > MAX_VARIATION_LENGTH) {
         showError(`任务变化与采集物品说明不能超过 ${MAX_VARIATION_LENGTH} 个字符。`);
         return false;
+      }
+      const rawSrc = String(el.uploadQcSourceRecordingInput?.value || "").trim();
+      if (rawSrc) {
+        sourceRecordingId = rawSrc;
       }
     }
     const myEpoch = sessionEpoch;
@@ -985,7 +1015,11 @@ export function createUploadQCController({
         startedAt: slot.startedAt || undefined
       };
       if (action === "pass") {
+        payload.taskOutcome = taskOutcome;
         payload.taskVariation = taskVariation;
+        if (sourceRecordingId !== undefined) {
+          payload.sourceRecordingId = sourceRecordingId;
+        }
         payload.autoUpload = true;
       }
       const res = await apiJSON("/api/upload/review", "POST", payload);
@@ -1007,6 +1041,16 @@ export function createUploadQCController({
             resetVariationState({ keepOpen: false });
           }
         }
+        if (sourceRecordingId !== undefined && !skipAutoClear && el.uploadQcSourceRecordingInput) {
+          el.uploadQcSourceRecordingInput.value = "";
+          if (!taskVariation || !variationPinned) {
+            variationOpen = false;
+          }
+          syncVariationUI(lastVariationTaskKey);
+        }
+        if (taskOutcome !== "Success" && !skipAutoClear) {
+          resetOutcomeToDefault();
+        }
       } else {
         sessionStats.fail++;
       }
@@ -1024,6 +1068,9 @@ export function createUploadQCController({
       }
 
       const passNotes = [];
+      if (action === "pass" && taskOutcome) {
+        passNotes.push(`任务结果：${taskOutcome}`);
+      }
       if (action === "pass" && taskVariation) {
         passNotes.push(`变化说明：${taskVariation}`);
       }
@@ -1116,7 +1163,13 @@ export function createUploadQCController({
     }
     const targets = slots.filter((s) => s.episode && !s.decision && !s.busy && s.mediaReady);
     if (targets.length === 0) return;
+    const hadSourceRec = Boolean(String(el.uploadQcSourceRecordingInput?.value || "").trim());
+    if (hadSourceRec && targets.length > 1) {
+      showError("已填写源录制编号（仅切分录制单条适用），请逐条点击合格或先清空源录制编号。");
+      return;
+    }
     const hadVariation = Boolean(String(el.uploadQcVariationInput?.value || "").trim());
+    const hadNonSuccess = String(el.uploadQcOutcomeSelect?.value || "").trim() !== "Success";
     batchPassing = true;
     updateToolbarUI();
     try {
@@ -1124,8 +1177,19 @@ export function createUploadQCController({
         targets.map((s) => handleSlotAction(s.index, "pass", { skipAutoClear: true }))
       );
       const anySucceeded = results.some((r) => r.status === "fulfilled" && r.value === true);
-      if (hadVariation && anySucceeded && !variationPinned) {
-        resetVariationState({ keepOpen: false });
+      if (anySucceeded) {
+        if (hadVariation && !variationPinned) {
+          resetVariationState({ keepOpen: false });
+        } else if (hadSourceRec && el.uploadQcSourceRecordingInput) {
+          el.uploadQcSourceRecordingInput.value = "";
+          if (!variationPinned) {
+            variationOpen = false;
+          }
+          syncVariationUI(lastVariationTaskKey);
+        }
+        if (hadNonSuccess) {
+          resetOutcomeToDefault();
+        }
       }
     } finally {
       batchPassing = false;
@@ -1284,6 +1348,32 @@ export function createUploadQCController({
 
     el.uploadQcVariationInput?.addEventListener("input", () => {
       syncVariationUI(lastVariationTaskKey);
+    });
+
+    el.uploadQcSourceRecordingInput?.addEventListener("input", () => {
+      syncVariationUI(lastVariationTaskKey);
+    });
+
+    el.uploadQcSourceRecordingInput?.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        el.uploadQcSourceRecordingInput.blur();
+        return;
+      }
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        el.uploadQcSourceRecordingInput.blur();
+        if (!String(el.uploadQcVariationInput?.value || "").trim() && !String(el.uploadQcSourceRecordingInput.value || "").trim()) {
+          variationOpen = false;
+          syncVariationUI(lastVariationTaskKey);
+        }
+      }
+    });
+
+    el.uploadQcOutcomeSelect?.addEventListener("change", () => {
+      syncOutcomeUI();
     });
 
     el.uploadQcVariationInput?.addEventListener("keydown", (evt) => {

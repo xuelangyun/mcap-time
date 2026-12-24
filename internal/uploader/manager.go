@@ -2577,10 +2577,13 @@ func buildReviewSubmission(row EpisodeRow, metaBundle EpisodeMetadataBundle, sta
 			EndTimeUnix:               metaBundle.Timing.EndTimeUnix,
 			DurationSeconds:           metaBundle.Timing.DurationSeconds,
 			Source:                    metaBundle.Timing.Source,
+			FileName:                  row.FileName,
 			CollectionStartUnix:       metaBundle.Timing.StartTimeUnix,
 			CollectionEndUnix:         metaBundle.Timing.EndTimeUnix,
 			CollectionDurationSeconds: metaBundle.Timing.DurationSeconds,
 		}
+	} else if row.FileName != "" {
+		tp.FileName = row.FileName
 	}
 	if metaBundle.Inspection != nil {
 		tp.ReviewStartedAt = metaBundle.Inspection.InspectionStartedAt
@@ -2751,11 +2754,13 @@ func (m *Manager) acceptAutomatically(ctx context.Context, row EpisodeRow, user 
 
 // ManualReviewRequest 描述单条数据手动质检的请求参数
 type ManualReviewRequest struct {
-	ID            string  `json:"id"`                      // 条目两级 ID（task/uuid）
-	Status        string  `json:"status"`                  // 质检结论：pass 或 fail
-	StartedAt     string  `json:"startedAt,omitempty"`     // 可选：前端开始播放质检时间（ISO8601）
-	TaskVariation *string `json:"taskVariation,omitempty"` // 可选：任务变化与采集物品说明（仅合格时写入 meta.json 的 task_variation；nil 表示保留原值）
-	AutoUpload    bool    `json:"autoUpload,omitempty"`    // 可选：批量质检标为合格后自动加入单条串行上传队列
+	ID                string  `json:"id"`                          // 条目两级 ID（task/uuid）
+	Status            string  `json:"status"`                      // 质检结论：pass 或 fail
+	StartedAt         string  `json:"startedAt,omitempty"`         // 可选：前端开始播放质检时间（ISO8601）
+	TaskVariation     *string `json:"taskVariation,omitempty"`     // 可选：任务变化与采集物品说明（仅合格时写入 meta.json 的 task_variation；nil 表示保留原值）
+	TaskOutcome       string  `json:"taskOutcome,omitempty"`       // 合格必填：任务结果（Success / Failure / Recovered）
+	SourceRecordingID *string `json:"sourceRecordingId,omitempty"` // 可选：切分录制的源录制编号（nil 表示保留原值）
+	AutoUpload        bool    `json:"autoUpload,omitempty"`        // 可选：批量质检标为合格后自动加入单条串行上传队列
 }
 
 // ManualReviewResult 描述手动质检完成后的响应
@@ -2789,6 +2794,10 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 	if status != "pass" && status != "fail" {
 		return ManualReviewResult{}, fmt.Errorf("无效的质检结果：%s（仅支持 pass / fail）", req.Status)
+	}
+	taskOutcome := strings.TrimSpace(req.TaskOutcome)
+	if status == "pass" && !IsTaskOutcome(taskOutcome) {
+		return ManualReviewResult{}, fmt.Errorf("请先选择任务结果。")
 	}
 	var taskVariationPtr *string
 	if status == "pass" && req.TaskVariation != nil {
@@ -2854,18 +2863,20 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	canWriteFullMeta := hasSession && (status == "fail" || (matchedTask != nil && envID != "" && opID != "" && timingPtr != nil))
 	if canWriteFullMeta {
 		bundle, serr := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
-			Store:         m.store,
-			RecoveryRoot:  recRoot,
-			Row:           row,
-			Decision:      status,
-			Task:          matchedTask,
-			EnvID:         envID,
-			OperatorID:    opID,
-			User:          session.User,
-			Timing:        timingPtr,
-			Defaults:      defaults,
-			StartedAt:     req.StartedAt,
-			TaskVariation: taskVariationPtr,
+			Store:             m.store,
+			RecoveryRoot:      recRoot,
+			Row:               row,
+			Decision:          status,
+			Task:              matchedTask,
+			EnvID:             envID,
+			OperatorID:        opID,
+			User:              session.User,
+			Timing:            timingPtr,
+			Defaults:          defaults,
+			StartedAt:         req.StartedAt,
+			TaskVariation:     taskVariationPtr,
+			TaskOutcome:       taskOutcome,
+			SourceRecordingID: req.SourceRecordingID,
 		})
 		if serr != nil {
 			return ManualReviewResult{}, serr
@@ -2873,10 +2884,12 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		savedBundle = bundle
 	} else {
 		// 未登录或元信息不完整时仍允许先完成本地质检落盘，避免阻塞人工审片
-		_ = RestoreEpisodeStatus(row.Directory, status)
-		if status == "pass" && taskVariationPtr != nil {
-			_ = SaveEpisodeTaskVariation(m.store, recRoot, row.Directory, *taskVariationPtr)
+		if status == "pass" {
+			if serr := SaveEpisodeOfflineReviewFields(m.store, recRoot, row, taskVariationPtr, taskOutcome, req.SourceRecordingID); serr != nil {
+				return ManualReviewResult{}, serr
+			}
 		}
+		_ = RestoreEpisodeStatus(row.Directory, status)
 		if !hasSession {
 			warning = "未登录云端账号，已保存本机质检标记；登录后可继续同步与上传。"
 		} else if status == "pass" {

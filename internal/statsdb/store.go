@@ -200,7 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_episode_status_logs_ep ON episode_status_logs(epi
 CREATE TABLE IF NOT EXISTS upload_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),      -- 固定主键 1（确保全局仅一行配置）
   api_url TEXT NOT NULL,                      -- 云端调度服务地址（如 http://8.141.26.175）
-  client_version TEXT NOT NULL DEFAULT '1.2.19', -- 上报云端的兼容客户端版本号（仅作初始兜底，默认随云端策略自动更新）
+  client_version TEXT NOT NULL DEFAULT '1.2.23', -- 上报云端的兼容客户端版本号（仅作初始兜底，默认随云端策略自动更新）
   auto_follow_version INTEGER NOT NULL DEFAULT 1, -- 是否自动跟随云端策略版本号（0/1，默认开启不固定）
   use_internal_endpoint INTEGER NOT NULL DEFAULT 0, -- 是否启用阿里云北京 OSS 内网（0/1）
   concurrency INTEGER NOT NULL DEFAULT 4,     -- 同时上传的数据包并发数（1~6）

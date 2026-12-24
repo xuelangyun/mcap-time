@@ -2537,9 +2537,10 @@ func TestManagerBatchQCModeSerialAutoUploadAndUndo(t *testing.T) {
 		return true
 	})
 	revRes, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
-		ID:         "PRT-001/ep-qc-3",
-		Status:     "pass",
-		AutoUpload: true,
+		ID:          "PRT-001/ep-qc-3",
+		Status:      "pass",
+		TaskOutcome: TaskOutcomeSuccess,
+		AutoUpload:  true,
 	})
 	if err != nil {
 		t.Fatalf("批量质检提交 ep-qc-3 合格失败: %v", err)
