@@ -28,7 +28,9 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 			COALESCE(SUM(CASE WHEN schedule_warning <> '' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN live_status IN ('preparing', 'uploading', 'verifying') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN live_status = 'queued' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN failure_reason <> '' OR live_status = 'error' OR (scan_status <> 'ok' AND scan_status <> '') THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN failure_reason <> '' OR live_status = 'error' OR (scan_status <> 'ok' AND scan_status <> '') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN pg_synced = 1 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN pg_synced = 0 THEN 1 ELSE 0 END), 0)
 		FROM episodes
 	` + whereClause
 
@@ -49,6 +51,8 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 		&resp.KPI.UploadingCount,
 		&resp.KPI.QueuedCount,
 		&resp.KPI.FailedCount,
+		&resp.KPI.PGSyncedCount,
+		&resp.KPI.PGPendingCount,
 	); err != nil {
 		return resp, err
 	}
@@ -155,7 +159,8 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded, upload_completed_at,
 			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at,
 			live_status, upload_progress, transferred_bytes, upload_total_bytes, upload_speed_bps,
-			current_upload_file, failure_stage, failure_reason, live_updated_at
+			current_upload_file, failure_stage, failure_reason, live_updated_at,
+			pg_synced, pg_synced_at
 		FROM episodes
 	`+whereClause+` ORDER BY `+orderExpr+` LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -165,17 +170,19 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 
 	for rows.Next() {
 		var item EpisodeListItem
-		var uploadedInt int
+		var uploadedInt, pgSyncedInt int
 		if err := rows.Scan(
 			&item.EpisodeID, &item.RelativePath, &item.SourceBucket, &item.TaskDir, &item.TaskCode, &item.TaskName,
 			&item.OperateTime, &item.OperateDate, &item.OperatorCode, &item.OperatorSource, &item.ScanStatus, &item.QCStatus, &uploadedInt, &item.UploadCompletedAt,
 			&item.PrimaryTopic, &item.PrimaryDurationNS, &item.PrimaryFrameCount, &item.FinFileSize, &item.InspectorUsername, &item.ScheduleWarning, &item.LastSeenAt,
 			&item.LiveStatus, &item.UploadProgress, &item.TransferredBytes, &item.UploadTotalBytes, &item.UploadSpeedBPS,
 			&item.CurrentUploadFile, &item.FailureStage, &item.FailureReason, &item.LiveUpdatedAt,
+			&pgSyncedInt, &item.PGSyncedAt,
 		); err != nil {
 			return resp, err
 		}
 		item.Uploaded = uploadedInt == 1
+		item.PGSynced = pgSyncedInt == 1
 		resp.Items = append(resp.Items, item)
 	}
 	return resp, rows.Err()
@@ -184,7 +191,7 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 // GetEpisodeDetail 按 episode_id 查询单条数据的完整记录及全部视频 Topic 明细
 func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error) {
 	var d EpisodeDetailResponse
-	var uploadedInt, passInt, failInt, hasQCInt, hasMetaInt, hasBeforeInt, hasYAMLInt, hasUploadInt int
+	var uploadedInt, pgSyncedInt, passInt, failInt, hasQCInt, hasMetaInt, hasBeforeInt, hasYAMLInt, hasUploadInt int
 
 	err := s.db.QueryRow(`
 		SELECT
@@ -207,7 +214,8 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 			e.upload_status, e.upload_id, e.upload_prefix, e.upload_completed_at, COALESCE(m.upload_final_file, ''), COALESCE(m.upload_final_size, 0), COALESCE(m.upload_record_sha256, ''),
 			COALESCE(m.metadata_parse_error, ''), e.first_seen_at, COALESCE(m.qc_record_raw, ''), COALESCE(m.meta_json_raw, ''), COALESCE(m.upload_receipt_raw, ''),
 			e.live_status, e.upload_progress, e.transferred_bytes, e.upload_total_bytes, e.upload_speed_bps,
-			e.current_upload_file, e.failure_stage, e.failure_reason, e.live_updated_at
+			e.current_upload_file, e.failure_stage, e.failure_reason, e.live_updated_at,
+			e.pg_synced, e.pg_synced_at
 		FROM episodes e
 		LEFT JOIN episode_metadata m ON m.episode_id = e.episode_id
 		WHERE e.episode_id = ?
@@ -232,12 +240,14 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 		&d.MetadataParseError, &d.FirstSeenAt, &d.QCRecordRaw, &d.MetaJSONRaw, &d.UploadReceiptRaw,
 		&d.LiveStatus, &d.UploadProgress, &d.TransferredBytes, &d.UploadTotalBytes, &d.UploadSpeedBPS,
 		&d.CurrentUploadFile, &d.FailureStage, &d.FailureReason, &d.LiveUpdatedAt,
+		&pgSyncedInt, &d.PGSyncedAt,
 	)
 	if err != nil {
 		return d, err
 	}
 
 	d.Uploaded = uploadedInt == 1
+	d.PGSynced = pgSyncedInt == 1
 	d.HasPassMarker = passInt == 1
 	d.HasFailMarker = failInt == 1
 	d.HasQCRecord = hasQCInt == 1
@@ -408,6 +418,12 @@ func buildFilterWhere(filter StatsFilter) (string, []any) {
 		conds = append(conds, "(failure_reason <> '' OR live_status = 'error' OR (scan_status <> 'ok' AND scan_status <> ''))")
 	case "offline":
 		conds = append(conds, "1 = 0")
+	}
+	switch strings.TrimSpace(filter.PGSync) {
+	case "synced":
+		conds = append(conds, "pg_synced = 1")
+	case "pending":
+		conds = append(conds, "pg_synced = 0")
 	}
 	if filter.OnlyUncovered {
 		conds = append(conds, "schedule_warning <> ''")

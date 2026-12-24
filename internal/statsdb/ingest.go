@@ -365,6 +365,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			failure_reason = excluded.failure_reason,
 			live_updated_at = excluded.live_updated_at,
 			sync_seq = excluded.sync_seq,
+			pg_synced = 0,
 			last_scan_run_id = excluded.last_scan_run_id,
 			last_seen_at = excluded.last_seen_at
 	`)
@@ -612,6 +613,7 @@ func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 		    failure_reason = '',
 		    live_updated_at = ?,
 		    sync_seq = ?,
+		    pg_synced = 0,
 		    last_seen_at = ?
 		WHERE episode_id = ?
 	`, req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, seq, now, req.EpisodeID)
@@ -712,6 +714,7 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			    failure_reason = '',
 			    live_updated_at = ?,
 			    sync_seq = ?,
+			    pg_synced = 0,
 			    last_seen_at = ?
 			WHERE episode_id = ?
 		`, strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),

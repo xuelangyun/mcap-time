@@ -496,6 +496,17 @@ func (m *Manager) flushLocalChanges(ctx context.Context, pool *pgxpool.Pool, acc
 		if err := m.upsertEpisodeBatch(ctx, pool, bundles, account); err != nil {
 			return syncedAny, err
 		}
+		acks := make([]statsdb.EpisodeSyncAck, 0, len(bundles))
+		for _, b := range bundles {
+			acks = append(acks, statsdb.EpisodeSyncAck{
+				EpisodeID: b.EpisodeID,
+				SyncSeq:   b.SyncSeq,
+			})
+		}
+		// 先按批次回写单条 pg_synced_seq/pg_synced 再推进水位，避免故障中断导致水位前进但行标记遗漏
+		if err := m.store.MarkEpisodesPGSynced(acks); err != nil {
+			return syncedAny, err
+		}
 		epWatermark = bundles[len(bundles)-1].SyncSeq
 		if err := m.store.SetMetaValue(statsdb.MetaKeySyncedEpisodeSeq, strconv.FormatInt(epWatermark, 10)); err != nil {
 			return syncedAny, err

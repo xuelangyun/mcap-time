@@ -65,6 +65,7 @@ export const state = {
     qcStatus: "",
     scanStatus: "",
     uploaded: "",
+    pgSync: "",
     client: "",
     keyword: "",
     onlyUncovered: false
@@ -176,6 +177,8 @@ export const el = {
   cloudLiveOnlineClients: document.getElementById("cloudLiveOnlineClients"),
   statsClientField: document.getElementById("statsClientField"),
   statsClientSelect: document.getElementById("statsClientSelect"),
+  statsPgSyncField: document.getElementById("statsPgSyncField"),
+  statsPgSyncSelect: document.getElementById("statsPgSyncSelect"),
   statsUploadedOfflineOpt: document.getElementById("statsUploadedOfflineOpt"),
   dbPathNote: document.getElementById("dbPathNote"),
   exportExcelBtn: document.getElementById("exportExcelBtn"),

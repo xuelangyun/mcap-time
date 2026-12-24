@@ -219,7 +219,7 @@
           </div>
           <details id="statsMoreFilters" class="stats-more-filters">
             <summary class="stats-more-filters-summary">
-              <span>高级筛选（任务 / 质检 / 数据状态 / 上传）</span>
+              <span>高级筛选（任务 / 质检 / 数据状态 / 上传 / 云端同步）</span>
               <span id="statsMoreFilterBadge" class="tab-count-badge tabular" hidden>0</span>
             </summary>
             <div class="stats-filter-secondary">
@@ -256,6 +256,14 @@
                   <option value="failed">失败异常</option>
                   <option value="offline" id="statsUploadedOfflineOpt" hidden>连接中断/离线</option>
                   <option value="no">未上传</option>
+                </select>
+              </label>
+              <label class="filter-field" id="statsPgSyncField">
+                <span>云端同步</span>
+                <select id="statsPgSyncSelect">
+                  <option value="">全部状态</option>
+                  <option value="synced">云端已同步</option>
+                  <option value="pending">待同步云端</option>
                 </select>
               </label>
               <label class="filter-field" id="statsClientField" hidden>

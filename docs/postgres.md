@@ -12,8 +12,9 @@
 - **登录账号**：`prt_galbot_task`
 - **登录密码**：`prt_galbot_task`
 - **SSL 模式**：`disable`（局域网直连 DSN：`postgres://prt_galbot_task:prt_galbot_task@10.20.100.10:5432/prt_galbot_task?sslmode=disable`）
-- **Go 驱动约束**：固定采用纯 Go 驱动 `github.com/jackc/pgx/v5`（`pgxpool` 连接池），全量兼容 `CGO_ENABLED=0` 跨平台静态编译。
+- **Go 驱动约束**：固定采用纯 Go 驱动 `github.com/jackc/pgx/v5`（`pgxpool` 连接池），全量兼容 `CGO_ENABLED=0` 跨平台静态编译；默认单客户端连接池上限收紧为 `DefaultMaxConns = 2`（`MinConns = 0`），适配多台客户端并发连接同一 PG 实例。
 - **表命名规范**：所有表名统一使用 `mcap_` 前缀，避免 `prt_galbot_task` 库后续接入其他业务系统表时产生命名冲突。
+- **与本地 SQLite 同步标记的职责边界**：`pg_synced` / `pg_synced_seq` / `pg_synced_at` 属于客户端本地 SQLite `episodes` 表的行级同步状态列（详见 [database.md](database.md)）；云端 PostgreSQL 本身即最终汇聚目标库，6 张 `mcap_*` 表结构无需保存这些本地同步标记列。
 
 ---
 
@@ -542,6 +543,7 @@ COMMENT ON COLUMN mcap_upload_records.updated_at IS '该条上传审计记录最
 - **主视频精确时长防退化**：若云端库内已有精确视频 Topic 扫描结果（`mcap_episodes.primary_topic NOT IN ('', 'upload_global') AND mcap_episodes.primary_duration_ns > 0`），而新上报来自仅挂载上传页尚未执行视频 Topic 扫描的客户端（`EXCLUDED.primary_topic IN ('', 'upload_global')`），则保留云端原有的 `primary_topic`、`primary_duration_ns`、`primary_frame_count`、`video_topic_count`、`scan_status`，且不清空 `mcap_episode_video_topics` 明细。
 - **采集人员归属防退化**：若新上报的 `operator_code` 为空或 `未分配`，而云端已有明确归属人员，则保留原 `operator_code` 与 `operator_source`。
 - **已上传完成单向防回退**：一旦任一客户端已确认上传完成（`mcap_episodes.uploaded = 1`），后续其他电脑若扫到未带 `.qc_upload.json` 的旧备份盘（`EXCLUDED.uploaded = 0`），绝不将 `uploaded` 冲回 `0`，并继续保留原 `upload_id`、`upload_prefix`、`upload_completed_at`、`has_upload_receipt = 1` 及 `live_status = 'completed'`。
+- **同账号多机并发处理同一 `episode_id`**：即使多台电脑登录同一个上传账号，`mcap_episodes` 仍严格按全局唯一主键 `episode_id` 合并（保留精确主视频时长与 `uploaded = 1` 单向锁），同时将 `source_client_id`、`source_hostname`、`source_local_ip` 更新为最近上报节点；不同授权批次的上传审计记录在 `mcap_upload_records` 中按 `(source_id, upload_id)` 分别留存。
 - **失败原因记录与修复清空**：不删除任何已入库记录；当客户端原地修复文件重扫通过、重新进入上传传输或上传确认完成时，新上报的 `failure_stage = ''` 且 `failure_reason = ''` 直接覆盖清空云端原有的失败原因。
 
 ### 在途上传心跳与超时离线转换

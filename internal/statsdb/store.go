@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,6 +146,9 @@ CREATE TABLE IF NOT EXISTS episodes (
   failure_reason TEXT NOT NULL DEFAULT '',    -- 统一失败原因（本地记录，原地修复重扫或重传成功后自动清空）
   live_updated_at TEXT NOT NULL DEFAULT '',   -- 实时状态最近更新时间（RFC3339）
   sync_seq INTEGER NOT NULL DEFAULT 1,        -- 本地变更递增序号（用于云端 PostgreSQL 增量同步水位）
+  pg_synced INTEGER NOT NULL DEFAULT 0,       -- 是否已同步至云端 PostgreSQL（0=待同步/1=已同步；本地再次变更时自动重置为 0）
+  pg_synced_seq INTEGER NOT NULL DEFAULT 0,   -- 已同步至云端 PostgreSQL 的本地变更序号（配合 sync_seq 防止并发回写误标）
+  pg_synced_at TEXT NOT NULL DEFAULT '',      -- 最近一次成功同步至云端 PostgreSQL 的时间（RFC3339）
   last_scan_run_id INTEGER NOT NULL DEFAULT 0, -- 最近一次写入/更新的扫描批次 ID（上传入库为 0）
   first_seen_at TEXT NOT NULL,                -- 首次入库时间（RFC3339）
   last_seen_at TEXT NOT NULL                  -- 最近一次更新时间（RFC3339）
@@ -486,6 +490,7 @@ type StatsFilter struct {
 	QCStatus      string // 质检状态（pass/fail/pending）
 	ScanStatus    string // MCAP 数据状态（ok/error）
 	Uploaded      string // 上传与实时状态（all/yes/no/uploading/queued/failed/offline）
+	PGSync        string // 云端 PostgreSQL 同步状态（all/synced/pending，本地统计有效）
 	ClientFilter  string // 按客户端 client_id 或上传账号筛选（云端汇总有效）
 	Keyword       string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username / device_sn / failure_reason）
 	OnlyUncovered bool   // 仅筛选未落入排班时间段的数据
@@ -523,6 +528,8 @@ type OverviewKPI struct {
 	OfflineCount           int     `json:"offlineCount"`           // 当前超过 30 秒无心跳的连接中断条数（云端汇总有效）
 	GlobalSpeedBPS         float64 `json:"globalSpeedBps"`         // 当前全局实时总上传速率（B/s，云端汇总有效）
 	OnlineClientCount      int     `json:"onlineClientCount"`      // 当前在线活跃客户端数量（云端汇总有效）
+	PGSyncedCount          int     `json:"pgSyncedCount"`          // 已同步至云端 PostgreSQL 的记录条数
+	PGPendingCount         int     `json:"pgPendingCount"`         // 尚未同步至云端 PostgreSQL 的记录条数
 }
 
 // DailyOperatorRow 描述按采集人员与日期二维聚合的统计行
@@ -611,6 +618,8 @@ type EpisodeListItem struct {
 	FailureStage         string  `json:"failureStage"`                   // 失败阶段（scan/validate/review_sync/upload）
 	FailureReason        string  `json:"failureReason"`                  // 统一失败原因（修复或重传成功后清空）
 	LiveUpdatedAt        string  `json:"liveUpdatedAt"`                  // 实时状态最近更新时间
+	PGSynced             bool    `json:"pgSynced"`                       // 是否已同步至云端 PostgreSQL（本地行级同步标记，云端视图恒为 true）
+	PGSyncedAt           string  `json:"pgSyncedAt,omitempty"`           // 最近一次同步至云端 PostgreSQL 的时间（RFC3339）
 	SourceClientID       string  `json:"sourceClientId,omitempty"`       // 来源客户端机器 ID（云端汇总返回）
 	SourceHostname       string  `json:"sourceHostname,omitempty"`       // 来源客户端主机名（云端汇总返回）
 	SourceLocalIP        string  `json:"sourceLocalIp,omitempty"`        // 来源客户端局域网 IP（云端汇总返回）
@@ -799,6 +808,9 @@ func ensureCloudSyncColumns(db *sql.DB) error {
 		{name: "failure_reason", ddl: `ALTER TABLE episodes ADD COLUMN failure_reason TEXT NOT NULL DEFAULT ''`},
 		{name: "live_updated_at", ddl: `ALTER TABLE episodes ADD COLUMN live_updated_at TEXT NOT NULL DEFAULT ''`},
 		{name: "sync_seq", ddl: `ALTER TABLE episodes ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 1`},
+		{name: "pg_synced", ddl: `ALTER TABLE episodes ADD COLUMN pg_synced INTEGER NOT NULL DEFAULT 0`},
+		{name: "pg_synced_seq", ddl: `ALTER TABLE episodes ADD COLUMN pg_synced_seq INTEGER NOT NULL DEFAULT 0`},
+		{name: "pg_synced_at", ddl: `ALTER TABLE episodes ADD COLUMN pg_synced_at TEXT NOT NULL DEFAULT ''`},
 	}
 	if err := applyColumnPatches(db, "episodes", episodeCols); err != nil {
 		return err
@@ -814,6 +826,7 @@ func ensureCloudSyncColumns(db *sql.DB) error {
 	indexDDLs := []string{
 		`CREATE INDEX IF NOT EXISTS idx_episodes_live_status ON episodes(live_status)`,
 		`CREATE INDEX IF NOT EXISTS idx_episodes_sync_seq ON episodes(sync_seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_episodes_pg_synced ON episodes(pg_synced)`,
 		`CREATE INDEX IF NOT EXISTS idx_upload_records_sync_seq ON upload_records(sync_seq)`,
 	}
 	for _, stmt := range indexDDLs {
@@ -852,6 +865,49 @@ func ensureCloudSyncColumns(db *sql.DB) error {
 		if _, execErr := tx.Exec(`
 			INSERT INTO schema_meta (key, value, updated_at)
 			VALUES ('pg_sync_seq_initialized', '1', ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, now); execErr != nil {
+			return execErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+	} else if err != nil {
+		return err
+	}
+
+	// 一次性按已有 pg_synced_episode_seq 水位初始化历史记录的 pg_synced/pg_synced_seq，避免升级后误标为待同步
+	var syncedColInit string
+	err = db.QueryRow(`SELECT value FROM schema_meta WHERE key = 'pg_episode_synced_col_initialized'`).Scan(&syncedColInit)
+	if err == sql.ErrNoRows || syncedColInit != "1" {
+		var wmRaw string
+		var wmUpdatedAt string
+		_ = db.QueryRow(`SELECT value, updated_at FROM schema_meta WHERE key = 'pg_synced_episode_seq'`).Scan(&wmRaw, &wmUpdatedAt)
+		wm, _ := strconv.ParseInt(strings.TrimSpace(wmRaw), 10, 64)
+		now := time.Now().Format(time.RFC3339)
+		if strings.TrimSpace(wmUpdatedAt) == "" {
+			wmUpdatedAt = now
+		}
+
+		tx, txErr := db.Begin()
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if wm > 0 {
+			if _, execErr := tx.Exec(`
+				UPDATE episodes
+				SET pg_synced_seq = CASE WHEN sync_seq <= ? AND pg_synced_seq < sync_seq THEN sync_seq ELSE pg_synced_seq END,
+				    pg_synced = CASE WHEN sync_seq <= ? AND sync_seq > 0 THEN 1 ELSE 0 END,
+				    pg_synced_at = CASE WHEN sync_seq <= ? AND sync_seq > 0 AND pg_synced_at = '' THEN ? ELSE pg_synced_at END
+			`, wm, wm, wm, wmUpdatedAt); execErr != nil {
+				return execErr
+			}
+		}
+		if _, execErr := tx.Exec(`
+			INSERT INTO schema_meta (key, value, updated_at)
+			VALUES ('pg_episode_synced_col_initialized', '1', ?)
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
 		`, now); execErr != nil {
 			return execErr

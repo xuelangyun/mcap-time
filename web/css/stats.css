@@ -341,3 +341,26 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.pg-sync-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.36rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.pg-sync-tag.is-pg-synced {
+  color: #0f766e;
+  background: #f0fdfa;
+  border-color: #99f6e4;
+}
+
+.pg-sync-tag.is-pg-pending {
+  color: #92400e;
+  background: #fffbeb;
+  border-color: #fde68a;
+}

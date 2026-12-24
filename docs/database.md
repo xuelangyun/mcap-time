@@ -2,7 +2,7 @@
 
 本文档记录 `mcap-time` 的本地 SQLite 数据库完整设计（当前版本 `CurrentSchemaVersion = "3"`，定义位于 [store.go](../internal/statsdb/store.go)，读写与统计查询分布于 [upload_store.go](../internal/statsdb/upload_store.go)、[cloud_sync_store.go](../internal/statsdb/cloud_sync_store.go)、[ingest.go](../internal/statsdb/ingest.go)、[query.go](../internal/statsdb/query.go)）。
 
-> 云端集中存储与多客户端实时汇总采用 PostgreSQL（6 张 `mcap_*` 表），完整表结构、防退化合并与心跳超时规则见 [PostgreSQL 云端集中数据库架构](postgres.md)；本地 SQLite v3 保持 15 张业务表不变，通过 `ensureCloudSyncColumns` 无损补齐 `episodes` 的实时状态/失败原因/`sync_seq` 列与 `upload_records.sync_seq` 列，并在 `schema_meta` 维护增量同步水位。
+> 云端集中存储与多客户端实时汇总采用 PostgreSQL（6 张 `mcap_*` 表），完整表结构、防退化合并与心跳超时规则见 [PostgreSQL 云端集中数据库架构](postgres.md)；本地 SQLite v3 保持 15 张业务表不变，通过 `ensureCloudSyncColumns` 无损补齐 `episodes` 的实时状态/失败原因/`sync_seq`/行级同步标记（`pg_synced`、`pg_synced_seq`、`pg_synced_at`）与 `upload_records.sync_seq` 列，并在 `schema_meta` 维护增量同步水位。
 
 所有连接均启用 `PRAGMA foreign_keys = ON` 与 `PRAGMA busy_timeout = 5000`，底层驱动固定使用纯 Go 的 `modernc.org/sqlite`（`"sqlite"`），严禁引入任何需要 CGO 的依赖。
 
@@ -16,10 +16,10 @@ Schema v3 在 v2 基础上将原本塞在 `upload_accounts` 里的多条目大 J
 
 | 表名 | 主键 | 核心用途 |
 | --- | --- | --- |
-| `schema_meta` | `key` | 记录当前数据库 Schema 版本号（`schema_version = '3'`）与升级时间 |
+| `schema_meta` | `key` | 记录当前数据库 Schema 版本号（`schema_version = '3'`）、无损迁移初始化标志及云端 PG 增量同步水位（`pg_synced_episode_seq` / `pg_synced_status_log_id` / `pg_synced_upload_record_seq`） |
 | `schedule_rules` | `id` (自增) | 存储界面维护或导入的人员工作时间排班规则（支持具体日期覆盖与跨午夜区间） |
 | `scan_runs` | `id` (自增) | 扫描批次记录，保存剥离盘符后的扫描相对路径、排班来源、增改与缓存命中数及耗时 |
-| `episodes` | `episode_id` | **单条数据主表**（以文件夹名为全局唯一主键）：仅保留高频筛选与汇总列，包括无盘符相对路径、操作时间、归属人员、排班告警、MCAP 特征、`primary_duration_ns`（唯一统计口径）、质检标识、上传回执摘要等；配组合索引 `(operate_date, operator_code)` 与 `(qc_status, uploaded)` |
+| `episodes` | `episode_id` | **单条数据主表**（以文件夹名为全局唯一主键）：仅保留高频筛选与汇总列，包括无盘符相对路径、操作时间、归属人员、排班告警、MCAP 特征、`primary_duration_ns`（唯一统计口径）、质检标识、上传回执摘要、实时状态与失败原因（`live_status`/`failure_stage`/`failure_reason`）、本地变更序号 `sync_seq` 与行级云端已同步标记（`pg_synced`/`pg_synced_seq`/`pg_synced_at`）；配组合索引 `(operate_date, operator_code)`、`(qc_status, uploaded)` 及单列索引 `live_status`、`sync_seq`、`pg_synced` |
 | `episode_metadata` | `episode_id` | **元数据原文附属表**（外键级联删除）：剥离长文本与大 JSON（`fin_files_json`、`qc_record_raw`、`meta_json_raw`、`collection_items_json`、`versions_json`、`upload_receipt_raw`、`task_instruction` 等） |
 | `episode_video_topics` | `(episode_id, topic)` | **多视频 Topic 明细表**（外键级联删除）：保存每条数据内所有视频通道的首尾帧时间、帧数、时长及 `is_primary` 主通道标志 |
 | `episode_status_logs` | `id` (自增) | 状态变更静默审计表：仅当 `qc_status`、`operator_code` 或 `relative_path` 实际发生变更时追加变更前后对照记录 |
@@ -34,7 +34,7 @@ Schema v3 在 v2 基础上将原本塞在 `upload_accounts` 里的多条目大 J
 | `upload_tasks` | `(user_id, source_id)` | **上传任务实时状态表（行级，外键级联删除）**：每条数据一行，显式列存储 `status`、`upload_id`、`prefix`、`progress`、`transferred_bytes`、`total_bytes`、`retry_count`、`manual_retry_only`、`retry_at_unix_ms`、`error_message`、`completed_at` 等，支持单行 `UPSERT` 与按状态索引查询 |
 | `upload_reviews` | `(user_id, source_id)` | **质检记录同步状态表（行级，外键级联删除）**：以 `sync_status`（`pending` / `synced` / `failed`）统一管理待同步队列（按 `seq` 升序 FIFO）、云端已确认 review 缓存与 `400/409/422` 同步失败隔离项 |
 | `upload_sts_credentials` | `user_id` | 当前账号最近获取的 OSS 授权凭据缓存：`episode_id`、`authorized_at`、`upload_id`、`prefix`、`bucket`、`region`、`endpoint`、`access_key_id`、`access_key_secret`、`security_token` |
-| `upload_records` | `id` (自增) + 唯一索引 `(source_id, upload_id)` | 上传任务全量审计与 JSON 表：记录任务元信息、`status`（`authorized`/`uploading`/`completed`/`error`）、`resumed`、`file_count`、`total_bytes`、`duration_seconds`、`elapsed_ms`，以及完整的 `meta_json`、`qc_record_json`、`manifest_json`、`receipt_json` |
+| `upload_records` | `id` (自增) + 唯一索引 `(source_id, upload_id)` | 上传任务全量审计与 JSON 表：记录任务元信息、`status`（`authorized`/`uploading`/`completed`/`error`）、`resumed`、`file_count`、`total_bytes`、`duration_seconds`、`elapsed_ms`、增量同步序号 `sync_seq`（配索引 `idx_upload_records_sync_seq`），以及完整的 `meta_json`、`qc_record_json`、`manifest_json`、`receipt_json` |
 | `upload_metadata_backups` | `id` (自增) | 元数据防损两阶段日志与云端恢复备份表：替代原 `metadata-recovery/` 散落 JSON 文件，按 `directory_hash + backup_kind`（`pending_save`/`before_qc`/`cloud_meta_recovery`/`cloud_quality_recovery`）追踪 `before_*`/`after_*` 文本与审计 JSON |
 
 ---
@@ -95,6 +95,13 @@ erDiagram
         INTEGER primary_duration_ns "主通道时长纳秒（唯一统计口径）"
         TEXT qc_status "质检状态（pass/fail/pending）"
         INTEGER uploaded "是否已上传（0未传/1已传）"
+        TEXT live_status "实时上传与处理状态（idle/queued/uploading/error/completed等）"
+        TEXT failure_stage "失败所属阶段（scan/validate/review_sync/upload）"
+        TEXT failure_reason "统一失败原因（修复或重传成功后自动清空）"
+        INTEGER sync_seq "本地变更递增序号（PG增量同步水位）"
+        INTEGER pg_synced "是否已同步至云端PG（0待同步/1云端已同步）"
+        INTEGER pg_synced_seq "云端PG已确认同步的本地变更序号"
+        TEXT pg_synced_at "最近一次同步至云端PG的时间"
         INTEGER last_scan_run_id "最近一次更新该记录的扫描批次ID"
     }
     %% 单条数据元数据原文附属表
@@ -189,6 +196,7 @@ erDiagram
         TEXT qc_record_json "上传时质检记录 JSON"
         TEXT manifest_json "上传文件清单 JSON"
         TEXT receipt_json "上传完成回执 JSON"
+        INTEGER sync_seq "本地变更递增序号（PG增量同步水位）"
     }
     %% 元数据防损两阶段日志与云端恢复备份表
     upload_metadata_backups {
@@ -233,3 +241,10 @@ erDiagram
 - `episodes` 以全局唯一的文件夹名 `episode_id` 作为主键执行 `ON CONFLICT(episode_id) DO UPDATE`：
   - 同一块硬盘清空重装下一批新数据，或接入不同盘符硬盘继续扫描入库，均自动累加在历史汇总之上，互不覆盖。
   - 若同一批数据在多盘间重扫，`FIN.mcap` 文件名/字节数/mtime 未变时直接命中缓存跳过大文件 I/O，同时更新质检与上传回执状态。
+
+### 4.4 v3 无损补列与行级云端同步标记
+
+- 为保证既有 v3 本地数据库零数据丢失平滑升级，不新增第 16 张表，而是在 `statsdb.Open` 中通过 `ensureCloudSyncColumns` 检查 `PRAGMA table_info` 无损补齐以下列与索引：
+  - `episodes` 新增 `live_status`、`upload_progress`、`transferred_bytes`、`upload_total_bytes`、`upload_speed_bps`、`current_upload_file`、`failure_stage`、`failure_reason`、`live_updated_at`、`sync_seq`、`pg_synced`、`pg_synced_seq`、`pg_synced_at`（配索引 `idx_episodes_live_status`、`idx_episodes_sync_seq`、`idx_episodes_pg_synced`）。
+  - `upload_records` 新增 `sync_seq`（配索引 `idx_upload_records_sync_seq`）。
+- 任意本地变更写入 `episodes` 时均递增 `sync_seq` 并置 `pg_synced = 0`；云端同步器每批 `UPSERT` 提交 PostgreSQL 事务后，先通过 `MarkEpisodesPGSynced` 按本批快照序号逐条回写 `pg_synced_seq`（仅当 `sync_seq <= pg_synced_seq` 时置 `pg_synced = 1` 并写 `pg_synced_at`，防止并发本地修改被旧批次误标），再推进 `schema_meta.pg_synced_episode_seq` 水位。

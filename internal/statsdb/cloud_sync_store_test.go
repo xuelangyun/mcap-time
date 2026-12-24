@@ -416,3 +416,104 @@ func TestWriteCloudExcelReportColumnsAndForbiddenHeaders(t *testing.T) {
 		t.Fatalf("云端扩展列表头异常: %v", rows[0][36:])
 	}
 }
+
+func TestPerEpisodePGSyncFlagRaceProtectionAndFilter(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "pg_sync_flag.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	const ep1 = "20261224_180000_000_ep_synced"
+	const ep2 = "20261224_180500_000_ep_pending"
+	if _, err := store.SaveScanBatch(SaveBatchRequest{
+		ScanRelativePath: "rosbagdata",
+		Episodes: []EpisodeIngestRecord{
+			{
+				EpisodeID:         ep1,
+				RelativePath:      "rosbagdata/data_original/PRT-810/" + ep1,
+				SourceBucket:      "data_original",
+				TaskDir:           "PRT-810",
+				OperateDate:       "2026-12-24",
+				OperatorCode:      "op01",
+				ScanStatus:        "ok",
+				PrimaryDurationNS: 20_000_000_000,
+				QC:                qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPass},
+			},
+			{
+				EpisodeID:         ep2,
+				RelativePath:      "rosbagdata/data_original/PRT-810/" + ep2,
+				SourceBucket:      "data_original",
+				TaskDir:           "PRT-810",
+				OperateDate:       "2026-12-24",
+				OperatorCode:      "op02",
+				ScanStatus:        "ok",
+				PrimaryDurationNS: 15_000_000_000,
+				QC:                qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPending},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveScanBatch 失败: %v", err)
+	}
+
+	bundles, err := store.LoadUnsyncedEpisodes(0, 10)
+	if err != nil || len(bundles) != 2 {
+		t.Fatalf("LoadUnsyncedEpisodes 失败: err=%v len=%d", err, len(bundles))
+	}
+	ep1Seq := bundles[0].SyncSeq
+	ep2Seq := bundles[1].SyncSeq
+
+	// 1. 回写 ep1 为已同步后，筛选 synced/pending 应准确拆分
+	if err := store.MarkEpisodesPGSynced([]EpisodeSyncAck{{EpisodeID: ep1, SyncSeq: ep1Seq}}); err != nil {
+		t.Fatalf("MarkEpisodesPGSynced(ep1) 失败: %v", err)
+	}
+	d1, err := store.GetEpisodeDetail(ep1)
+	if err != nil || !d1.PGSynced || d1.PGSyncedAt == "" {
+		t.Fatalf("ep1 应标记为云端已同步并记录同步时间: err=%v detail=%+v", err, d1)
+	}
+	d2, err := store.GetEpisodeDetail(ep2)
+	if err != nil || d2.PGSynced {
+		t.Fatalf("ep2 尚未回写不应标记为已同步: err=%v detail=%+v", err, d2)
+	}
+
+	syncedList, err := store.QueryEpisodes(EpisodeListFilter{StatsFilter: StatsFilter{PGSync: "synced"}})
+	if err != nil || syncedList.Total != 1 || syncedList.Items[0].EpisodeID != ep1 || !syncedList.Items[0].PGSynced {
+		t.Fatalf("pgSync=synced 筛选结果异常: err=%v resp=%+v", err, syncedList)
+	}
+	pendingList, err := store.QueryEpisodes(EpisodeListFilter{StatsFilter: StatsFilter{PGSync: "pending"}})
+	if err != nil || pendingList.Total != 1 || pendingList.Items[0].EpisodeID != ep2 || pendingList.Items[0].PGSynced {
+		t.Fatalf("pgSync=pending 筛选结果异常: err=%v resp=%+v", err, pendingList)
+	}
+	sum, err := store.QuerySummary(StatsFilter{})
+	if err != nil || sum.KPI.PGSyncedCount != 1 || sum.KPI.PGPendingCount != 1 {
+		t.Fatalf("KPI 同步计数异常: err=%v kpi=%+v", err, sum.KPI)
+	}
+
+	// 2. 防竞态验证：ep2 在旧批次同步期间本地被再次修改（sync_seq 递增），旧序号回写不得将其误标为已同步
+	if err := store.SyncManualReviewState(ManualReviewSyncRequest{
+		EpisodeID: ep2,
+		QCStatus:  qcmeta.QCStatusPass,
+	}); err != nil {
+		t.Fatalf("SyncManualReviewState(ep2) 失败: %v", err)
+	}
+	if err := store.MarkEpisodesPGSynced([]EpisodeSyncAck{{EpisodeID: ep2, SyncSeq: ep2Seq}}); err != nil {
+		t.Fatalf("旧序号 MarkEpisodesPGSynced(ep2) 失败: %v", err)
+	}
+	d2, _ = store.GetEpisodeDetail(ep2)
+	if d2.PGSynced {
+		t.Fatalf("并发本地变更后，旧序号回写不得误标 ep2 为云端已同步: %+v", d2)
+	}
+
+	// 3. 用最新 sync_seq 回写后应准确变为云端已同步
+	latestBundles, err := store.LoadUnsyncedEpisodes(ep2Seq, 10)
+	if err != nil || len(latestBundles) != 1 || latestBundles[0].EpisodeID != ep2 {
+		t.Fatalf("拉取 ep2 最新变更失败: err=%v bundles=%+v", err, latestBundles)
+	}
+	if err := store.MarkEpisodesPGSynced([]EpisodeSyncAck{{EpisodeID: ep2, SyncSeq: latestBundles[0].SyncSeq}}); err != nil {
+		t.Fatalf("最新序号 MarkEpisodesPGSynced(ep2) 失败: %v", err)
+	}
+	d2, _ = store.GetEpisodeDetail(ep2)
+	if !d2.PGSynced {
+		t.Fatalf("最新序号回写后 ep2 应变为云端已同步: %+v", d2)
+	}
+}

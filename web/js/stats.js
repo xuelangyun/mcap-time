@@ -37,6 +37,7 @@ export function createStatsController({
     if (el.dbPathNote) el.dbPathNote.hidden = isCloud;
     if (el.statsCloudLiveStrip) el.statsCloudLiveStrip.hidden = !isCloud;
     if (el.statsClientField) el.statsClientField.hidden = !isCloud;
+    if (el.statsPgSyncField) el.statsPgSyncField.hidden = isCloud;
     if (el.statsUploadedOfflineOpt) {
       el.statsUploadedOfflineOpt.hidden = !isCloud;
       el.statsUploadedOfflineOpt.disabled = !isCloud;
@@ -153,6 +154,7 @@ export function createStatsController({
         qcStatus: "",
         scanStatus: "",
         uploaded: "",
+        pgSync: "",
         client: "",
         keyword: "",
         onlyUncovered: false
@@ -259,6 +261,9 @@ export function createStatsController({
     state.statsFilter.qcStatus = el.statsQcSelect.value;
     state.statsFilter.scanStatus = el.statsScanStatusSelect.value;
     state.statsFilter.uploaded = el.statsUploadedSelect.value;
+    if (el.statsPgSyncSelect) {
+      state.statsFilter.pgSync = el.statsPgSyncSelect.value;
+    }
     if (el.statsClientSelect) {
       state.statsFilter.client = el.statsClientSelect.value;
     }
@@ -274,6 +279,9 @@ export function createStatsController({
     el.statsQcSelect.value = state.statsFilter.qcStatus;
     el.statsScanStatusSelect.value = state.statsFilter.scanStatus;
     el.statsUploadedSelect.value = state.statsFilter.uploaded;
+    if (el.statsPgSyncSelect) {
+      el.statsPgSyncSelect.value = state.statsFilter.pgSync;
+    }
     if (el.statsClientSelect) {
       el.statsClientSelect.value = state.statsFilter.client;
     }
@@ -287,6 +295,8 @@ export function createStatsController({
     const vals = [f.taskCode, f.qcStatus, f.scanStatus, f.uploaded];
     if (state.statsScope === "cloud") {
       vals.push(f.client);
+    } else {
+      vals.push(f.pgSync);
     }
     const count = vals.filter(Boolean).length;
     el.statsMoreFilterBadge.textContent = String(count);
@@ -303,6 +313,7 @@ export function createStatsController({
     if (f.qcStatus) params.set("qcStatus", f.qcStatus);
     if (f.scanStatus) params.set("scanStatus", f.scanStatus);
     if (f.uploaded) params.set("uploaded", f.uploaded);
+    if (state.statsScope !== "cloud" && f.pgSync) params.set("pgSync", f.pgSync);
     if (state.statsScope === "cloud" && f.client) params.set("client", f.client);
     if (f.keyword) params.set("keyword", f.keyword);
     if (state.statsScope !== "cloud" && f.onlyUncovered) params.set("onlyUncovered", "1");
@@ -388,9 +399,7 @@ export function createStatsController({
       renderCloudStatusBadge(data);
       if (data.online) {
         showStatsNotice(`云端同步完成（待同步积压 ${data.pendingSyncCount || 0} 条）。`);
-        if (state.statsScope === "cloud") {
-          await loadStatsDashboard({ silent: true });
-        }
+        await loadStatsDashboard({ silent: true });
       } else {
         showStatsError(data.lastError || "云端数据库暂不可用，数据已保存在本机");
       }
@@ -745,7 +754,7 @@ export function createStatsController({
 
     const columnWidths = isCloud
       ? ["13%", "8%", "11%", "8%", "17%", "10%", "11%", "6%", "5%", "6%", "5%"]
-      : ["14%", "8%", "11%", "10%", "16%", "11%", "11%", "7%", "6%", "6%"];
+      : ["13%", "8%", "11%", "9%", "20%", "10%", "10%", "7%", "6%", "6%"];
     const colgroup = document.createElement("colgroup");
     for (const width of columnWidths) {
       const col = document.createElement("col");
@@ -826,6 +835,21 @@ export function createStatsController({
       const livePill = buildLiveStatusBadge(item);
       if (livePill) {
         qcGroup.appendChild(livePill);
+      }
+      if (!isCloud) {
+        const pgTag = document.createElement("span");
+        if (item.pgSynced) {
+          pgTag.className = "pg-sync-tag is-pg-synced";
+          pgTag.textContent = "云端已同步";
+          pgTag.title = item.pgSyncedAt
+            ? `已同步至云端数据库（${formatUploadCompletedTime(item.pgSyncedAt)}）`
+            : "已同步至云端数据库";
+        } else {
+          pgTag.className = "pg-sync-tag is-pg-pending";
+          pgTag.textContent = "待同步";
+          pgTag.title = "本条记录或最新变更尚未同步至云端数据库";
+        }
+        qcGroup.appendChild(pgTag);
       }
       if (item.failureReason) {
         const errSpan = document.createElement("span");
@@ -945,6 +969,9 @@ export function createStatsController({
     };
 
     el.epDetailBody.appendChild(makeGroup("云端实时状态与来源节点", [
+      ["云端库同步", d.pgSynced
+        ? (d.pgSyncedAt ? `云端已同步 (${formatUploadCompletedTime(d.pgSyncedAt)})` : "云端已同步")
+        : "待同步"],
       ["实时状态", d.liveStatus || (d.uploaded ? "completed" : "idle")],
       ["传输进度 / 字节", `${Math.round(Number(d.uploadProgress || 0) * 100)}% (${formatBytes(d.transferredBytes || 0)} / ${formatBytes(d.uploadTotalBytes || 0)})`],
       ["实时上传速度", formatSpeedMBs(d.uploadSpeedBps)],

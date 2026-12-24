@@ -371,6 +371,7 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 				    failure_reason = ?,
 				    live_updated_at = ?,
 				    sync_seq = ?,
+				    pg_synced = 0,
 				    last_seen_at = ?
 				WHERE episode_id = ?
 			`, newRel, newBucket, qcStatus, hasPass, hasFail, newUploaded, newUploaded,
@@ -564,6 +565,7 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			    failure_reason = ?,
 			    live_updated_at = ?,
 			    sync_seq = ?,
+			    pg_synced = 0,
 			    last_seen_at = ?
 			WHERE episode_id = ?
 		`, newRelPath, newBucket, newQC, qcStatusSource, hasPassMarker, hasFailMarker,
@@ -780,6 +782,7 @@ func (s *Store) UpdateEpisodeLiveUploadState(req LiveUploadStateUpdate) error {
 		    failure_reason = ?,
 		    live_updated_at = ?,
 		    sync_seq = ?,
+		    pg_synced = 0,
 		    last_seen_at = ?
 		WHERE episode_id = ?
 	`, uploaded, uploaded,
@@ -1012,6 +1015,52 @@ func (s *Store) LoadUnsyncedUploadRecords(afterSeq int64, limit int) ([]UploadRe
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// EpisodeSyncAck 描述单条数据成功同步至云端 PostgreSQL 后的本地回写确认项
+type EpisodeSyncAck struct {
+	EpisodeID string // 单条数据文件夹名（主键）
+	SyncSeq   int64  // 本次同步已确认的本地变更序号
+}
+
+// MarkEpisodesPGSynced 按批次逐条回写本地 episodes 的云端已同步标记；
+// 仅当确认序号 >= 当前行 sync_seq 时才置 pg_synced = 1，防止并发本地修改被旧批次误标为已同步。
+func (s *Store) MarkEpisodesPGSynced(acks []EpisodeSyncAck) error {
+	if s == nil || s.db == nil || len(acks) == 0 {
+		return nil
+	}
+	now := time.Now().Format(time.RFC3339)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		UPDATE episodes
+		SET pg_synced_seq = CASE WHEN pg_synced_seq < ? THEN ? ELSE pg_synced_seq END,
+		    pg_synced = CASE
+		        WHEN sync_seq <= (CASE WHEN pg_synced_seq < ? THEN ? ELSE pg_synced_seq END) THEN 1
+		        ELSE 0
+		    END,
+		    pg_synced_at = CASE WHEN pg_synced_seq <= ? THEN ? ELSE pg_synced_at END
+		WHERE episode_id = ?
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, ack := range acks {
+		epID := strings.TrimSpace(ack.EpisodeID)
+		if epID == "" || ack.SyncSeq <= 0 {
+			continue
+		}
+		if _, err := stmt.Exec(ack.SyncSeq, ack.SyncSeq, ack.SyncSeq, ack.SyncSeq, ack.SyncSeq, now, epID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CountPendingSync 统计本地尚未同步至云端 PG 水位的待推总条数（episodes + status_logs + upload_records）

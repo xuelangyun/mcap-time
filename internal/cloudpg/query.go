@@ -88,6 +88,8 @@ func (m *Manager) QuerySummary(ctx context.Context, filter statsdb.StatsFilter) 
 		return resp, err
 	}
 	resp.KPI.InspectedPassRate, resp.KPI.TotalPassRatio = calcCloudRates(resp.KPI.PassCount, resp.KPI.FailCount, resp.KPI.TotalCount)
+	resp.KPI.PGSyncedCount = resp.KPI.TotalCount
+	resp.KPI.PGPendingCount = 0
 
 	// 统计近 45 秒内在线客户端数与节点实测总上传速率（优先取节点实测总速率）
 	var onlineNodes int
@@ -239,6 +241,8 @@ func (m *Manager) QueryEpisodes(ctx context.Context, filter statsdb.EpisodeListF
 		item.Uploaded = uploadedInt == 1
 		item.LastSeenAt = lastSeenAt.In(time.Local).Format(time.RFC3339)
 		item.LiveUpdatedAt = liveUpdatedAt.In(time.Local).Format(time.RFC3339)
+		item.PGSynced = true
+		item.PGSyncedAt = item.LastSeenAt
 		resp.Items = append(resp.Items, item)
 	}
 	return resp, rows.Err()
@@ -332,6 +336,8 @@ func (m *Manager) GetEpisodeDetail(ctx context.Context, episodeID string) (stats
 	d.FirstSeenAt = firstSeenAt.In(time.Local).Format(time.RFC3339)
 	d.LastSeenAt = lastSeenAt.In(time.Local).Format(time.RFC3339)
 	d.LiveUpdatedAt = liveUpdatedAt.In(time.Local).Format(time.RFC3339)
+	d.PGSynced = true
+	d.PGSyncedAt = d.LastSeenAt
 
 	rows, err := pool.Query(qCtx, `
 		SELECT topic, channel_id, schema_name, first_frame_ns, end_frame_ns, duration_ns, frame_count, is_primary

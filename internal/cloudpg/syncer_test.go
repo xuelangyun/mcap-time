@@ -138,6 +138,10 @@ func TestLiveSyncAntiDegradationAndQueries(t *testing.T) {
 	if !stA.Online || stA.PendingSyncCount != 0 {
 		t.Fatalf("客户端 A 同步失败: %+v", stA)
 	}
+	localDetailA, err := storeA.GetEpisodeDetail(testEpID)
+	if err != nil || !localDetailA.PGSynced || localDetailA.PGSyncedAt == "" {
+		t.Fatalf("客户端 A 同步后本地 SQLite 行级 pg_synced 标记未回写: err=%v detail=%+v", err, localDetailA)
+	}
 
 	// 客户端 B：未扫描粗略时长 + 未上传旧副本上报，不应冲掉精确主视频时长、排班人员与 uploaded=1
 	storeB, err := statsdb.Open(filepath.Join(t.TempDir(), "clientB.db"))
