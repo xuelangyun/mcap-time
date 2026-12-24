@@ -27,8 +27,8 @@ const (
 	DefaultConnectTimeout = 4 * time.Second
 	// DefaultQueryTimeout 单次云端 PG 同步或查询语句超时上限
 	DefaultQueryTimeout = 8 * time.Second
-	// DefaultMaxConns 云端 PG 连接池最大连接数
-	DefaultMaxConns = 6
+	// DefaultMaxConns 云端 PG 连接池最大连接数（多客户端共用时收紧至 2 控制总连接数）
+	DefaultMaxConns = 2
 )
 
 // DefaultDSN 返回内置开箱即用的云端 PostgreSQL 连接串
