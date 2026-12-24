@@ -3,6 +3,7 @@ package statsdb
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -221,7 +222,8 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 	summary.ScanRunID = runID
 
 	selectExistingStmt, err := tx.Prepare(`
-		SELECT qc_status, operator_code, relative_path, first_seen_at
+		SELECT qc_status, operator_code, relative_path, first_seen_at,
+		       live_status, upload_progress, failure_stage, failure_reason, uploaded
 		FROM episodes
 		WHERE episode_id = ?
 	`)
@@ -260,6 +262,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			meta_operator_id, source_recording_id, device_sn, robot_id, robot_model, device_kit_id,
 			software_baseline, sop_version, task_list_version, city, state_province, country,
 			upload_status, upload_id, upload_prefix, upload_completed_at,
+			live_status, upload_progress, failure_stage, failure_reason, live_updated_at, sync_seq,
 			last_scan_run_id, first_seen_at, last_seen_at
 		) VALUES (
 			?, ?, ?, ?, ?, ?, ?,
@@ -279,6 +282,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
+			?, ?, ?, ?, ?, ?,
 			?, ?, ?
 		)
 		ON CONFLICT(episode_id) DO UPDATE SET
@@ -355,6 +359,12 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			upload_id = excluded.upload_id,
 			upload_prefix = excluded.upload_prefix,
 			upload_completed_at = excluded.upload_completed_at,
+			live_status = excluded.live_status,
+			upload_progress = excluded.upload_progress,
+			failure_stage = excluded.failure_stage,
+			failure_reason = excluded.failure_reason,
+			live_updated_at = excluded.live_updated_at,
+			sync_seq = excluded.sync_seq,
 			last_scan_run_id = excluded.last_scan_run_id,
 			last_seen_at = excluded.last_seen_at
 	`)
@@ -417,11 +427,57 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 		}
 
 		var oldQC, oldOp, oldRel, oldFirstSeen string
-		err := selectExistingStmt.QueryRow(ep.EpisodeID).Scan(&oldQC, &oldOp, &oldRel, &oldFirstSeen)
+		var oldLiveStatus, oldFailStage, oldFailReason string
+		var oldUploadProgress float64
+		var oldUploaded int
+		err := selectExistingStmt.QueryRow(ep.EpisodeID).Scan(
+			&oldQC, &oldOp, &oldRel, &oldFirstSeen,
+			&oldLiveStatus, &oldUploadProgress, &oldFailStage, &oldFailReason, &oldUploaded,
+		)
 		exists := err == nil
 		if err != nil && err != sql.ErrNoRows {
 			return summary, err
 		}
+
+		// 计算本次扫描后的实时状态与失败原因（支持原地修复重扫后自动清空 scan/validate 异常）
+		newLiveStatus := "idle"
+		newUploadProgress := 0.0
+		newFailStage := ""
+		newFailReason := ""
+		if exists {
+			if strings.TrimSpace(oldLiveStatus) != "" {
+				newLiveStatus = oldLiveStatus
+			}
+			newUploadProgress = oldUploadProgress
+			newFailStage = oldFailStage
+			newFailReason = oldFailReason
+		}
+		if ep.QC.Uploaded {
+			newLiveStatus = "completed"
+			newUploadProgress = 1
+			newFailStage = ""
+			newFailReason = ""
+		} else if ep.ScanStatus != "ok" {
+			newLiveStatus = "error"
+			newFailStage = "scan"
+			newFailReason = strings.TrimSpace(ep.ScanError)
+			if newFailReason == "" {
+				newFailReason = ep.ScanStatus
+			}
+		} else if strings.TrimSpace(ep.QC.MetadataParseError) != "" {
+			newLiveStatus = "error"
+			newFailStage = "validate"
+			newFailReason = strings.TrimSpace(ep.QC.MetadataParseError)
+		} else {
+			if oldFailStage == "scan" || oldFailStage == "validate" {
+				newFailStage = ""
+				newFailReason = ""
+				if newLiveStatus == "error" {
+					newLiveStatus = "idle"
+				}
+			}
+		}
+		seq := s.nextSyncSeq()
 
 		firstSeen := now
 		if exists {
@@ -464,6 +520,7 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 			ep.QC.MetaOperatorID, ep.QC.SourceRecordingID, ep.QC.DeviceSN, ep.QC.RobotID, ep.QC.RobotModel, ep.QC.DeviceKitID,
 			ep.QC.SoftwareBaseline, ep.QC.SOPVersion, ep.QC.TaskListVersion, ep.QC.City, ep.QC.StateProvince, ep.QC.Country,
 			ep.QC.UploadStatus, ep.QC.UploadID, ep.QC.UploadPrefix, ep.QC.UploadCompletedAt,
+			newLiveStatus, newUploadProgress, newFailStage, newFailReason, now, seq,
 			runID, firstSeen, now,
 		); err != nil {
 			return summary, err
@@ -507,6 +564,9 @@ func (s *Store) SaveScanBatch(req SaveBatchRequest) (IngestSummary, error) {
 	if err := tx.Commit(); err != nil {
 		return summary, err
 	}
+	if len(req.Episodes) > 0 {
+		s.notifySyncDirty()
+	}
 	return summary, nil
 }
 
@@ -535,6 +595,7 @@ func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	seq := s.nextSyncSeq()
 	res, err := tx.Exec(`
 		UPDATE episodes
 		SET has_upload_receipt = 1,
@@ -543,9 +604,17 @@ func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 		    upload_id = ?,
 		    upload_prefix = ?,
 		    upload_completed_at = ?,
+		    live_status = 'completed',
+		    upload_progress = 1,
+		    upload_speed_bps = 0,
+		    current_upload_file = '',
+		    failure_stage = '',
+		    failure_reason = '',
+		    live_updated_at = ?,
+		    sync_seq = ?,
 		    last_seen_at = ?
 		WHERE episode_id = ?
-	`, req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, req.EpisodeID)
+	`, req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, seq, now, req.EpisodeID)
 	if err != nil {
 		return err
 	}
@@ -565,7 +634,13 @@ func (s *Store) MarkEpisodeUploaded(req UploadReceiptUpdate) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if n > 0 {
+		s.notifySyncDirty()
+	}
+	return nil
 }
 
 // UploadedEpisodeIngestRequest 描述「本次实际上传完成」直接计入人员时长统计的具名参数
@@ -613,6 +688,7 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 	}
 	exists := err == nil
 
+	seq := s.nextSyncSeq()
 	if exists {
 		if _, err := tx.Exec(`
 			UPDATE episodes
@@ -628,10 +704,18 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			    upload_id = ?,
 			    upload_prefix = ?,
 			    upload_completed_at = ?,
+			    live_status = 'completed',
+			    upload_progress = 1,
+			    upload_speed_bps = 0,
+			    current_upload_file = '',
+			    failure_stage = '',
+			    failure_reason = '',
+			    live_updated_at = ?,
+			    sync_seq = ?,
 			    last_seen_at = ?
 			WHERE episode_id = ?
 		`, strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),
-			req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, req.EpisodeID); err != nil {
+			req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, seq, now, req.EpisodeID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`
@@ -652,7 +736,11 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			req.UploadFinalFile, req.UploadFinalSize, req.UploadRecordSHA256, req.UploadReceiptRaw, now); err != nil {
 			return err
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.notifySyncDirty()
+		return nil
 	}
 
 	// 新条目（此前未通过目录扫描入库）：零额外磁盘 I/O，直接以 FIN.mcap 全局时长与目录后缀/meta 入库
@@ -712,6 +800,7 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			meta_operator_id, source_recording_id, device_sn, robot_id, robot_model, device_kit_id,
 			software_baseline, sop_version, task_list_version, city, state_province, country,
 			upload_status, upload_id, upload_prefix, upload_completed_at,
+			live_status, upload_progress, upload_speed_bps, current_upload_file, failure_stage, failure_reason, live_updated_at, sync_seq,
 			last_scan_run_id, first_seen_at, last_seen_at
 		) VALUES (
 			?, ?, ?, ?, ?, ?, ?,
@@ -731,6 +820,7 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?, ?, ?,
 			?, ?, ?, ?,
+			'completed', 1, 0, '', '', '', ?, ?,
 			0, ?, ?
 		)
 	`, req.EpisodeID, req.RelativePath, bucket, req.TaskDir, taskCode, taskInfo.SiteCode, taskInfo.OperatorSuffix,
@@ -749,6 +839,7 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 		parsedMeta.OperatorID, parsedMeta.SourceRecordingID, parsedMeta.DeviceSN, parsedMeta.RobotID, parsedMeta.RobotModel, parsedMeta.DeviceKitID,
 		parsedMeta.SoftwareBaseline, parsedMeta.SOPVersion, parsedMeta.TaskListVersion, parsedMeta.City, parsedMeta.StateProvince, parsedMeta.Country,
 		req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt,
+		now, seq,
 		now, now,
 	); err != nil {
 		return err
@@ -769,7 +860,60 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifySyncDirty()
+	return nil
+}
+
+// ManualReviewEpisodeIngestRequest 描述「手动质检（合格/不合格/撤销）」实时同步至人员时长统计表的具名参数
+type ManualReviewEpisodeIngestRequest struct {
+	EpisodeID        string // 单条数据文件夹名（唯一主键）
+	RelativePath     string // 不含盘符的正斜杠相对路径（不合格时为 fail_data 路径）
+	SourceBucket     string // 数据来源桶（data_original/fail_data/upload）
+	TaskDir          string // 任务目录名（如 PRT-584_site_006_op11）
+	PrimaryFinFile   string // 主 FIN.mcap 文件名
+	FinFileSize      int64  // 主 FIN.mcap 大小（字节）
+	FinMtimeNS       int64  // 主 FIN.mcap 修改时间（Unix 纳秒）
+	GlobalStartNS    uint64 // FIN.mcap 起始时间戳（纳秒）
+	GlobalEndNS      uint64 // FIN.mcap 结束时间戳（纳秒）
+	GlobalDurationNS uint64 // FIN.mcap 全局时长（纳秒）
+	QCStatus         string // 质检状态（pass/fail/pending）
+	QCStatusSource   string // 质检状态来源（为空时按状态自动填充）
+	MetaJSONRaw      string // meta.json 原文
+	QCRecordRaw      string // qc_record.json 原文
+	FinFilesJSON     string // FIN.mcap 文件名数组 JSON
+}
+
+// UpsertManualReviewEpisode 将手动质检结果（pass / fail / pending）实时同步至 episodes 统计表；
+// 已存在记录保留原主视频时长与排班人员，仅刷新质检状态、路径桶与元数据，并记录 episode_status_logs 审计日志；
+// 尚未扫描入库的记录在标为 pass 或 fail 时直接按 FIN.mcap 全局时长入库，标为 pending 时不新增空记录。
+func (s *Store) UpsertManualReviewEpisode(req ManualReviewEpisodeIngestRequest) error {
+	if s == nil || s.db == nil || strings.TrimSpace(req.EpisodeID) == "" {
+		return nil
+	}
+	qcStatus := strings.ToLower(strings.TrimSpace(req.QCStatus))
+	if qcStatus != qcmeta.QCStatusPass && qcStatus != qcmeta.QCStatusFail && qcStatus != qcmeta.QCStatusPending {
+		return fmt.Errorf("无效的手动质检状态: %s", req.QCStatus)
+	}
+	return s.SyncManualReviewState(ManualReviewSyncRequest{
+		EpisodeID:        req.EpisodeID,
+		RelativePath:     req.RelativePath,
+		SourceBucket:     req.SourceBucket,
+		TaskDir:          req.TaskDir,
+		PrimaryFinFile:   req.PrimaryFinFile,
+		FinFileSize:      req.FinFileSize,
+		FinMtimeNS:       req.FinMtimeNS,
+		GlobalStartNS:    req.GlobalStartNS,
+		GlobalEndNS:      req.GlobalEndNS,
+		GlobalDurationNS: req.GlobalDurationNS,
+		QCStatus:         qcStatus,
+		QCStatusSource:   req.QCStatusSource,
+		MetaJSONRaw:      req.MetaJSONRaw,
+		QCRecordRaw:      req.QCRecordRaw,
+		FinFilesJSON:     req.FinFilesJSON,
+	})
 }
 
 type uploadedMetaSummary struct {

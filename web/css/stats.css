@@ -193,3 +193,151 @@
   background: var(--surface);
   border-top: 1px solid var(--border);
 }
+
+/* 云端子 Tab 与实时传输状态概览 */
+.stats-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.35rem;
+}
+
+.stats-scope-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.stats-subtab-btn {
+  appearance: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 0.28rem 0.7rem;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+}
+
+.stats-subtab-btn:hover {
+  color: var(--text);
+  background: var(--surface-subtle);
+}
+
+.stats-subtab-btn[aria-selected="true"] {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stats-subtab-btn {
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+  }
+}
+
+.stats-cloud-sync-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.stats-cloud-live-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 0.5rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.75rem;
+  contain: layout style;
+}
+
+.cloud-live-metric {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.22rem 0.45rem;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+
+.cloud-live-metric-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.cloud-live-metric-btn:hover,
+.cloud-live-metric-btn.is-active {
+  border-color: #d9534f;
+  background: #fff2f0;
+}
+
+.cloud-live-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.cloud-live-value {
+  font-size: 0.92rem;
+  color: var(--text);
+}
+
+.cloud-live-value.is-warn {
+  color: #b45309;
+}
+
+.cloud-live-value.is-err {
+  color: #b91c1c;
+}
+
+.episodes-table.is-cloud-mode {
+  min-width: 1520px;
+}
+
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.live-pill.is-live-uploading {
+  color: #1d4ed8;
+  background: #dbeafe;
+}
+
+.live-pill.is-live-queued {
+  color: #475569;
+  background: #e2e8f0;
+}
+
+.live-pill.is-live-offline {
+  color: #9a3412;
+  background: #ffedd5;
+}
+
+.live-pill.is-live-error {
+  color: #b91c1c;
+  background: #fee2e2;
+}
+
+.failure-reason-inline {
+  font-size: 0.72rem;
+  color: #b91c1c;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

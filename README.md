@@ -8,6 +8,7 @@ MCAP 文件视频时长统计、人员工时分析与合规数据上传工具（
 | [质检排班与人员统计](docs/stats.md) | 质检状态优先级、`人员.txt`/库内排班归属、唯一统计口径、实际上传直计入库与 4-Sheet `.xlsx` 导出 |
 | [独立数据上传引擎](docs/upload.md) | MCAP Inspector `1.2.19` 云端协议、多目录挂载去重、OSS 内网自动探测回退、错误分级与指数退避重试、纯 Go 自适应分片断点续传与全流程时序图 |
 | [SQLite v3 数据库](docs/database.md) | Schema v3 全量 15 张业务表（含 8 张 `upload_*` 表与行级 `upload_tasks`/`upload_reviews`）、与 exe 持久化对照表、ER 图、旧库自动 `.bak` 重建与无盘符累加 |
+| [PostgreSQL 云端集中库](docs/postgres.md) | 云端集中统计与实时状态监控 6 张 `mcap_*` 表完整 DDL 与中文注释、多客户端防退化合并及 30s 无心跳离线判定规则 |
 | [离线开发与数据基准](docs/data-fixtures.md) | 脱敏实测数据集规模（304 条 / 584 GiB）、JSON/YAML 样例与无实盘数据时的单测构造指南 |
 
 ## 功能划分与读写边界

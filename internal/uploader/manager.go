@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mcap-time/internal/schedule"
 	"mcap-time/internal/statsdb"
 )
 
@@ -31,6 +32,8 @@ type ManagerOptions struct {
 	UseOSSPathStyle         bool                                          // 测试用：启用 OSS PathStyle
 	OnUploaded              func(episodeID string, receipt UploadReceipt)             // 单条上传状态确认回调（更新已入库状态）
 	OnActualUploadCompleted func(info ActualUploadCompletedInfo)                      // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
+	OnManualReviewed        func(info ManualReviewedInfo)                             // 手动质检（合格/不合格/撤销）完成时回调（实时同步人员统计表）
+	SyncLibraryToStats      bool                                                      // 挂载/刷新上传目录时是否同步将条目批量落库到 episodes（生产入口 main.go 开启）
 	EjectDiskFunc           func(ctx context.Context, rootPath string) (string, error) // 测试用：覆盖操作系统级磁盘卸载行为
 }
 
@@ -239,6 +242,10 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		OnTaskChange: func(id string) {
 			m.summaryEpoch.Add(1)
 			m.sse.NotifyTaskPatch(id)
+			m.syncTaskStateToStore(id)
+		},
+		OnReviewSyncChange: func(sourceID, syncErr string) {
+			m.syncReviewErrorToStore(sourceID, syncErr)
 		},
 		OnVersionFollow: func(oldVer, newVer string) {
 			m.settingsMu.Lock()
@@ -307,6 +314,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 				return
 			}
 			elapsed := time.Since(start)
+			m.syncLibraryToStatsStore(snap)
 			m.appendLog(fmt.Sprintf("已恢复 %d 个挂载目录（%d 条数据，耗时 %s）", len(snap.Directories), len(snap.Episodes), formatElapsed(elapsed)))
 			m.sse.Notify()
 			if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn && hasReadyDirectories(snap) {
@@ -887,6 +895,7 @@ func (m *Manager) OpenRoot(ctx context.Context, rootPath string) (LiveStateSnaps
 		m.batchDoneBytes = 0
 	}
 	m.mu.Unlock()
+	m.syncLibraryToStatsStore(snap)
 	m.appendLog(fmt.Sprintf("已打开上传目录：%s（共 %d 条，耗时 %s，已就绪待手动上传）", snap.Root, len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
@@ -915,6 +924,7 @@ func (m *Manager) AddRoot(ctx context.Context, rootPath string) (LiveStateSnapsh
 		return LiveStateSnapshot{}, err
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	m.syncLibraryToStatsStore(snap)
 	elapsed := formatElapsed(time.Since(started))
 	if added {
 		m.appendLog(fmt.Sprintf("已添加上传目录：%s（当前共挂载 %d 个目录，汇总 %d 条数据，耗时 %s）", rootPath, len(snap.Directories), len(snap.Episodes), elapsed))
@@ -1329,6 +1339,7 @@ func (m *Manager) RefreshLibrary(ctx context.Context) (LiveStateSnapshot, error)
 	if err != nil {
 		return LiveStateSnapshot{}, err
 	}
+	m.syncLibraryToStatsStore(snap)
 	m.appendLog(fmt.Sprintf("已刷新 %d 个上传目录：共 %d 条数据（耗时 %s）", len(snap.Directories), len(snap.Episodes), formatElapsed(time.Since(started))))
 	m.sse.Notify()
 	if cSnap := m.cloud.Snapshot(); !cSnap.Locked && cSnap.LoggedIn {
@@ -2928,6 +2939,7 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 
 	reviewSynced := false
+	reviewSyncErr := ""
 	if canWriteFullMeta && m.cloud.AssertAllowed() == nil {
 		sub := buildReviewSubmission(updatedRow, savedBundle, status)
 		syncErr := m.cloud.RecordReview(ctx, sub)
@@ -2935,6 +2947,7 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 			syncErr = m.cloud.AssertReviewSynced(updatedRow.ID)
 		}
 		if syncErr != nil {
+			reviewSyncErr = syncErr.Error()
 			warnMsg := fmt.Sprintf("本机质检已保存，云端记录待重试：%v", syncErr)
 			if warning != "" {
 				warning = warning + "；" + warnMsg
@@ -2963,6 +2976,8 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 			m.wake()
 		}
 	}
+	m.syncManualReviewToStore(updatedRow, status, savedBundle, timingPtr, reviewSyncErr, reviewSynced)
+	m.notifyManualReviewed(updatedRow, status, savedBundle, timingPtr)
 	m.appendLog(fmt.Sprintf("手动质检：%s -> %s", id, label))
 	m.sse.NotifyEpisodePatch(id)
 	if len(taskIDs) > 0 {
@@ -3020,6 +3035,8 @@ func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, ca
 		return true
 	})
 	var warning string
+	undoSyncErr := ""
+	undoSyncCleared := true
 	if m.cloud.AssertAllowed() == nil {
 		sub := ReviewSubmission{
 			EpisodeID: updatedRow.UUID,
@@ -3027,6 +3044,8 @@ func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, ca
 			Status:    "pending",
 		}
 		if syncErr := m.cloud.RecordReview(ctx, sub); syncErr != nil {
+			undoSyncErr = syncErr.Error()
+			undoSyncCleared = false
 			warning = fmt.Sprintf("本机已重置为待质检，云端同步待重试：%v", syncErr)
 		}
 	}
@@ -3041,6 +3060,8 @@ func (m *Manager) UndoManualReviewWithOptions(ctx context.Context, id string, ca
 	} else {
 		m.appendLog(fmt.Sprintf("重置手动质检：%s -> 待质检", normID))
 	}
+	m.syncManualReviewToStore(updatedRow, "pending", EpisodeMetadataBundle{}, nil, undoSyncErr, undoSyncCleared)
+	m.notifyManualReviewed(updatedRow, "pending", EpisodeMetadataBundle{}, nil)
 	m.sse.NotifyEpisodePatch(normID)
 	patch, _ := m.capturePatchForSSE([]string{normID}, taskIDs)
 	return ManualReviewResult{
@@ -4387,6 +4408,381 @@ func (m *Manager) notifyActualUploadCompleted(
 		FinFiles:         finFiles,
 		Receipt:          rec,
 	})
+}
+
+// notifyManualReviewed 在手动质检（pass / fail / pending）落盘成功后触发统计同步回调
+func (m *Manager) notifyManualReviewed(
+	row EpisodeRow,
+	status string,
+	metaBundle EpisodeMetadataBundle,
+	timing *RecordingTiming,
+) {
+	if m.opts.OnManualReviewed == nil || strings.TrimSpace(row.UUID) == "" {
+		return
+	}
+	mcapName := row.FileName
+	if mcapName == "" && row.File != "" {
+		mcapName = filepath.Base(row.File)
+	}
+	var finFiles []string
+	if mcapName != "" {
+		finFiles = []string{mcapName}
+	}
+	metaRaw := strings.TrimSpace(string(metaBundle.Meta))
+	if metaRaw == "" && row.Directory != "" {
+		if raw, err := os.ReadFile(filepath.Join(row.Directory, metaJSONFile)); err == nil {
+			metaRaw = strings.TrimSpace(string(raw))
+		}
+	}
+	qcRaw := ""
+	if metaBundle.Inspection != nil {
+		qcRaw = strings.TrimSpace(string(metaBundle.Inspection.Raw))
+	}
+	if qcRaw == "" && row.Directory != "" {
+		if raw, err := os.ReadFile(filepath.Join(row.Directory, qcRecordFile)); err == nil {
+			qcRaw = strings.TrimSpace(string(raw))
+		}
+	}
+
+	var startNS, endNS uint64
+	durSec := row.DurationSeconds
+	if timing == nil && row.StartTimeUnix == "" && row.DurationSeconds <= 0 {
+		if t, terr := m.library.TimingForRow(row); terr == nil && t.DurationSeconds > 0 {
+			tc := t
+			timing = &tc
+		}
+	}
+	if timing != nil {
+		startNS = parseDecimalUnixNS(timing.StartTimeNs, timing.StartTimeUnix)
+		endNS = parseDecimalUnixNS(timing.EndTimeNs, timing.EndTimeUnix)
+		if durSec <= 0 && timing.DurationSeconds > 0 {
+			durSec = timing.DurationSeconds
+		}
+	}
+	if metaBundle.Timing != nil {
+		if startNS == 0 {
+			startNS = parseDecimalUnixNS(metaBundle.Timing.StartTimeNs, metaBundle.Timing.StartTimeUnix)
+		}
+		if endNS == 0 {
+			endNS = parseDecimalUnixNS(metaBundle.Timing.EndTimeNs, metaBundle.Timing.EndTimeUnix)
+		}
+		if durSec <= 0 && metaBundle.Timing.DurationSeconds > 0 {
+			durSec = metaBundle.Timing.DurationSeconds
+		}
+	}
+	if startNS == 0 {
+		startNS = parseDecimalUnixNS("", row.StartTimeUnix)
+	}
+	if endNS == 0 {
+		endNS = parseDecimalUnixNS("", row.EndTimeUnix)
+	}
+	var durNS uint64
+	if endNS > startNS && startNS > 0 {
+		durNS = endNS - startNS
+	} else if durSec > 0 {
+		durNS = uint64(durSec * 1e9)
+	}
+	finMtimeNS := int64(row.MtimeMs * 1e6)
+
+	m.opts.OnManualReviewed(ManualReviewedInfo{
+		EpisodeID:        row.UUID,
+		SourceID:         strings.ReplaceAll(row.ID, "\\", "/"),
+		Directory:        row.Directory,
+		TaskDir:          row.Task,
+		QCStatus:         status,
+		PrimaryFinFile:   mcapName,
+		FinFileSize:      row.Size,
+		FinMtimeNS:       finMtimeNS,
+		GlobalStartNS:    startNS,
+		GlobalEndNS:      endNS,
+		GlobalDurationNS: durNS,
+		MetaJSONRaw:      metaRaw,
+		QCRecordRaw:      qcRaw,
+		FinFiles:         finFiles,
+	})
+}
+
+// inferEpisodeBucket 根据相对路径推断数据所属目录桶
+func inferEpisodeBucket(relPath string) string {
+	if strings.Contains(relPath, "/fail_data/") || strings.HasPrefix(relPath, "fail_data/") {
+		return "fail_data"
+	}
+	if strings.Contains(relPath, "/data_original/") || strings.HasPrefix(relPath, "data_original/") {
+		return "data_original"
+	}
+	return "upload"
+}
+
+// extractRowTiming 从 EpisodeRow / Timing / Metadata 中提取统一的采集起止纳秒与总时长
+func (m *Manager) extractRowTiming(row EpisodeRow, metaBundle EpisodeMetadataBundle, timing *RecordingTiming) (uint64, uint64, uint64) {
+	var startNS, endNS uint64
+	durSec := row.DurationSeconds
+	if timing != nil {
+		startNS = parseDecimalUnixNS(timing.StartTimeNs, timing.StartTimeUnix)
+		endNS = parseDecimalUnixNS(timing.EndTimeNs, timing.EndTimeUnix)
+		if durSec <= 0 && timing.DurationSeconds > 0 {
+			durSec = timing.DurationSeconds
+		}
+	}
+	if metaBundle.Timing != nil {
+		if startNS == 0 {
+			startNS = parseDecimalUnixNS(metaBundle.Timing.StartTimeNs, metaBundle.Timing.StartTimeUnix)
+		}
+		if endNS == 0 {
+			endNS = parseDecimalUnixNS(metaBundle.Timing.EndTimeNs, metaBundle.Timing.EndTimeUnix)
+		}
+		if durSec <= 0 && metaBundle.Timing.DurationSeconds > 0 {
+			durSec = metaBundle.Timing.DurationSeconds
+		}
+	}
+	if startNS == 0 {
+		startNS = parseDecimalUnixNS("", row.StartTimeUnix)
+	}
+	if endNS == 0 {
+		endNS = parseDecimalUnixNS("", row.EndTimeUnix)
+	}
+	var durNS uint64
+	if endNS > startNS && startNS > 0 {
+		durNS = endNS - startNS
+	} else if durSec > 0 {
+		durNS = uint64(durSec * 1e9)
+	}
+	return startNS, endNS, durNS
+}
+
+// syncLibraryToStatsStore 将上传页挂载或刷新后的目录快照批量同步到本地 SQLite（零额外磁盘 I/O）
+func (m *Manager) syncLibraryToStatsStore(snap LibrarySnapshot) {
+	if m.store == nil || !m.opts.SyncLibraryToStats || len(snap.Episodes) == 0 {
+		return
+	}
+	items := make([]statsdb.UploadLibrarySyncItem, 0, len(snap.Episodes))
+	for _, row := range snap.Episodes {
+		if strings.TrimSpace(row.UUID) == "" {
+			continue
+		}
+		relPath := schedule.StripDriveToRelativePath(row.Directory)
+		startNS, endNS, durNS := m.extractRowTiming(row, EpisodeMetadataBundle{}, nil)
+		mcapName := row.FileName
+		if mcapName == "" && row.File != "" {
+			mcapName = filepath.Base(row.File)
+		}
+		items = append(items, statsdb.UploadLibrarySyncItem{
+			EpisodeID:        row.UUID,
+			RelativePath:     relPath,
+			SourceBucket:     inferEpisodeBucket(relPath),
+			TaskDir:          row.Task,
+			PrimaryFinFile:   mcapName,
+			FinFileSize:      row.Size,
+			FinMtimeNS:       int64(row.MtimeMs * 1e6),
+			GlobalStartNS:    startNS,
+			GlobalEndNS:      endNS,
+			GlobalDurationNS: durNS,
+			QCStatus:         row.Status,
+			Uploaded:         row.Uploaded,
+			ValidationError:  row.Error,
+		})
+	}
+	if len(items) == 0 {
+		return
+	}
+	_ = m.store.SyncUploadLibraryBatch(items)
+}
+
+// syncManualReviewToStore 将手动质检状态与 review_sync 错误实时写入本地 SQLite
+func (m *Manager) syncManualReviewToStore(
+	row EpisodeRow,
+	status string,
+	metaBundle EpisodeMetadataBundle,
+	timing *RecordingTiming,
+	reviewSyncErr string,
+	clearReviewSyncFail bool,
+) {
+	if m.store == nil || strings.TrimSpace(row.UUID) == "" {
+		return
+	}
+	mcapName := row.FileName
+	if mcapName == "" && row.File != "" {
+		mcapName = filepath.Base(row.File)
+	}
+	finFilesJSON := "[]"
+	if mcapName != "" {
+		if b, err := json.Marshal([]string{mcapName}); err == nil {
+			finFilesJSON = string(b)
+		}
+	}
+	metaRaw := strings.TrimSpace(string(metaBundle.Meta))
+	if metaRaw == "" && row.Directory != "" {
+		if raw, err := os.ReadFile(filepath.Join(row.Directory, metaJSONFile)); err == nil {
+			metaRaw = strings.TrimSpace(string(raw))
+		}
+	}
+	qcRaw := ""
+	if metaBundle.Inspection != nil {
+		qcRaw = strings.TrimSpace(string(metaBundle.Inspection.Raw))
+	}
+	if qcRaw == "" && row.Directory != "" {
+		if raw, err := os.ReadFile(filepath.Join(row.Directory, qcRecordFile)); err == nil {
+			qcRaw = strings.TrimSpace(string(raw))
+		}
+	}
+	startNS, endNS, durNS := m.extractRowTiming(row, metaBundle, timing)
+	relPath := schedule.StripDriveToRelativePath(row.Directory)
+	_ = m.store.SyncManualReviewState(statsdb.ManualReviewSyncRequest{
+		EpisodeID:           row.UUID,
+		RelativePath:        relPath,
+		SourceBucket:        inferEpisodeBucket(relPath),
+		TaskDir:             row.Task,
+		PrimaryFinFile:      mcapName,
+		FinFileSize:         row.Size,
+		FinMtimeNS:          int64(row.MtimeMs * 1e6),
+		GlobalStartNS:       startNS,
+		GlobalEndNS:         endNS,
+		GlobalDurationNS:    durNS,
+		QCStatus:            status,
+		ReviewSyncError:     reviewSyncErr,
+		ClearReviewSyncFail: clearReviewSyncFail,
+		MetaJSONRaw:         metaRaw,
+		QCRecordRaw:         qcRaw,
+		FinFilesJSON:        finFilesJSON,
+	})
+}
+
+// syncReviewErrorToStore 在云端质检记录后台同步成功或失败时更新本地 SQLite 的 review_sync 错误状态
+func (m *Manager) syncReviewErrorToStore(sourceID, syncErr string) {
+	if m.store == nil || m.library == nil || strings.TrimSpace(sourceID) == "" {
+		return
+	}
+	row, err := m.library.Locate(sourceID)
+	if err != nil || strings.TrimSpace(row.UUID) == "" {
+		return
+	}
+	_ = m.store.SyncManualReviewState(statsdb.ManualReviewSyncRequest{
+		EpisodeID:           row.UUID,
+		ReviewSyncError:     syncErr,
+		ClearReviewSyncFail: syncErr == "",
+	})
+}
+
+// syncTaskStateToStore 在上传任务持久状态跃迁时实时写入本地 SQLite，并触发云端 PG 增量同步
+func (m *Manager) syncTaskStateToStore(id string) {
+	if m.store == nil || !m.opts.SyncLibraryToStats || m.cloud == nil || m.library == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	row, rowErr := m.library.Locate(id)
+	st, ok := m.cloud.GetUploadState(id)
+	epID := ""
+	if rowErr == nil && strings.TrimSpace(row.UUID) != "" {
+		epID = row.UUID
+	} else if ok && strings.TrimSpace(st.UUID) != "" {
+		epID = st.UUID
+	} else if idx := strings.LastIndex(id, "/"); idx >= 0 && idx+1 < len(id) {
+		epID = id[idx+1:]
+	} else {
+		epID = id
+	}
+
+	upd := statsdb.LiveUploadStateUpdate{
+		EpisodeID: epID,
+	}
+	if rowErr == nil {
+		relPath := schedule.StripDriveToRelativePath(row.Directory)
+		upd.RelativePath = relPath
+		upd.SourceBucket = inferEpisodeBucket(relPath)
+		upd.TaskDir = row.Task
+		upd.PrimaryFinFile = row.FileName
+		upd.FinFileSize = row.Size
+		upd.FinMtimeNS = int64(row.MtimeMs * 1e6)
+		upd.GlobalStartNS, upd.GlobalEndNS, upd.GlobalDurationNS = m.extractRowTiming(row, EpisodeMetadataBundle{}, nil)
+		upd.QCStatus = row.Status
+	}
+	if !ok {
+		upd.LiveStatus = "idle"
+	} else {
+		upd.LiveStatus = st.Status
+		upd.UploadProgress = st.Progress
+		upd.TransferredBytes = st.TransferredBytes
+		upd.UploadTotalBytes = st.TotalBytes
+		upd.UploadSpeedBPS = st.SpeedBytesPerSecond
+		upd.CurrentUploadFile = st.CurrentFile
+		upd.ErrorMessage = st.Error
+		upd.UploadID = st.UploadID
+		upd.UploadPrefix = st.Prefix
+		upd.UploadCompletedAt = st.CompletedAt
+	}
+	_ = m.store.UpdateEpisodeLiveUploadState(upd)
+}
+
+// CaptureLiveTransferReport 采集当前客户端登录账号、实测全局速率与在途数据包实时进度（供云端 PG 每 3 秒批量刷新）
+func (m *Manager) CaptureLiveTransferReport() LiveTransferReport {
+	var report LiveTransferReport
+	if m == nil {
+		return report
+	}
+	if m.cloud != nil {
+		if sess, ok := m.cloud.CurrentSessionCopy(); ok {
+			report.Account = CloudAccountBrief{
+				UserID:       sess.User.ID,
+				Username:     sess.User.Username,
+				Supplier:     sess.User.Supplier,
+				SupplierAbbr: sess.User.SupplierAbbr,
+			}
+		}
+	}
+	if m.meter != nil {
+		report.TotalSpeedBPS = m.meter.SpeedWindow(5.0)
+	}
+
+	m.mu.Lock()
+	report.QueuedUploads = len(m.queue)
+	activeIDs := make([]string, 0, len(m.active)+len(m.finalizing))
+	for id := range m.active {
+		activeIDs = append(activeIDs, id)
+	}
+	for id := range m.finalizing {
+		if _, dup := m.active[id]; !dup {
+			activeIDs = append(activeIDs, id)
+		}
+	}
+	m.mu.Unlock()
+
+	report.ActiveUploads = len(activeIDs)
+	if len(activeIDs) == 0 || m.cloud == nil {
+		return report
+	}
+	report.Items = make([]LiveTransferItem, 0, len(activeIDs))
+	for _, id := range activeIDs {
+		st, ok := m.cloud.GetUploadState(id)
+		if !ok {
+			continue
+		}
+		epID := st.UUID
+		if m.library != nil {
+			if row, err := m.library.Locate(id); err == nil && row.UUID != "" {
+				epID = row.UUID
+			}
+		}
+		if epID == "" {
+			if idx := strings.LastIndex(id, "/"); idx >= 0 && idx+1 < len(id) {
+				epID = id[idx+1:]
+			} else {
+				epID = id
+			}
+		}
+		status := st.Status
+		if status == "" {
+			status = "uploading"
+		}
+		report.Items = append(report.Items, LiveTransferItem{
+			EpisodeID:           epID,
+			Status:              status,
+			Progress:            st.Progress,
+			TransferredBytes:    st.TransferredBytes,
+			TotalBytes:          st.TotalBytes,
+			SpeedBytesPerSecond: st.SpeedBytesPerSecond,
+			CurrentFile:         st.CurrentFile,
+		})
+	}
+	return report
 }
 
 func (m *Manager) completeLocalReceipt(row EpisodeRow, uploadID, prefix, completedAt string) (*UploadReceipt, error) {

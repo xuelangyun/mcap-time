@@ -36,17 +36,60 @@ type operatorChartSpan struct {
 	endRow   int
 }
 
-// WriteStatsExcel 按筛选条件生成包含人员汇总、每日统计、单独柱状图 Sheet 与数据明细的 Excel (.xlsx) 文件
-func (s *Store) WriteStatsExcel(w io.Writer, filter StatsFilter) error {
-	summary, err := s.QuerySummary(filter)
-	if err != nil {
-		return err
-	}
-	dailyRows, err := s.QueryDailyOperatorSummary(filter)
-	if err != nil {
-		return err
-	}
+// ExcelEpisodeRow 描述写入「数据明细」Sheet 的单条数据行（供本地与云端统一复用）
+type ExcelEpisodeRow struct {
+	EpisodeID            string  // 数据唯一 ID
+	TaskDir              string  // 任务目录
+	TaskCode             string  // 标准任务号
+	TaskName             string  // 任务名称
+	SiteCode             string  // 站点号
+	OperateTime          string  // 操作时间
+	OperateDate          string  // 操作日期
+	OperatorCode         string  // 采集人员
+	MatchedScheduleRule  string  // 命中排班规则
+	ScheduleWarning      string  // 排班提醒
+	DirOperatorSuffix    string  // 目录后缀人员
+	QCStatus             string  // 质检状态
+	QCStatusSource       string  // 质检状态来源
+	Uploaded             bool    // 是否已上传
+	PrimaryTopic         string  // 主视频 Topic
+	PrimaryDurationNS    int64   // 主视频时长（纳秒）
+	PrimaryFrameCount    int64   // 主视频帧数
+	GlobalDurationNS     int64   // MCAP 全局时长（纳秒）
+	QCDurationSeconds    float64 // qc_record 采集时长（秒）
+	ScanStatus           string  // 扫描状态
+	ScanError            string  // 扫描异常
+	PrimaryFinFile       string  // 主 FIN 文件
+	FinFileSize          int64   // FIN 大小（字节）
+	InspectorUsername    string  // 质检员
+	InspectorSupplier    string  // 质检供应商
+	InspectionStartedAt  string  // 质检开始时间
+	InspectionEndedAt    string  // 质检结束时间
+	UploadID             string  // UploadID
+	UploadPrefix         string  // OSS 前缀
+	UploadCompletedAt    string  // 上传完成时间
+	DeviceSN             string  // 设备 SN
+	RobotID              string  // 机器人 ID
+	SceneName            string  // 场景名称
+	FirstSeenAt          string  // 首次入库时间
+	LastSeenAt           string  // 最近更新时间
+	LiveStatus           string  // 实时上传状态（云端导出扩展列）
+	UploadProgress       float64 // 上传进度（0..1，云端导出扩展列）
+	UploadSpeedBPS       float64 // 实时上传速度 B/s（云端导出扩展列）
+	FailureReason        string  // 失败原因（云端导出扩展列）
+	SourceClientDisplay  string  // 来源客户端展示文本（云端导出扩展列）
+}
 
+// ExcelReportData 描述生成 4-Sheet Excel 报表所需的完整聚合与明细数据
+type ExcelReportData struct {
+	Operators           []OperatorSummaryRow // 按人员汇总行
+	DailyRows           []DailyOperatorRow   // 按人员与日期二维汇总行
+	Episodes            []ExcelEpisodeRow    // 单条数据明细行
+	IncludeCloudColumns bool                 // 是否在明细表第 37 列及之后追加云端实时状态与来源客户端列
+}
+
+// WriteExcelReport 将聚合汇总与明细数据写入包含 4 个 Sheet 的 Excel (.xlsx) 文件
+func WriteExcelReport(w io.Writer, data ExcelReportData) error {
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()
 
@@ -64,22 +107,44 @@ func (s *Store) WriteStatsExcel(w io.Writer, filter StatsFilter) error {
 		return err
 	}
 
-	if err := writeOperatorsSheet(f, styles, summary.Operators); err != nil {
+	if err := writeOperatorsSheet(f, styles, data.Operators); err != nil {
 		return err
 	}
-	spans, err := writeDailySheet(f, styles, dailyRows)
+	spans, err := writeDailySheet(f, styles, data.DailyRows)
 	if err != nil {
 		return err
 	}
-	if err := writeChartsSheet(f, len(dailyRows), spans); err != nil {
+	if err := writeChartsSheet(f, len(data.DailyRows), spans); err != nil {
 		return err
 	}
-	if err := s.writeEpisodesSheet(f, styles, filter); err != nil {
+	if err := writeEpisodesSheetRows(f, styles, data.Episodes, data.IncludeCloudColumns); err != nil {
 		return err
 	}
 
 	f.SetActiveSheet(0)
 	return f.Write(w)
+}
+
+// WriteStatsExcel 按筛选条件生成包含人员汇总、每日统计、单独柱状图 Sheet 与数据明细的 Excel (.xlsx) 文件
+func (s *Store) WriteStatsExcel(w io.Writer, filter StatsFilter) error {
+	summary, err := s.QuerySummary(filter)
+	if err != nil {
+		return err
+	}
+	dailyRows, err := s.QueryDailyOperatorSummary(filter)
+	if err != nil {
+		return err
+	}
+	episodes, err := s.queryExcelEpisodeRows(filter)
+	if err != nil {
+		return err
+	}
+	return WriteExcelReport(w, ExcelReportData{
+		Operators:           summary.Operators,
+		DailyRows:           dailyRows,
+		Episodes:            episodes,
+		IncludeCloudColumns: false,
+	})
 }
 
 func createExcelStyles(f *excelize.File) (excelStyles, error) {
@@ -380,26 +445,7 @@ func addDurationBarChart(f *excelize.File, anchorCell string, categoriesRef stri
 	return f.AddChart(sheetCharts, anchorCell, chart)
 }
 
-func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter StatsFilter) error {
-	// 数据明细不导出相对路径、来源桶、时间来源及归属来源列
-	headers := []string{
-		"数据唯一ID", "任务目录", "标准任务号", "任务名称", "站点号",
-		"操作时间", "操作日期",
-		"采集人员", "命中排班规则", "排班提醒", "目录后缀人员",
-		"质检状态", "质检状态来源", "是否已上传",
-		"主视频Topic", "主视频时长", "主视频时长(秒)", "主视频帧数",
-		"MCAP全局时长(秒)", "qc_record采集时长(秒)",
-		"扫描状态", "扫描异常", "主FIN文件", "FIN大小(字节)",
-		"质检员", "质检供应商",
-		"质检开始时间", "质检结束时间",
-		"UploadID", "OSS前缀", "上传完成时间",
-		"设备SN", "机器人ID", "场景名称",
-		"首次入库时间", "最近更新时间",
-	}
-	if err := writeHeaderRow(f, sheetEpisodes, st.header, headers); err != nil {
-		return err
-	}
-
+func (s *Store) queryExcelEpisodeRows(filter StatsFilter) ([]ExcelEpisodeRow, error) {
 	whereClause, args := buildFilterWhere(filter)
 	rows, err := s.db.Query(`
 		SELECT
@@ -418,98 +464,78 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		FROM episodes
 	`+whereClause+` ORDER BY operate_unix_ns DESC, episode_id DESC`, args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 
-	rowIdx := 2
+	out := make([]ExcelEpisodeRow, 0, 64)
 	for rows.Next() {
-		var (
-			episodeID, taskDir, taskCode, taskName, siteCode         string
-			operateTime, operateDate                                 string
-			operatorCode, matchedRule, schedWarn                      string
-			dirSuffix, qcStatus, qcStatusSource                      string
-			uploadedInt                                              int
-			primaryTopic, scanStatus, scanError, primaryFin          string
-			primaryDurNS, primaryFrames, globalDurNS, finSize        int64
-			qcDurSec                                                 float64
-			inspectorUser, inspectorSupplier, insStart, insEnd       string
-			uploadID, uploadPrefix, uploadCompletedAt                string
-			deviceSN, robotID, sceneName, firstSeen, lastSeen        string
-		)
+		var r ExcelEpisodeRow
+		var uploadedInt int
 		if err := rows.Scan(
-			&episodeID, &taskDir, &taskCode, &taskName, &siteCode,
-			&operateTime, &operateDate,
-			&operatorCode, &matchedRule, &schedWarn, &dirSuffix,
-			&qcStatus, &qcStatusSource, &uploadedInt,
-			&primaryTopic, &primaryDurNS, &primaryFrames,
-			&globalDurNS, &qcDurSec,
-			&scanStatus, &scanError, &primaryFin, &finSize,
-			&inspectorUser, &inspectorSupplier,
-			&insStart, &insEnd,
-			&uploadID, &uploadPrefix, &uploadCompletedAt,
-			&deviceSN, &robotID, &sceneName,			&firstSeen, &lastSeen,
+			&r.EpisodeID, &r.TaskDir, &r.TaskCode, &r.TaskName, &r.SiteCode,
+			&r.OperateTime, &r.OperateDate,
+			&r.OperatorCode, &r.MatchedScheduleRule, &r.ScheduleWarning, &r.DirOperatorSuffix,
+			&r.QCStatus, &r.QCStatusSource, &uploadedInt,
+			&r.PrimaryTopic, &r.PrimaryDurationNS, &r.PrimaryFrameCount,
+			&r.GlobalDurationNS, &r.QCDurationSeconds,
+			&r.ScanStatus, &r.ScanError, &r.PrimaryFinFile, &r.FinFileSize,
+			&r.InspectorUsername, &r.InspectorSupplier,
+			&r.InspectionStartedAt, &r.InspectionEndedAt,
+			&r.UploadID, &r.UploadPrefix, &r.UploadCompletedAt,
+			&r.DeviceSN, &r.RobotID, &r.SceneName,
+			&r.FirstSeenAt, &r.LastSeenAt,
 		); err != nil {
-			return err
+			return nil, err
 		}
-
-		uploadedLabel := "未上传"
-		if uploadedInt == 1 {
-			uploadedLabel = "已上传"
-		}
-
-		_ = f.SetCellValue(sheetEpisodes, cellRef(1, rowIdx), episodeID)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(2, rowIdx), taskDir)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(3, rowIdx), taskCode)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(4, rowIdx), taskName)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(5, rowIdx), siteCode)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(6, rowIdx), operateTime, st.datetime, st.text)
-		setExcelDateCell(f, sheetEpisodes, cellRef(7, rowIdx), operateDate, st.date, st.text)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(8, rowIdx), operatorCode)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(9, rowIdx), matchedRule)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(10, rowIdx), schedWarn)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(11, rowIdx), dirSuffix)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(12, rowIdx), qcStatus)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(13, rowIdx), qcStatusSource)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(14, rowIdx), uploadedLabel)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(15, rowIdx), primaryTopic)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(16, rowIdx), nsToExcelDuration(primaryDurNS))
-		_ = f.SetCellValue(sheetEpisodes, cellRef(17, rowIdx), float64(primaryDurNS)/1e9)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(18, rowIdx), primaryFrames)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(19, rowIdx), float64(globalDurNS)/1e9)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(20, rowIdx), qcDurSec)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(21, rowIdx), scanStatus)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(22, rowIdx), scanError)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(23, rowIdx), primaryFin)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(24, rowIdx), finSize)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(25, rowIdx), inspectorUser)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(26, rowIdx), inspectorSupplier)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(27, rowIdx), insStart, st.datetime, st.text)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(28, rowIdx), insEnd, st.datetime, st.text)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(29, rowIdx), uploadID)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(30, rowIdx), uploadPrefix)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(31, rowIdx), uploadCompletedAt, st.datetime, st.text)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(32, rowIdx), deviceSN)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(33, rowIdx), robotID)
-		_ = f.SetCellValue(sheetEpisodes, cellRef(34, rowIdx), sceneName)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(35, rowIdx), firstSeen, st.datetime, st.text)
-		setExcelDateTimeCell(f, sheetEpisodes, cellRef(36, rowIdx), lastSeen, st.datetime, st.text)
-
-		if schedWarn != "" {
-			_ = f.SetCellStyle(sheetEpisodes, cellRef(10, rowIdx), cellRef(10, rowIdx), st.warn)
-		}
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(16, rowIdx), cellRef(16, rowIdx), st.duration)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(17, rowIdx), cellRef(17, rowIdx), st.seconds)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(18, rowIdx), cellRef(18, rowIdx), st.integer)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(19, rowIdx), cellRef(20, rowIdx), st.seconds)
-		_ = f.SetCellStyle(sheetEpisodes, cellRef(24, rowIdx), cellRef(24, rowIdx), st.integer)
-
-		rowIdx++
+		r.Uploaded = uploadedInt == 1
+		out = append(out, r)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
+	return out, rows.Err()
+}
 
+func formatLiveStatusExcelLabel(status string, uploaded bool) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed":
+		return "已上传"
+	case "uploading":
+		return "正在上传"
+	case "preparing":
+		return "准备中"
+	case "verifying":
+		return "校验确认中"
+	case "queued":
+		return "排队中"
+	case "paused":
+		return "已暂停"
+	case "error":
+		return "失败异常"
+	case "offline":
+		return "连接中断"
+	default:
+		if uploaded {
+			return "已上传"
+		}
+		return "未上传"
+	}
+}
+
+func writeEpisodesSheetRows(f *excelize.File, st excelStyles, episodes []ExcelEpisodeRow, includeCloudColumns bool) error {
+	// 数据明细前 36 列保持固定坐标，且严禁导出相对路径、来源桶、时间来源及归属来源列
+	headers := []string{
+		"数据唯一ID", "任务目录", "标准任务号", "任务名称", "站点号",
+		"操作时间", "操作日期",
+		"采集人员", "命中排班规则", "排班提醒", "目录后缀人员",
+		"质检状态", "质检状态来源", "是否已上传",
+		"主视频Topic", "主视频时长", "主视频时长(秒)", "主视频帧数",
+		"MCAP全局时长(秒)", "qc_record采集时长(秒)",
+		"扫描状态", "扫描异常", "主FIN文件", "FIN大小(字节)",
+		"质检员", "质检供应商",
+		"质检开始时间", "质检结束时间",
+		"UploadID", "OSS前缀", "上传完成时间",
+		"设备SN", "机器人ID", "场景名称",
+		"首次入库时间", "最近更新时间",
+	}
 	widths := []float64{
 		36, 22, 12, 18, 10,
 		20, 13,
@@ -524,6 +550,90 @@ func (s *Store) writeEpisodesSheet(f *excelize.File, st excelStyles, filter Stat
 		18, 14, 16,
 		20, 20,
 	}
+	if includeCloudColumns {
+		headers = append(headers,
+			"实时上传状态", "上传进度", "实时上传速度(MB/s)", "失败原因", "来源客户端",
+		)
+		widths = append(widths, 14, 12, 18, 36, 30)
+	}
+	if err := writeHeaderRow(f, sheetEpisodes, st.header, headers); err != nil {
+		return err
+	}
+
+	rowIdx := 2
+	for _, r := range episodes {
+		uploadedLabel := "未上传"
+		if r.Uploaded {
+			uploadedLabel = "已上传"
+		}
+
+		_ = f.SetCellValue(sheetEpisodes, cellRef(1, rowIdx), r.EpisodeID)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(2, rowIdx), r.TaskDir)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(3, rowIdx), r.TaskCode)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(4, rowIdx), r.TaskName)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(5, rowIdx), r.SiteCode)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(6, rowIdx), r.OperateTime, st.datetime, st.text)
+		setExcelDateCell(f, sheetEpisodes, cellRef(7, rowIdx), r.OperateDate, st.date, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(8, rowIdx), r.OperatorCode)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(9, rowIdx), r.MatchedScheduleRule)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(10, rowIdx), r.ScheduleWarning)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(11, rowIdx), r.DirOperatorSuffix)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(12, rowIdx), r.QCStatus)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(13, rowIdx), r.QCStatusSource)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(14, rowIdx), uploadedLabel)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(15, rowIdx), r.PrimaryTopic)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(16, rowIdx), nsToExcelDuration(r.PrimaryDurationNS))
+		_ = f.SetCellValue(sheetEpisodes, cellRef(17, rowIdx), float64(r.PrimaryDurationNS)/1e9)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(18, rowIdx), r.PrimaryFrameCount)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(19, rowIdx), float64(r.GlobalDurationNS)/1e9)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(20, rowIdx), r.QCDurationSeconds)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(21, rowIdx), r.ScanStatus)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(22, rowIdx), r.ScanError)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(23, rowIdx), r.PrimaryFinFile)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(24, rowIdx), r.FinFileSize)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(25, rowIdx), r.InspectorUsername)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(26, rowIdx), r.InspectorSupplier)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(27, rowIdx), r.InspectionStartedAt, st.datetime, st.text)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(28, rowIdx), r.InspectionEndedAt, st.datetime, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(29, rowIdx), r.UploadID)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(30, rowIdx), r.UploadPrefix)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(31, rowIdx), r.UploadCompletedAt, st.datetime, st.text)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(32, rowIdx), r.DeviceSN)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(33, rowIdx), r.RobotID)
+		_ = f.SetCellValue(sheetEpisodes, cellRef(34, rowIdx), r.SceneName)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(35, rowIdx), r.FirstSeenAt, st.datetime, st.text)
+		setExcelDateTimeCell(f, sheetEpisodes, cellRef(36, rowIdx), r.LastSeenAt, st.datetime, st.text)
+
+		if r.ScheduleWarning != "" {
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(10, rowIdx), cellRef(10, rowIdx), st.warn)
+		}
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(16, rowIdx), cellRef(16, rowIdx), st.duration)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(17, rowIdx), cellRef(17, rowIdx), st.seconds)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(18, rowIdx), cellRef(18, rowIdx), st.integer)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(19, rowIdx), cellRef(20, rowIdx), st.seconds)
+		_ = f.SetCellStyle(sheetEpisodes, cellRef(24, rowIdx), cellRef(24, rowIdx), st.integer)
+
+		if includeCloudColumns {
+			_ = f.SetCellValue(sheetEpisodes, cellRef(37, rowIdx), formatLiveStatusExcelLabel(r.LiveStatus, r.Uploaded))
+			_ = f.SetCellValue(sheetEpisodes, cellRef(38, rowIdx), r.UploadProgress)
+			_ = f.SetCellValue(sheetEpisodes, cellRef(39, rowIdx), r.UploadSpeedBPS/(1024*1024))
+			_ = f.SetCellValue(sheetEpisodes, cellRef(40, rowIdx), r.FailureReason)
+			_ = f.SetCellValue(sheetEpisodes, cellRef(41, rowIdx), r.SourceClientDisplay)
+
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(37, rowIdx), cellRef(37, rowIdx), st.text)
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(38, rowIdx), cellRef(38, rowIdx), st.percent)
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(39, rowIdx), cellRef(39, rowIdx), st.seconds)
+			if strings.TrimSpace(r.FailureReason) != "" {
+				_ = f.SetCellStyle(sheetEpisodes, cellRef(40, rowIdx), cellRef(40, rowIdx), st.warn)
+			} else {
+				_ = f.SetCellStyle(sheetEpisodes, cellRef(40, rowIdx), cellRef(40, rowIdx), st.text)
+			}
+			_ = f.SetCellStyle(sheetEpisodes, cellRef(41, rowIdx), cellRef(41, rowIdx), st.text)
+		}
+
+		rowIdx++
+	}
+
 	applyColumnWidths(f, sheetEpisodes, widths)
 	return freezeTopRow(f, sheetEpisodes)
 }

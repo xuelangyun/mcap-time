@@ -93,9 +93,10 @@ type CloudClientOptions struct {
 	AppVersion        string                      // 客户端版本号（默认 1.2.19）
 	AutoFollowVersion bool                        // 是否在策略要求更高版本时自动跟随云端版本号
 	HTTPClient        *http.Client                // 可选自定义 HTTP 客户端（供测试注入）
-	OnChange          func()                      // 云端/租约/登录等结构状态发生变化时触发通知
-	OnTaskChange      func(id string)             // 单条上传任务持久状态跃迁时触发增量通知（为空则回退 OnChange）
-	OnVersionFollow   func(oldVer, newVer string) // 自动跟随云端版本后回调（用于持久化与记录日志）
+	OnChange           func()                             // 云端/租约/登录等结构状态发生变化时触发通知
+	OnTaskChange       func(id string)                    // 单条上传任务持久状态跃迁时触发增量通知（为空则回退 OnChange）
+	OnReviewSyncChange func(sourceID string, err string)  // 质检记录云端同步成功（err=""）或 400/409/422 失败时通知
+	OnVersionFollow    func(oldVer, newVer string)        // 自动跟随云端版本后回调（用于持久化与记录日志）
 }
 
 // CloudClient 封装 MCAP Inspector 云端认证、租约刷新、质检同步与上传授权接口
@@ -107,9 +108,10 @@ type CloudClient struct {
 	appVersion        string
 	autoFollowVersion bool
 	httpClient        *http.Client
-	onChange          func()
-	onTaskChange      func(id string)
-	onVersionFollow   func(oldVer, newVer string)
+	onChange           func()
+	onTaskChange       func(id string)
+	onReviewSyncChange func(sourceID string, err string)
+	onVersionFollow    func(oldVer, newVer string)
 	tasksVersion      uint64
 	device            *DeviceCredential
 	local             CloudLocalState
@@ -202,9 +204,10 @@ func NewCloudClient(opts CloudClientOptions) (*CloudClient, error) {
 		appVersion:        ver,
 		autoFollowVersion: opts.AutoFollowVersion,
 		httpClient:        httpCli,
-		onChange:          opts.OnChange,
-		onTaskChange:      opts.OnTaskChange,
-		onVersionFollow:   opts.OnVersionFollow,
+		onChange:           opts.OnChange,
+		onTaskChange:       opts.OnTaskChange,
+		onReviewSyncChange: opts.OnReviewSyncChange,
+		onVersionFollow:    opts.OnVersionFollow,
 		tasksVersion:      1,
 		configSeq:         1,
 		locked:            true,
@@ -760,6 +763,12 @@ func (c *CloudClient) emitTaskChange(id string) {
 	c.emitChange()
 }
 
+func (c *CloudClient) emitReviewSyncChange(sourceID, syncErr string) {
+	if c.onReviewSyncChange != nil {
+		c.onReviewSyncChange(sourceID, syncErr)
+	}
+}
+
 // TasksVersion 返回上传任务集合结构版本号（仅在登录、注册、退出等整体切换账号状态时递增）
 func (c *CloudClient) TasksVersion() uint64 {
 	c.mu.Lock()
@@ -1017,6 +1026,7 @@ func (c *CloudClient) SaveReviewCache(sourceID string, rec CloudReviewRecord) {
 	c.updateSyncWarningLocked()
 	c.mu.Unlock()
 	_ = c.persistReviewSynced(normID, rec)
+	c.emitReviewSyncChange(normID, "")
 }
 
 // UploadStateSnapshots 返回所有本地记录的上传任务状态副本
@@ -1167,6 +1177,7 @@ func (c *CloudClient) FlushReviews(ctx context.Context) error {
 					c.updateSyncWarningLocked()
 					c.mu.Unlock()
 					_ = c.persistReviewFailed(key, fail)
+					c.emitReviewSyncChange(key, fail.Error)
 					continue
 				}
 				c.mu.Unlock()
@@ -1184,6 +1195,7 @@ func (c *CloudClient) FlushReviews(ctx context.Context) error {
 		c.updateSyncWarningLocked()
 		c.mu.Unlock()
 		_ = c.persistReviewSynced(key, resp.Review)
+		c.emitReviewSyncChange(key, "")
 		if resp.Statistics != nil {
 			_ = c.persistAccountMeta()
 		}

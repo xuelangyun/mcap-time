@@ -1,0 +1,111 @@
+package cloudpg
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	// DefaultPGHost 默认云端 PostgreSQL 主机地址
+	DefaultPGHost = "10.20.100.10"
+	// DefaultPGPort 默认云端 PostgreSQL 端口
+	DefaultPGPort = 5432
+	// DefaultPGDatabase 默认云端 PostgreSQL 数据库名
+	DefaultPGDatabase = "prt_galbot_task"
+	// DefaultPGUser 默认云端 PostgreSQL 登录账号
+	DefaultPGUser = "prt_galbot_task"
+	// DefaultPGPassword 默认云端 PostgreSQL 登录密码
+	DefaultPGPassword = "prt_galbot_task"
+
+	// DefaultConnectTimeout 建立云端 PG 连接的超时上限（断网时快速失败）
+	DefaultConnectTimeout = 4 * time.Second
+	// DefaultQueryTimeout 单次云端 PG 同步或查询语句超时上限
+	DefaultQueryTimeout = 8 * time.Second
+	// DefaultMaxConns 云端 PG 连接池最大连接数
+	DefaultMaxConns = 6
+)
+
+// DefaultDSN 返回内置开箱即用的云端 PostgreSQL 连接串
+func DefaultDSN() string {
+	return fmt.Sprintf(
+		"postgres://%s:%s@%s:%d/%s?sslmode=disable",
+		url.QueryEscape(DefaultPGUser),
+		url.QueryEscape(DefaultPGPassword),
+		DefaultPGHost,
+		DefaultPGPort,
+		DefaultPGDatabase,
+	)
+}
+
+// ResolveDSN 按优先级解析 PostgreSQL 连接串：CLI 参数 > 环境变量 MCAP_PG_DSN > 内置默认配置
+func ResolveDSN(cliFlag string) string {
+	if trimmed := strings.TrimSpace(cliFlag); trimmed != "" {
+		return trimmed
+	}
+	if env := strings.TrimSpace(os.Getenv("MCAP_PG_DSN")); env != "" {
+		return env
+	}
+	return DefaultDSN()
+}
+
+// DatabaseLabel 提取脱敏后的云端库地址标签（不含账号密码），用于状态接口与前端展示
+func DatabaseLabel(dsn string) string {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		return fmt.Sprintf("%s:%d/%s", DefaultPGHost, DefaultPGPort, DefaultPGDatabase)
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		dbName := strings.TrimPrefix(u.Path, "/")
+		if dbName != "" {
+			return u.Host + "/" + dbName
+		}
+		return u.Host
+	}
+	if cfg, err := pgxpool.ParseConfig(trimmed); err == nil && cfg != nil && cfg.ConnConfig != nil {
+		return fmt.Sprintf("%s:%d/%s", cfg.ConnConfig.Host, cfg.ConnConfig.Port, cfg.ConnConfig.Database)
+	}
+	return fmt.Sprintf("%s:%d/%s", DefaultPGHost, DefaultPGPort, DefaultPGDatabase)
+}
+
+// TargetDialAddr 从 DSN 中提取用于局域网路由出口探测的 host:port 地址
+func TargetDialAddr(dsn string) string {
+	if cfg, err := pgxpool.ParseConfig(strings.TrimSpace(dsn)); err == nil && cfg != nil && cfg.ConnConfig != nil && cfg.ConnConfig.Host != "" {
+		port := cfg.ConnConfig.Port
+		if port == 0 {
+			port = DefaultPGPort
+		}
+		return fmt.Sprintf("%s:%d", cfg.ConnConfig.Host, port)
+	}
+	return fmt.Sprintf("%s:%d", DefaultPGHost, DefaultPGPort)
+}
+
+// NewPool 创建带超时控制与最大连接数限制的纯 Go pgxpool 连接池
+func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(strings.TrimSpace(dsn))
+	if err != nil {
+		return nil, fmt.Errorf("解析 PostgreSQL 连接串失败: %w", err)
+	}
+	cfg.MaxConns = DefaultMaxConns
+	cfg.MinConns = 0
+	cfg.MaxConnIdleTime = 3 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+	cfg.ConnConfig.ConnectTimeout = DefaultConnectTimeout
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("创建 PostgreSQL 连接池失败: %w", err)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, DefaultConnectTimeout)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("连接 PostgreSQL 失败: %w", err)
+	}
+	return pool, nil
+}

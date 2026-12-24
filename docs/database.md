@@ -1,6 +1,8 @@
 # SQLite Schema v3 数据库架构与生命周期
 
-本文档记录 `mcap-time` 的本地 SQLite 数据库完整设计（当前版本 `CurrentSchemaVersion = "3"`，定义位于 [store.go](../internal/statsdb/store.go)，读写与统计查询分布于 [upload_store.go](../internal/statsdb/upload_store.go)、[ingest.go](../internal/statsdb/ingest.go)、[query.go](../internal/statsdb/query.go)）。
+本文档记录 `mcap-time` 的本地 SQLite 数据库完整设计（当前版本 `CurrentSchemaVersion = "3"`，定义位于 [store.go](../internal/statsdb/store.go)，读写与统计查询分布于 [upload_store.go](../internal/statsdb/upload_store.go)、[cloud_sync_store.go](../internal/statsdb/cloud_sync_store.go)、[ingest.go](../internal/statsdb/ingest.go)、[query.go](../internal/statsdb/query.go)）。
+
+> 云端集中存储与多客户端实时汇总采用 PostgreSQL（6 张 `mcap_*` 表），完整表结构、防退化合并与心跳超时规则见 [PostgreSQL 云端集中数据库架构](postgres.md)；本地 SQLite v3 保持 15 张业务表不变，通过 `ensureCloudSyncColumns` 无损补齐 `episodes` 的实时状态/失败原因/`sync_seq` 列与 `upload_records.sync_seq` 列，并在 `schema_meta` 维护增量同步水位。
 
 所有连接均启用 `PRAGMA foreign_keys = ON` 与 `PRAGMA busy_timeout = 5000`，底层驱动固定使用纯 Go 的 `modernc.org/sqlite`（`"sqlite"`），严禁引入任何需要 CGO 的依赖。
 

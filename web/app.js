@@ -869,17 +869,20 @@ async function switchTab(tab) {
   if (tab === "stats") {
     try {
       const stats = await ensureStatsController();
-      await stats.loadDashboard();
+      stats.onTabActivated();
     } catch (err) {
       el.statsErrorBanner.textContent = err.message || "加载统计模块失败";
       el.statsErrorBanner.hidden = false;
     }
-  } else if (tab === "upload") {
-    try {
-      await ensureUploadController();
-    } catch (err) {
-      el.uploadErrorBanner.textContent = err.message || "加载上传模块失败";
-      el.uploadErrorBanner.hidden = false;
+  } else {
+    statsController?.onTabDeactivated?.();
+    if (tab === "upload") {
+      try {
+        await ensureUploadController();
+      } catch (err) {
+        el.uploadErrorBanner.textContent = err.message || "加载上传模块失败";
+        el.uploadErrorBanner.hidden = false;
+      }
     }
   }
 }

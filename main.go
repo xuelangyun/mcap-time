@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"mcap-time/internal/cloudpg"
 	"mcap-time/internal/schedule"
 	"mcap-time/internal/selfupdate"
 	"mcap-time/internal/server"
@@ -56,6 +57,7 @@ func main() {
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", defaultScanWorkers(), "MCAP 扫描并发协程数（默认按 CPU 核心数取 4~8，适配 SSD 并发读取；设为 1 可切回顺序扫描）")
 	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
+	pgDSNFlag := flag.String("pg-dsn", "", "PostgreSQL 云端集中统计连接串（默认使用内置 10.20.100.10:5432 配置）")
 	updateProxy := flag.String("update-proxy", os.Getenv("MCAP_TIME_UPDATE_PROXY"), "GitHub 自我更新优先使用的加速地址前缀（留空使用内置加速列表）")
 	flag.Parse()
 
@@ -72,8 +74,9 @@ func main() {
 
 	uploadStateDir := filepath.Join(filepath.Dir(dbPath), "mcap-time-upload")
 	uploadMgr, err := uploader.NewManager(uploader.ManagerOptions{
-		Store:    store,
-		StateDir: uploadStateDir,
+		Store:              store,
+		StateDir:           uploadStateDir,
+		SyncLibraryToStats: true,
 		OnUploaded: func(episodeID string, receipt uploader.UploadReceipt) {
 			if store == nil || episodeID == "" {
 				return
@@ -144,6 +147,40 @@ func main() {
 	}
 	defer uploadMgr.Close()
 
+	cloudPG := cloudpg.NewManager(cloudpg.ManagerOptions{
+		Store:      store,
+		DSN:        cloudpg.ResolveDSN(*pgDSNFlag),
+		AppVersion: appVersion,
+		LiveTransferProvider: func() cloudpg.LiveTransferReport {
+			src := uploadMgr.CaptureLiveTransferReport()
+			items := make([]cloudpg.LiveTransferItem, 0, len(src.Items))
+			for _, it := range src.Items {
+				items = append(items, cloudpg.LiveTransferItem{
+					EpisodeID:           it.EpisodeID,
+					Status:              it.Status,
+					Progress:            it.Progress,
+					TransferredBytes:    it.TransferredBytes,
+					TotalBytes:          it.TotalBytes,
+					SpeedBytesPerSecond: it.SpeedBytesPerSecond,
+					CurrentFile:         it.CurrentFile,
+				})
+			}
+			return cloudpg.LiveTransferReport{
+				Account: cloudpg.CloudAccountBrief{
+					UserID:       src.Account.UserID,
+					Username:     src.Account.Username,
+					Supplier:     src.Account.Supplier,
+					SupplierAbbr: src.Account.SupplierAbbr,
+				},
+				ActiveUploads: src.ActiveUploads,
+				QueuedUploads: src.QueuedUploads,
+				TotalSpeedBPS: src.TotalSpeedBPS,
+				Items:         items,
+			}
+		},
+	})
+	defer cloudPG.Close()
+
 	shutdownRequested := make(chan struct{}, 1)
 	restartRequested := make(chan struct{}, 1)
 	updateMgr := selfupdate.NewManager(selfupdate.Config{
@@ -164,6 +201,7 @@ func main() {
 		DefaultWorkers: *workers,
 		WebFS:          webFS,
 		Store:          store,
+		CloudPG:        cloudPG,
 		DBPath:         dbPath,
 		Uploader:       uploadMgr,
 		Updater:        updateMgr,
@@ -215,6 +253,7 @@ func main() {
 		log.Printf("收到系统退出信号 %v，正在安全关闭 HTTP 服务...", sig)
 		// 先取消上传管理器上下文，立即断开 SSE 长连接并中止在途磁盘扫描，避免阻塞 srv.Shutdown
 		uploadMgr.Cancel()
+		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
@@ -225,6 +264,7 @@ func main() {
 		log.Print("收到界面安全退出请求，正在等待当前请求完成...")
 		// 先取消上传管理器上下文，立即释放 SSE 长连接与后台扫描，确保安全退出秒级返回
 		uploadMgr.Cancel()
+		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
@@ -235,6 +275,7 @@ func main() {
 	case <-restartRequested:
 		log.Print("自我更新已完成，正在关闭旧服务并启动新版本...")
 		uploadMgr.Cancel()
+		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {

@@ -169,6 +169,17 @@
 
     <div id="statsPanel" role="tabpanel" aria-labelledby="tabStatsBtn" class="tab-panel" hidden>
       <section class="toolbar-card stats-toolbar" aria-label="人员时长统计操作与筛选">
+        <div class="stats-scope-bar">
+          <div class="stats-scope-tabs" role="tablist" aria-label="统计数据范围">
+            <button type="button" id="statsSubTabLocalBtn" role="tab" aria-selected="true" class="stats-subtab-btn">本地统计</button>
+            <button type="button" id="statsSubTabCloudBtn" role="tab" aria-selected="false" class="stats-subtab-btn">云端汇总</button>
+          </div>
+          <div class="stats-cloud-sync-bar">
+            <span id="statsCloudSyncBadge" class="badge tabular" hidden>云端检测中</span>
+            <button type="button" id="statsSyncNowBtn" class="btn btn-secondary btn-sm">立即同步</button>
+          </div>
+        </div>
+
         <div class="stats-actions-row">
           <div class="stats-actions-left">
             <button type="button" id="statsIngestBtn" class="btn btn-secondary btn-sm">扫描磁盘入库</button>
@@ -238,9 +249,19 @@
               <label class="filter-field">
                 <span>上传状态</span>
                 <select id="statsUploadedSelect">
-                  <option value="">全部</option>
+                  <option value="">全部状态</option>
                   <option value="yes">已上传</option>
+                  <option value="uploading">正在上传</option>
+                  <option value="queued">排队等待</option>
+                  <option value="failed">失败异常</option>
+                  <option value="offline" id="statsUploadedOfflineOpt" hidden>连接中断/离线</option>
                   <option value="no">未上传</option>
+                </select>
+              </label>
+              <label class="filter-field" id="statsClientField" hidden>
+                <span>客户端 / 上传账号</span>
+                <select id="statsClientSelect">
+                  <option value="">全部客户端</option>
                 </select>
               </label>
             </div>
@@ -249,6 +270,33 @@
         <p class="error-banner" id="statsErrorBanner" role="alert" hidden></p>
         <p class="status-notice" id="statsNoticeBanner" aria-live="polite" hidden></p>
         <div class="warning-banner" id="statsScheduleWarnBanner" role="status" hidden></div>
+      </section>
+
+      <section class="stats-cloud-live-strip" id="statsCloudLiveStrip" aria-label="云端实时传输概览" hidden>
+        <div class="cloud-live-metric">
+          <span class="cloud-live-label">正在上传</span>
+          <strong class="cloud-live-value tabular mono" id="cloudLiveUploadingCount">0</strong>
+        </div>
+        <div class="cloud-live-metric">
+          <span class="cloud-live-label">实时总速度</span>
+          <strong class="cloud-live-value tabular mono" id="cloudLiveSpeed">0.00 MB/s</strong>
+        </div>
+        <div class="cloud-live-metric">
+          <span class="cloud-live-label">排队等待</span>
+          <strong class="cloud-live-value tabular mono" id="cloudLiveQueuedCount">0</strong>
+        </div>
+        <div class="cloud-live-metric">
+          <span class="cloud-live-label">连接中断</span>
+          <strong class="cloud-live-value tabular mono is-warn" id="cloudLiveOfflineCount">0</strong>
+        </div>
+        <button type="button" class="cloud-live-metric cloud-live-metric-btn" id="cloudLiveFailedBtn" title="点击筛选失败异常记录">
+          <span class="cloud-live-label">失败异常</span>
+          <strong class="cloud-live-value tabular mono is-err" id="cloudLiveFailedCount">0</strong>
+        </button>
+        <div class="cloud-live-metric">
+          <span class="cloud-live-label">在线客户端</span>
+          <strong class="cloud-live-value tabular mono" id="cloudLiveOnlineClients">0</strong>
+        </div>
       </section>
 
       <section class="stats-kpi-grid" aria-label="人员汇总指标（按主视频精确时长）">
@@ -299,6 +347,8 @@
               <option value="primary_duration_ns:asc">主视频时长（短到长）</option>
               <option value="operator_code:asc">采集人员</option>
               <option value="qc_status:asc">质检状态</option>
+              <option value="upload_speed_bps:desc">实时上传速度（高到低）</option>
+              <option value="live_updated_at:desc">状态最近更新</option>
             </select>
           </div>
         </div>

@@ -79,6 +79,52 @@ type ActualUploadCompletedInfo struct {
 	Receipt          UploadReceipt // .qc_upload.json 回执详情
 }
 
+// ManualReviewedInfo 描述单条数据手动质检（合格/不合格/撤销）后的统计同步信息
+type ManualReviewedInfo struct {
+	EpisodeID        string   // 数据文件夹名（uuid）
+	SourceID         string   // 归一化来源 ID（task/uuid）
+	Directory        string   // 变更后的数据目录绝对路径（不合格时已位于 fail_data）
+	TaskDir          string   // 任务目录名
+	QCStatus         string   // 变更后的质检状态（pass / fail / pending）
+	PrimaryFinFile   string   // 主 FIN.mcap 文件名
+	FinFileSize      int64    // 主 FIN.mcap 大小（字节）
+	FinMtimeNS       int64    // 主 FIN.mcap 修改时间（Unix 纳秒）
+	GlobalStartNS    uint64   // FIN.mcap 起始时间戳（纳秒）
+	GlobalEndNS      uint64   // FIN.mcap 结束时间戳（纳秒）
+	GlobalDurationNS uint64   // FIN.mcap 全局时长（纳秒）
+	MetaJSONRaw      string   // meta.json 原文
+	QCRecordRaw      string   // qc_record.json 原文
+	FinFiles         []string // FIN.mcap 文件名列表
+}
+
+// CloudAccountBrief 描述当前客户端登录的云端上传账号摘要（供云端 PG 节点心跳使用）
+type CloudAccountBrief struct {
+	UserID       string // 云端用户 ID
+	Username     string // 登录用户名
+	Supplier     string // 所属供应商全称
+	SupplierAbbr string // 所属供应商缩写
+}
+
+// LiveTransferItem 描述单条正在传输数据包的实时进度与速度（供云端 PG 刷新在途状态使用）
+type LiveTransferItem struct {
+	EpisodeID           string  // 数据文件夹名（uuid）
+	Status              string  // preparing|uploading|verifying
+	Progress            float64 // 0..1 进度
+	TransferredBytes    int64   // 已传输字节数
+	TotalBytes          int64   // 总字节数
+	SpeedBytesPerSecond float64 // 单包实时速率（B/s）
+	CurrentFile         string  // 当前传输文件相对路径
+}
+
+// LiveTransferReport 描述上传管理器当前账号、总速率与在途数据包快照
+type LiveTransferReport struct {
+	Account       CloudAccountBrief  // 当前登录账号摘要
+	ActiveUploads int                // 在途活跃包数
+	QueuedUploads int                // 排队等待包数
+	TotalSpeedBPS float64            // 全局 5 秒滑窗总速率（B/s）
+	Items         []LiveTransferItem // 在途数据包明细
+}
+
 // CloudSupplier 描述云端供应商选项
 type CloudSupplier struct {
 	Name string `json:"name"` // 供应商全称

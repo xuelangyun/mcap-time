@@ -17,8 +17,111 @@ export function createStatsController({
   let summaryRequestController = null;
   let episodesRequestController = null;
   let episodeDetailRequestController = null;
+  let cloudPollTimer = null;
+  let statusRequestController = null;
+
+  function apiBase() {
+    return state.statsScope === "cloud" ? "/api/cloud-stats" : "/api/stats";
+  }
+
+  function applyScopeUI() {
+    const isCloud = state.statsScope === "cloud";
+    if (el.statsSubTabLocalBtn) {
+      el.statsSubTabLocalBtn.setAttribute("aria-selected", String(!isCloud));
+    }
+    if (el.statsSubTabCloudBtn) {
+      el.statsSubTabCloudBtn.setAttribute("aria-selected", String(isCloud));
+    }
+    if (el.statsIngestBtn) el.statsIngestBtn.hidden = isCloud;
+    if (el.openScheduleBtn) el.openScheduleBtn.hidden = isCloud;
+    if (el.dbPathNote) el.dbPathNote.hidden = isCloud;
+    if (el.statsCloudLiveStrip) el.statsCloudLiveStrip.hidden = !isCloud;
+    if (el.statsClientField) el.statsClientField.hidden = !isCloud;
+    if (el.statsUploadedOfflineOpt) {
+      el.statsUploadedOfflineOpt.hidden = !isCloud;
+      el.statsUploadedOfflineOpt.disabled = !isCloud;
+    }
+    if (isCloud) {
+      el.statsScheduleWarnBanner.hidden = true;
+    } else if (state.statsFilter.uploaded === "offline") {
+      state.statsFilter.uploaded = "";
+      if (el.statsUploadedSelect) el.statsUploadedSelect.value = "";
+    }
+    updateMoreFilterBadge();
+  }
+
+  function setScope(nextScope) {
+    const target = nextScope === "cloud" ? "cloud" : "local";
+    if (state.statsScope === target) return;
+    state.statsScope = target;
+    state.statsPage = 1;
+    applyScopeUI();
+    if (target === "cloud") {
+      startCloudPolling();
+    } else {
+      stopCloudPolling();
+    }
+    loadStatsDashboard();
+  }
+
+  function startCloudPolling() {
+    stopCloudPolling();
+    if (state.activeTab !== "stats" || state.statsScope !== "cloud") return;
+    cloudPollTimer = window.setInterval(() => {
+      if (state.activeTab !== "stats" || state.statsScope !== "cloud") {
+        stopCloudPolling();
+        return;
+      }
+      if (document.visibilityState !== "visible" || el.episodeDetailDialog?.open) {
+        return;
+      }
+      void loadStatsDashboard({ silent: true });
+    }, 5000);
+  }
+
+  function stopCloudPolling() {
+    if (cloudPollTimer !== null) {
+      window.clearInterval(cloudPollTimer);
+      cloudPollTimer = null;
+    }
+  }
 
   function bindStatsEvents() {
+    const subTabs = [el.statsSubTabLocalBtn, el.statsSubTabCloudBtn].filter(Boolean);
+    el.statsSubTabLocalBtn?.addEventListener("click", () => setScope("local"));
+    el.statsSubTabCloudBtn?.addEventListener("click", () => setScope("cloud"));
+    subTabs.forEach((btn, idx) => {
+      btn.addEventListener("keydown", (evt) => {
+        if (evt.key === "ArrowLeft" || evt.key === "ArrowRight") {
+          evt.preventDefault();
+          const delta = evt.key === "ArrowRight" ? 1 : -1;
+          const next = subTabs[(idx + delta + subTabs.length) % subTabs.length];
+          next.focus();
+          next.click();
+        }
+      });
+    });
+
+    el.statsSyncNowBtn?.addEventListener("click", triggerManualCloudSync);
+    el.cloudLiveFailedBtn?.addEventListener("click", () => {
+      state.statsFilter.uploaded = state.statsFilter.uploaded === "failed" ? "" : "failed";
+      syncInputsFromFilter();
+      if (el.statsMoreFilters && state.statsFilter.uploaded) {
+        el.statsMoreFilters.open = true;
+      }
+      state.statsPage = 1;
+      loadStatsDashboard();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.activeTab === "stats" && state.statsScope === "cloud") {
+        void loadStatsDashboard({ silent: true });
+        startCloudPolling();
+      } else if (document.visibilityState !== "visible") {
+        stopCloudPolling();
+      }
+    });
+
     el.statsIngestBtn.addEventListener("click", async () => {
       state.dirBrowsePurpose = "stats_ingest";
       el.dirConfirmBtn.textContent = "扫描此目录并入库";
@@ -50,6 +153,7 @@ export function createStatsController({
         qcStatus: "",
         scanStatus: "",
         uploaded: "",
+        client: "",
         keyword: "",
         onlyUncovered: false
       };
@@ -92,7 +196,7 @@ export function createStatsController({
 
     el.exportExcelBtn.addEventListener("click", () => {
       syncFilterFromInputs();
-      window.location.href = `/api/stats/export/report.xlsx?${buildFilterQuery()}`;
+      window.location.href = `${apiBase()}/export/report.xlsx?${buildFilterQuery()}`;
     });
 
     el.importScheduleFileBtn.addEventListener("click", () => importSchedule({ filePath: el.scheduleFilePathInput.value.trim() }));
@@ -155,6 +259,9 @@ export function createStatsController({
     state.statsFilter.qcStatus = el.statsQcSelect.value;
     state.statsFilter.scanStatus = el.statsScanStatusSelect.value;
     state.statsFilter.uploaded = el.statsUploadedSelect.value;
+    if (el.statsClientSelect) {
+      state.statsFilter.client = el.statsClientSelect.value;
+    }
     state.statsFilter.keyword = el.statsKeywordInput.value.trim();
     updateMoreFilterBadge();
   }
@@ -167,6 +274,9 @@ export function createStatsController({
     el.statsQcSelect.value = state.statsFilter.qcStatus;
     el.statsScanStatusSelect.value = state.statsFilter.scanStatus;
     el.statsUploadedSelect.value = state.statsFilter.uploaded;
+    if (el.statsClientSelect) {
+      el.statsClientSelect.value = state.statsFilter.client;
+    }
     el.statsKeywordInput.value = state.statsFilter.keyword;
     updateMoreFilterBadge();
   }
@@ -174,7 +284,11 @@ export function createStatsController({
   function updateMoreFilterBadge() {
     if (!el.statsMoreFilterBadge) return;
     const f = state.statsFilter;
-    const count = [f.taskCode, f.qcStatus, f.scanStatus, f.uploaded].filter(Boolean).length;
+    const vals = [f.taskCode, f.qcStatus, f.scanStatus, f.uploaded];
+    if (state.statsScope === "cloud") {
+      vals.push(f.client);
+    }
+    const count = vals.filter(Boolean).length;
     el.statsMoreFilterBadge.textContent = String(count);
     el.statsMoreFilterBadge.hidden = count === 0;
   }
@@ -189,8 +303,9 @@ export function createStatsController({
     if (f.qcStatus) params.set("qcStatus", f.qcStatus);
     if (f.scanStatus) params.set("scanStatus", f.scanStatus);
     if (f.uploaded) params.set("uploaded", f.uploaded);
+    if (state.statsScope === "cloud" && f.client) params.set("client", f.client);
     if (f.keyword) params.set("keyword", f.keyword);
-    if (f.onlyUncovered) params.set("onlyUncovered", "1");
+    if (state.statsScope !== "cloud" && f.onlyUncovered) params.set("onlyUncovered", "1");
     return params.toString();
   }
 
@@ -221,18 +336,94 @@ export function createStatsController({
     el.statsScheduleWarnBanner.appendChild(head);
   }
 
-  async function loadStatsDashboard() {
-    state.statsLoadedOnce = true;
-    showStatsError("");
-    await Promise.all([loadStatsSummary(), loadEpisodesList()]);
+  function renderCloudStatusBadge(status) {
+    if (!el.statsCloudSyncBadge || !status) return;
+    el.statsCloudSyncBadge.hidden = false;
+    const pending = Number(status.pendingSyncCount || 0);
+    if (status.online) {
+      el.statsCloudSyncBadge.className = "badge badge-ok tabular";
+      el.statsCloudSyncBadge.textContent = pending > 0
+        ? `云端在线 · 待同步 ${pending} 条`
+        : "云端在线 · 已同步";
+      el.statsCloudSyncBadge.title = `${status.databaseLabel || ""}\n本机: ${status.hostname || "-"} (${status.localIp || "-"})\n最近同步: ${status.lastSyncedAt || "-"}`;
+    } else {
+      el.statsCloudSyncBadge.className = "badge badge-warn tabular";
+      el.statsCloudSyncBadge.textContent = pending > 0
+        ? `云端离线 · 待同步 ${pending} 条`
+        : "云端离线";
+      el.statsCloudSyncBadge.title = status.lastError || "云端数据库暂不可用，不影响本地记录";
+    }
   }
 
-  async function loadStatsSummary() {
+  async function loadCloudStatus() {
+    if (!el.statsCloudSyncBadge) return;
+    statusRequestController?.abort();
+    const controller = new AbortController();
+    statusRequestController = controller;
+    try {
+      const resp = await fetch("/api/cloud-stats/status", {
+        cache: "no-store",
+        signal: controller.signal
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.cloudStatus = data;
+      renderCloudStatusBadge(data);
+    } catch (_) {
+      // 忽略网络取消
+    } finally {
+      if (statusRequestController === controller) {
+        statusRequestController = null;
+      }
+    }
+  }
+
+  async function triggerManualCloudSync() {
+    if (!el.statsSyncNowBtn) return;
+    el.statsSyncNowBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/cloud-stats/sync", { method: "POST" });
+      const data = await resp.json();
+      state.cloudStatus = data;
+      renderCloudStatusBadge(data);
+      if (data.online) {
+        showStatsNotice(`云端同步完成（待同步积压 ${data.pendingSyncCount || 0} 条）。`);
+        if (state.statsScope === "cloud") {
+          await loadStatsDashboard({ silent: true });
+        }
+      } else {
+        showStatsError(data.lastError || "云端数据库暂不可用，数据已保存在本机");
+      }
+    } catch (err) {
+      showStatsError(err.message || "触发同步失败");
+    } finally {
+      el.statsSyncNowBtn.disabled = false;
+    }
+  }
+
+  function formatSpeedMBs(bps) {
+    const val = Number(bps || 0);
+    if (!Number.isFinite(val) || val <= 0) return "0.00 MB/s";
+    return `${(val / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+
+  async function loadStatsDashboard(options = {}) {
+    const silent = Boolean(options && options.silent);
+    state.statsLoadedOnce = true;
+    applyScopeUI();
+    if (!silent) {
+      showStatsError("");
+    }
+    await Promise.all([loadCloudStatus(), loadStatsSummary({ silent }), loadEpisodesList({ silent })]);
+  }
+
+  async function loadStatsSummary(options = {}) {
+    const silent = Boolean(options && options.silent);
     summaryRequestController?.abort();
     const controller = new AbortController();
     summaryRequestController = controller;
     try {
-      const resp = await fetch(`/api/stats/summary?${buildFilterQuery()}`, {
+      const resp = await fetch(`${apiBase()}/summary?${buildFilterQuery()}`, {
         signal: controller.signal
       });
       const data = await resp.json();
@@ -252,13 +443,29 @@ export function createStatsController({
       el.kpiUploadedDuration.textContent = formatHMS(kpi.uploadedDurationNs || 0);
       el.kpiUploadedSub.textContent = `${kpi.uploadedCount || 0} 条`;
 
+      if (state.statsScope === "cloud" && el.statsCloudLiveStrip) {
+        el.cloudLiveUploadingCount.textContent = String(kpi.uploadingCount || 0);
+        el.cloudLiveSpeed.textContent = formatSpeedMBs(kpi.globalSpeedBps || 0);
+        el.cloudLiveQueuedCount.textContent = String(kpi.queuedCount || 0);
+        el.cloudLiveOfflineCount.textContent = String(kpi.offlineCount || 0);
+        el.cloudLiveFailedCount.textContent = String(kpi.failedCount || 0);
+        el.cloudLiveFailedBtn.classList.toggle("is-active", state.statsFilter.uploaded === "failed");
+        el.cloudLiveOnlineClients.textContent = String(kpi.onlineClientCount || 0);
+      }
+
       populateFilterSelects(data.options || {});
       renderOperatorsTable(data.operators || []);
-      renderStatsScheduleBanner(kpi.scheduleUncoveredCount || 0);
+      if (state.statsScope === "cloud") {
+        el.statsScheduleWarnBanner.hidden = true;
+      } else {
+        renderStatsScheduleBanner(kpi.scheduleUncoveredCount || 0);
+      }
       el.clearOperatorDrillBtn.hidden = !state.statsFilter.operatorCode;
     } catch (err) {
       if (err.name === "AbortError") return;
-      showStatsError(err.message || "加载汇总数据失败");
+      if (!silent) {
+        showStatsError(err.message || "加载汇总数据失败");
+      }
     } finally {
       if (summaryRequestController === controller) {
         summaryRequestController = null;
@@ -268,6 +475,7 @@ export function createStatsController({
 
   function populateFilterSelects(options) {
     const refill = (selectEl, defaultLabel, items, getValue, getLabel, currentVal) => {
+      if (!selectEl) return;
       selectEl.replaceChildren();
       const first = document.createElement("option");
       first.value = "";
@@ -284,14 +492,30 @@ export function createStatsController({
 
     refill(el.statsOperatorSelect, "全部人员", options.operators || [], (x) => x, (x) => x, state.statsFilter.operatorCode);
     refill(el.statsTaskSelect, "全部任务", options.tasks || [], (x) => x, (x) => x, state.statsFilter.taskCode);
+    if (state.statsScope === "cloud") {
+      refill(
+        el.statsClientSelect,
+        "全部客户端",
+        options.clients || [],
+        (x) => (x && x.value) || "",
+        (x) => (x && x.label) || "",
+        state.statsFilter.client
+      );
+    }
   }
 
   function renderOperatorsTable(rows) {
+    const prevWrap = el.operatorsSummaryContainer.querySelector(".result-table-wrapper");
+    const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+
     el.operatorsSummaryContainer.replaceChildren();
     if (!rows.length) {
       const note = document.createElement("p");
       note.className = "results-empty-note";
-      note.textContent = "暂无已入库统计数据，请先点击「扫描磁盘入库」或在「目录扫描」中开启「同步入库」。";
+      note.textContent = state.statsScope === "cloud"
+        ? "云端数据库暂无符合条件的数据记录。"
+        : "暂无已入库统计数据，请先点击「扫描磁盘入库」或在「目录扫描」中开启「同步入库」。";
       el.operatorsSummaryContainer.appendChild(note);
       return;
     }
@@ -365,15 +589,18 @@ export function createStatsController({
     table.appendChild(tbody);
     wrapper.appendChild(table);
     el.operatorsSummaryContainer.appendChild(wrapper);
+    wrapper.scrollTop = prevScrollTop;
+    wrapper.scrollLeft = prevScrollLeft;
   }
 
-  async function loadEpisodesList() {
+  async function loadEpisodesList(options = {}) {
+    const silent = Boolean(options && options.silent);
     episodesRequestController?.abort();
     const controller = new AbortController();
     episodesRequestController = controller;
     try {
       const qs = buildFilterQuery();
-      const url = `/api/stats/episodes?${qs}&sortBy=${encodeURIComponent(state.statsSortBy)}&sortOrder=${encodeURIComponent(state.statsSortOrder)}&page=${state.statsPage}&pageSize=${state.statsPageSize}`;
+      const url = `${apiBase()}/episodes?${qs}&sortBy=${encodeURIComponent(state.statsSortBy)}&sortOrder=${encodeURIComponent(state.statsSortOrder)}&page=${state.statsPage}&pageSize=${state.statsPageSize}`;
       const resp = await fetch(url, { signal: controller.signal });
       const data = await resp.json();
       if (!resp.ok) {
@@ -382,7 +609,8 @@ export function createStatsController({
 
       state.statsTotalEpisodes = Number(data.total || 0);
       const opLabel = state.statsFilter.operatorCode ? `（人员: ${state.statsFilter.operatorCode}）` : "";
-      el.statsEpisodesHeading.textContent = `单条数据明细${opLabel} · 共 ${state.statsTotalEpisodes} 条`;
+      const scopeLabel = state.statsScope === "cloud" ? "云端数据明细" : "单条数据明细";
+      el.statsEpisodesHeading.textContent = `${scopeLabel}${opLabel} · 共 ${state.statsTotalEpisodes} 条`;
       renderEpisodesTable(data.items || []);
 
       const totalPages = Math.max(1, Math.ceil(state.statsTotalEpisodes / state.statsPageSize));
@@ -392,7 +620,9 @@ export function createStatsController({
       el.epNextPageBtn.disabled = state.statsPage >= totalPages;
     } catch (err) {
       if (err.name === "AbortError") return;
-      showStatsError(err.message || "加载单条明细失败");
+      if (!silent) {
+        showStatsError(err.message || "加载单条明细失败");
+      }
     } finally {
       if (episodesRequestController === controller) {
         episodesRequestController = null;
@@ -420,7 +650,81 @@ export function createStatsController({
     return formatOperateTimeSeconds(raw);
   }
 
+  function buildLiveStatusBadge(item) {
+    const live = String(item.liveStatus || "").toLowerCase();
+    const pct = Math.max(0, Math.min(100, Math.round(Number(item.uploadProgress || 0) * 100)));
+    const hasErr = Boolean(item.failureReason) || live === "error";
+
+    if (item.uploaded || live === "completed") {
+      const span = document.createElement("span");
+      span.className = "upload-tag is-live-done";
+      span.textContent = "已上传";
+      return span;
+    }
+    if (live === "uploading") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-uploading tabular";
+      span.textContent = `正在上传 ${pct}% · ${formatSpeedMBs(item.uploadSpeedBps)}`;
+      span.title = item.currentUploadFile ? `正在传输: ${item.currentUploadFile}` : span.textContent;
+      return span;
+    }
+    if (live === "preparing") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-uploading";
+      span.textContent = "准备中";
+      return span;
+    }
+    if (live === "verifying") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-uploading";
+      span.textContent = "校验确认中";
+      return span;
+    }
+    if (live === "queued") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-queued";
+      span.textContent = "排队中";
+      return span;
+    }
+    if (live === "paused") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-queued";
+      span.textContent = "已暂停";
+      return span;
+    }
+    if (live === "offline") {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-offline";
+      span.textContent = "连接中断";
+      span.title = "超过 30 秒未收到该节点上传心跳，已将展示速度归零";
+      return span;
+    }
+    if (hasErr) {
+      const span = document.createElement("span");
+      span.className = "live-pill is-live-error";
+      span.textContent = "失败";
+      span.title = item.failureReason || "处理失败";
+      return span;
+    }
+    return null;
+  }
+
+  function formatSourceClientText(item) {
+    const host = String(item.sourceHostname || "").trim();
+    const ip = String(item.sourceLocalIp || "").trim();
+    const user = String(item.sourceUploadUsername || "").trim();
+    if (!host && !ip && !user) return "-";
+    const base = host || item.sourceClientId || "-";
+    const extras = [ip, user].filter(Boolean);
+    return extras.length ? `${base} (${extras.join(" · ")})` : base;
+  }
+
   function renderEpisodesTable(items) {
+    const prevWrap = el.statsEpisodesContainer.querySelector(".episodes-table-wrapper");
+    const prevScrollTop = prevWrap ? prevWrap.scrollTop : 0;
+    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+    const isCloud = state.statsScope === "cloud";
+
     el.statsEpisodesContainer.replaceChildren();
     if (!items.length) {
       const note = document.createElement("p");
@@ -434,13 +738,14 @@ export function createStatsController({
     wrapper.className = "table-wrapper result-table-wrapper episodes-table-wrapper";
     wrapper.tabIndex = 0;
     wrapper.setAttribute("role", "region");
-    wrapper.setAttribute("aria-label", "单条数据明细表");
+    wrapper.setAttribute("aria-label", isCloud ? "云端单条数据明细表" : "单条数据明细表");
 
     const table = document.createElement("table");
-    table.className = "result-table episodes-table";
+    table.className = isCloud ? "result-table episodes-table is-cloud-mode" : "result-table episodes-table";
 
-    // 明确分配十列宽度，总和为 100%，让各列按信息量而不是内容长度争抢宽度。
-    const columnWidths = ["15%", "9%", "12%", "11%", "10%", "12%", "12%", "7%", "6%", "6%"];
+    const columnWidths = isCloud
+      ? ["13%", "8%", "11%", "8%", "17%", "10%", "11%", "6%", "5%", "6%", "5%"]
+      : ["14%", "8%", "11%", "10%", "16%", "11%", "11%", "7%", "6%", "6%"];
     const colgroup = document.createElement("colgroup");
     for (const width of columnWidths) {
       const col = document.createElement("col");
@@ -456,13 +761,16 @@ export function createStatsController({
       createPlainHeaderCell("任务编号", "ep-col-task"),
       createPlainHeaderCell("操作时间", "ep-col-time"),
       createPlainHeaderCell("采集人员", "ep-col-op"),
-      createPlainHeaderCell("质检与上传", "ep-col-qc"),
+      createPlainHeaderCell("质检与实时状态", "ep-col-qc"),
       createPlainHeaderCell("主视频时长", "ep-col-dur"),
       createPlainHeaderCell("上传时间", "ep-col-upload-time"),
       createPlainHeaderCell("质检员", "ep-col-inspector"),
-      createPlainHeaderCell("文件大小", "ep-col-size"),
-      createPlainHeaderCell("操作", "ep-col-actions")
+      createPlainHeaderCell("文件大小", "ep-col-size")
     );
+    if (isCloud) {
+      hr.append(createPlainHeaderCell("来源电脑", "ep-col-client"));
+    }
+    hr.append(createPlainHeaderCell("操作", "ep-col-actions"));
     thead.appendChild(hr);
     table.appendChild(thead);
 
@@ -493,31 +801,38 @@ export function createStatsController({
       const opName = document.createElement("span");
       opName.textContent = item.operatorCode || "未分配";
       opGroup.appendChild(opName);
-      const srcTag = document.createElement("span");
-      srcTag.className = "source-tag";
-      srcTag.textContent = OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-";
-      opGroup.appendChild(srcTag);
-      if (item.scheduleWarning) {
-        const warnTag = document.createElement("span");
-        warnTag.className = "warn-tag";
-        warnTag.textContent = "超排班";
-        warnTag.title = item.scheduleWarning;
-        opGroup.appendChild(warnTag);
+      if (!isCloud) {
+        const srcTag = document.createElement("span");
+        srcTag.className = "source-tag";
+        srcTag.textContent = OP_SOURCE_LABELS[item.operatorSource] || item.operatorSource || "-";
+        opGroup.appendChild(srcTag);
+        if (item.scheduleWarning) {
+          const warnTag = document.createElement("span");
+          warnTag.className = "warn-tag";
+          warnTag.textContent = "超排班";
+          warnTag.title = item.scheduleWarning;
+          opGroup.appendChild(warnTag);
+        }
       }
       opCell.appendChild(opGroup);
 
-      const qcCell = createTableCell(tr, "质检与上传", "ep-col-qc");
+      const qcCell = createTableCell(tr, "质检与实时状态", "ep-col-qc");
       const qcGroup = document.createElement("div");
       qcGroup.className = "badge-group";
       const qcBadge = document.createElement("span");
       qcBadge.className = `qc-badge qc-${item.qcStatus || "pending"}`;
       qcBadge.textContent = QC_LABELS[item.qcStatus] || item.qcStatus || "待质检";
       qcGroup.appendChild(qcBadge);
-      if (item.uploaded) {
-        const up = document.createElement("span");
-        up.className = "upload-tag";
-        up.textContent = "已上传";
-        qcGroup.appendChild(up);
+      const livePill = buildLiveStatusBadge(item);
+      if (livePill) {
+        qcGroup.appendChild(livePill);
+      }
+      if (item.failureReason) {
+        const errSpan = document.createElement("span");
+        errSpan.className = "failure-reason-inline";
+        errSpan.textContent = item.failureReason;
+        errSpan.title = `[${item.failureStage || "error"}] ${item.failureReason}`;
+        qcGroup.appendChild(errSpan);
       }
       qcCell.appendChild(qcGroup);
 
@@ -539,6 +854,16 @@ export function createStatsController({
 
       createTableCell(tr, "文件大小", "tabular ep-col-size").textContent = item.finFileSize > 0 ? formatBytes(item.finFileSize) : "-";
 
+      if (isCloud) {
+        const clientCell = createTableCell(tr, "来源电脑", "mono ep-col-client");
+        const clientSpan = document.createElement("span");
+        clientSpan.className = "single-line";
+        const clientText = formatSourceClientText(item);
+        clientSpan.textContent = clientText;
+        clientSpan.title = clientText;
+        clientCell.appendChild(clientSpan);
+      }
+
       const actCell = createTableCell(tr, "操作", "ep-col-actions");
       const detailBtn = document.createElement("button");
       detailBtn.type = "button";
@@ -552,6 +877,8 @@ export function createStatsController({
     table.appendChild(tbody);
     wrapper.appendChild(table);
     el.statsEpisodesContainer.appendChild(wrapper);
+    wrapper.scrollTop = prevScrollTop;
+    wrapper.scrollLeft = prevScrollLeft;
   }
 
   async function openEpisodeDetail(episodeID) {
@@ -566,7 +893,7 @@ export function createStatsController({
     el.episodeDetailDialog.showModal();
 
     try {
-      const resp = await fetch(`/api/stats/episodes/${encodeURIComponent(episodeID)}`, {
+      const resp = await fetch(`${apiBase()}/episodes/${encodeURIComponent(episodeID)}`, {
         signal: controller.signal
       });
       const d = await resp.json();
@@ -616,6 +943,17 @@ export function createStatsController({
       card.appendChild(dl);
       return card;
     };
+
+    el.epDetailBody.appendChild(makeGroup("云端实时状态与来源节点", [
+      ["实时状态", d.liveStatus || (d.uploaded ? "completed" : "idle")],
+      ["传输进度 / 字节", `${Math.round(Number(d.uploadProgress || 0) * 100)}% (${formatBytes(d.transferredBytes || 0)} / ${formatBytes(d.uploadTotalBytes || 0)})`],
+      ["实时上传速度", formatSpeedMBs(d.uploadSpeedBps)],
+      ["当前传输文件", d.currentUploadFile],
+      ["失败阶段", d.failureStage],
+      ["完整失败原因", d.failureReason],
+      ["来源客户端", formatSourceClientText(d)],
+      ["状态最近更新", formatUploadCompletedTime(d.liveUpdatedAt)]
+    ]));
 
     el.epDetailBody.appendChild(makeGroup("采集归属与存储位置", [
       ["数据唯一 ID", d.episodeId],
@@ -818,9 +1156,25 @@ export function createStatsController({
   }
 
 
+  function onTabActivated() {
+    applyScopeUI();
+    void loadStatsDashboard();
+    if (state.statsScope === "cloud") {
+      startCloudPolling();
+    } else {
+      stopCloudPolling();
+    }
+  }
+
+  function onTabDeactivated() {
+    stopCloudPolling();
+  }
+
   return {
     bindEvents: bindStatsEvents,
     loadDashboard: loadStatsDashboard,
-    runDirectIngest
+    runDirectIngest,
+    onTabActivated,
+    onTabDeactivated
   };
 }

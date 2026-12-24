@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -133,6 +135,16 @@ CREATE TABLE IF NOT EXISTS episodes (
   upload_id TEXT NOT NULL DEFAULT '',         -- 云端上传任务 ID
   upload_prefix TEXT NOT NULL DEFAULT '',     -- OSS 对象存储路径前缀
   upload_completed_at TEXT NOT NULL DEFAULT '', -- 上传完成时间（ISO8601）
+  live_status TEXT NOT NULL DEFAULT 'idle',   -- 实时上传与处理状态（idle/queued/preparing/uploading/verifying/paused/error/completed）
+  upload_progress REAL NOT NULL DEFAULT 0,    -- 当前上传进度（0..1）
+  transferred_bytes INTEGER NOT NULL DEFAULT 0, -- 当前已传输字节数
+  upload_total_bytes INTEGER NOT NULL DEFAULT 0, -- 待上传数据包总字节数
+  upload_speed_bps REAL NOT NULL DEFAULT 0,   -- 最近记录的上传速率（B/s）
+  current_upload_file TEXT NOT NULL DEFAULT '', -- 当前正在传输的相对文件名
+  failure_stage TEXT NOT NULL DEFAULT '',     -- 失败所属阶段（scan/validate/review_sync/upload；正常为空）
+  failure_reason TEXT NOT NULL DEFAULT '',    -- 统一失败原因（本地记录，原地修复重扫或重传成功后自动清空）
+  live_updated_at TEXT NOT NULL DEFAULT '',   -- 实时状态最近更新时间（RFC3339）
+  sync_seq INTEGER NOT NULL DEFAULT 1,        -- 本地变更递增序号（用于云端 PostgreSQL 增量同步水位）
   last_scan_run_id INTEGER NOT NULL DEFAULT 0, -- 最近一次写入/更新的扫描批次 ID（上传入库为 0）
   first_seen_at TEXT NOT NULL,                -- 首次入库时间（RFC3339）
   last_seen_at TEXT NOT NULL                  -- 最近一次更新时间（RFC3339）
@@ -318,6 +330,7 @@ CREATE TABLE IF NOT EXISTS upload_records (
   error_message TEXT NOT NULL DEFAULT '',     -- 失败时的错误信息
   started_at TEXT NOT NULL DEFAULT '',        -- 上传或授权开始时间（RFC3339）
   completed_at TEXT NOT NULL DEFAULT '',      -- 上传完成时间（ISO8601）
+  sync_seq INTEGER NOT NULL DEFAULT 1,        -- 本地变更递增序号（用于云端 PostgreSQL 增量同步水位）
   updated_at TEXT NOT NULL                    -- 最近更新时间（RFC3339）
 );
 
@@ -355,8 +368,42 @@ CREATE TABLE IF NOT EXISTS upload_directories (
 
 // Store 封装 SQLite 数据库连接及人员时长统计持久化操作
 type Store struct {
-	db     *sql.DB // SQLite 数据库连接
-	dbPath string  // 数据库文件路径
+	db          *sql.DB      // SQLite 数据库连接
+	dbPath      string       // 数据库文件路径
+	syncSeq     atomic.Int64 // 本地单调递增变更序号（用于云端 PostgreSQL 增量同步水位）
+	hookMu      sync.RWMutex // 保护同步脏通知回调的读写锁
+	onSyncDirty func()       // 本地写入变更后触发的异步同步唤醒回调
+}
+
+// SetOnSyncDirty 注册本地统计/上传数据变更后的异步唤醒回调（供云端 PostgreSQL 同步器使用）
+func (s *Store) SetOnSyncDirty(fn func()) {
+	if s == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.onSyncDirty = fn
+	s.hookMu.Unlock()
+}
+
+// nextSyncSeq 分配下一个全局单调递增的本地变更序号
+func (s *Store) nextSyncSeq() int64 {
+	if s == nil {
+		return 1
+	}
+	return s.syncSeq.Add(1)
+}
+
+// notifySyncDirty 非阻塞通知外部云端同步器拉取最新增量变更
+func (s *Store) notifySyncDirty() {
+	if s == nil {
+		return
+	}
+	s.hookMu.RLock()
+	fn := s.onSyncDirty
+	s.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // CacheLookupRequest 描述查询单条数据 MCAP 缓存的具名请求
@@ -438,8 +485,9 @@ type StatsFilter struct {
 	TaskCode      string // 标准任务号或任务目录关键字
 	QCStatus      string // 质检状态（pass/fail/pending）
 	ScanStatus    string // MCAP 数据状态（ok/error）
-	Uploaded      string // 上传状态（all/yes/no）
-	Keyword       string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username）
+	Uploaded      string // 上传与实时状态（all/yes/no/uploading/queued/failed/offline）
+	ClientFilter  string // 按客户端 client_id 或上传账号筛选（云端汇总有效）
+	Keyword       string // 关键字（匹配 episode_id / task_dir / task_name / inspector_username / device_sn / failure_reason）
 	OnlyUncovered bool   // 仅筛选未落入排班时间段的数据
 }
 
@@ -469,6 +517,12 @@ type OverviewKPI struct {
 	OperatorCount          int     `json:"operatorCount"`          // 涉及采集人员数量
 	TaskCount              int     `json:"taskCount"`              // 涉及任务数量
 	ScheduleUncoveredCount int     `json:"scheduleUncoveredCount"` // 操作时间未落入排班范围的数据条数
+	UploadingCount         int     `json:"uploadingCount"`         // 当前在途上传条数（preparing/uploading/verifying）
+	QueuedCount            int     `json:"queuedCount"`            // 当前排队等待上传条数
+	FailedCount            int     `json:"failedCount"`            // 当前存在未解决失败原因或异常状态的数据条数
+	OfflineCount           int     `json:"offlineCount"`           // 当前超过 30 秒无心跳的连接中断条数（云端汇总有效）
+	GlobalSpeedBPS         float64 `json:"globalSpeedBps"`         // 当前全局实时总上传速率（B/s，云端汇总有效）
+	OnlineClientCount      int     `json:"onlineClientCount"`      // 当前在线活跃客户端数量（云端汇总有效）
 }
 
 // DailyOperatorRow 描述按采集人员与日期二维聚合的统计行
@@ -505,10 +559,17 @@ type OperatorSummaryRow struct {
 	TaskCount          int     `json:"taskCount"`          // 参与任务数
 }
 
+// ClientFilterOption 描述云端统计页客户端/上传账号筛选下拉项
+type ClientFilterOption struct {
+	Value string `json:"value"` // 筛选提交值（client_id 或 upload_username）
+	Label string `json:"label"` // 展示标签（如 主机名 (10.20.x.x · 账号)）
+}
+
 // FilterOptions 描述人员统计页各筛选下拉框的可选项
 type FilterOptions struct {
-	Operators []string `json:"operators"` // 已有人员编号列表
-	Tasks     []string `json:"tasks"`     // 已有任务号列表
+	Operators []string             `json:"operators"`         // 已有人员编号列表
+	Tasks     []string             `json:"tasks"`             // 已有任务号列表
+	Clients   []ClientFilterOption `json:"clients,omitempty"` // 已有客户端/上传账号列表（云端汇总返回）
 }
 
 // StatsSummaryResponse 描述 /api/stats/summary 接口返回结构
@@ -538,9 +599,22 @@ type EpisodeListItem struct {
 	PrimaryDurationNS int64  `json:"primaryDurationNs"` // 主视频时长（纳秒）
 	PrimaryFrameCount int64  `json:"primaryFrameCount"` // 主视频帧数
 	FinFileSize       int64  `json:"finFileSize"`       // FIN.mcap 大小
-	InspectorUsername string `json:"inspectorUsername"` // 质检员账号
-	ScheduleWarning   string `json:"scheduleWarning"`   // 排班时间范围未覆盖告警
-	LastSeenAt        string `json:"lastSeenAt"`        // 最近入库时间
+	InspectorUsername    string  `json:"inspectorUsername"`              // 质检员账号
+	ScheduleWarning      string  `json:"scheduleWarning"`                // 排班时间范围未覆盖告警
+	LastSeenAt           string  `json:"lastSeenAt"`                     // 最近入库时间
+	LiveStatus           string  `json:"liveStatus"`                     // 实时上传与处理状态（idle/queued/preparing/uploading/verifying/paused/error/completed/offline）
+	UploadProgress       float64 `json:"uploadProgress"`                 // 当前上传进度（0..1）
+	TransferredBytes     int64   `json:"transferredBytes"`               // 当前已传输字节数
+	UploadTotalBytes     int64   `json:"uploadTotalBytes"`               // 待上传数据包总字节数
+	UploadSpeedBPS       float64 `json:"uploadSpeedBps"`                 // 实时上传速度（B/s）
+	CurrentUploadFile    string  `json:"currentUploadFile"`              // 当前正在传输的文件名
+	FailureStage         string  `json:"failureStage"`                   // 失败阶段（scan/validate/review_sync/upload）
+	FailureReason        string  `json:"failureReason"`                  // 统一失败原因（修复或重传成功后清空）
+	LiveUpdatedAt        string  `json:"liveUpdatedAt"`                  // 实时状态最近更新时间
+	SourceClientID       string  `json:"sourceClientId,omitempty"`       // 来源客户端机器 ID（云端汇总返回）
+	SourceHostname       string  `json:"sourceHostname,omitempty"`       // 来源客户端主机名（云端汇总返回）
+	SourceLocalIP        string  `json:"sourceLocalIp,omitempty"`        // 来源客户端局域网 IP（云端汇总返回）
+	SourceUploadUsername string  `json:"sourceUploadUsername,omitempty"` // 来源客户端上传账号（云端汇总返回）
 }
 
 // EpisodeListResponse 描述 /api/stats/episodes 分页查询结果
@@ -684,6 +758,10 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("补齐 upload_settings 新增列失败: %w", err)
 	}
+	if err := ensureCloudSyncColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("补齐云端同步新增列失败: %w", err)
+	}
 	now := time.Now().Format(time.RFC3339)
 	if _, err := db.Exec(`
 		INSERT INTO schema_meta (key, value, updated_at)
@@ -694,7 +772,146 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("写入数据库 Schema 版本失败: %w", err)
 	}
 
-	return &Store{db: db, dbPath: cleanPath}, nil
+	store := &Store{db: db, dbPath: cleanPath}
+	if err := store.initSyncSeq(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("初始化本地增量同步序号失败: %w", err)
+	}
+	return store, nil
+}
+
+// columnPatchSpec 描述 SQLite 无损补列迁移的单项定义
+type columnPatchSpec struct {
+	name string // 列名
+	ddl  string // ALTER TABLE ADD COLUMN 语句
+}
+
+// ensureCloudSyncColumns 为既有 v3 数据库无损补齐实时状态、失败原因与增量同步序号列及索引
+func ensureCloudSyncColumns(db *sql.DB) error {
+	episodeCols := []columnPatchSpec{
+		{name: "live_status", ddl: `ALTER TABLE episodes ADD COLUMN live_status TEXT NOT NULL DEFAULT 'idle'`},
+		{name: "upload_progress", ddl: `ALTER TABLE episodes ADD COLUMN upload_progress REAL NOT NULL DEFAULT 0`},
+		{name: "transferred_bytes", ddl: `ALTER TABLE episodes ADD COLUMN transferred_bytes INTEGER NOT NULL DEFAULT 0`},
+		{name: "upload_total_bytes", ddl: `ALTER TABLE episodes ADD COLUMN upload_total_bytes INTEGER NOT NULL DEFAULT 0`},
+		{name: "upload_speed_bps", ddl: `ALTER TABLE episodes ADD COLUMN upload_speed_bps REAL NOT NULL DEFAULT 0`},
+		{name: "current_upload_file", ddl: `ALTER TABLE episodes ADD COLUMN current_upload_file TEXT NOT NULL DEFAULT ''`},
+		{name: "failure_stage", ddl: `ALTER TABLE episodes ADD COLUMN failure_stage TEXT NOT NULL DEFAULT ''`},
+		{name: "failure_reason", ddl: `ALTER TABLE episodes ADD COLUMN failure_reason TEXT NOT NULL DEFAULT ''`},
+		{name: "live_updated_at", ddl: `ALTER TABLE episodes ADD COLUMN live_updated_at TEXT NOT NULL DEFAULT ''`},
+		{name: "sync_seq", ddl: `ALTER TABLE episodes ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 1`},
+	}
+	if err := applyColumnPatches(db, "episodes", episodeCols); err != nil {
+		return err
+	}
+
+	uploadRecCols := []columnPatchSpec{
+		{name: "sync_seq", ddl: `ALTER TABLE upload_records ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 1`},
+	}
+	if err := applyColumnPatches(db, "upload_records", uploadRecCols); err != nil {
+		return err
+	}
+
+	indexDDLs := []string{
+		`CREATE INDEX IF NOT EXISTS idx_episodes_live_status ON episodes(live_status)`,
+		`CREATE INDEX IF NOT EXISTS idx_episodes_sync_seq ON episodes(sync_seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_upload_records_sync_seq ON upload_records(sync_seq)`,
+	}
+	for _, stmt := range indexDDLs {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+
+	// 一次性初始化既有老库记录的唯一递增 sync_seq，确保后台同步器从水位 0 分批扫描不漏行不死循环
+	var initialized string
+	err := db.QueryRow(`SELECT value FROM schema_meta WHERE key = 'pg_sync_seq_initialized'`).Scan(&initialized)
+	if err == sql.ErrNoRows || initialized != "1" {
+		tx, txErr := db.Begin()
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, execErr := tx.Exec(`
+			UPDATE episodes
+			SET live_status = CASE WHEN uploaded = 1 THEN 'completed' WHEN scan_status <> 'ok' AND scan_status <> '' THEN 'error' ELSE live_status END,
+			    upload_progress = CASE WHEN uploaded = 1 THEN 1 ELSE upload_progress END,
+			    failure_stage = CASE WHEN uploaded = 1 THEN '' WHEN scan_status <> 'ok' AND scan_status <> '' AND failure_stage = '' THEN 'scan' ELSE failure_stage END,
+			    failure_reason = CASE WHEN uploaded = 1 THEN '' WHEN scan_status <> 'ok' AND scan_status <> '' AND failure_reason = '' THEN COALESCE(NULLIF(scan_error, ''), scan_status) ELSE failure_reason END,
+			    sync_seq = rowid
+		`); execErr != nil {
+			return execErr
+		}
+		if _, execErr := tx.Exec(`
+			UPDATE upload_records
+			SET sync_seq = (SELECT COALESCE(MAX(sync_seq), 0) FROM episodes) + rowid
+		`); execErr != nil {
+			return execErr
+		}
+		now := time.Now().Format(time.RFC3339)
+		if _, execErr := tx.Exec(`
+			INSERT INTO schema_meta (key, value, updated_at)
+			VALUES ('pg_sync_seq_initialized', '1', ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, now); execErr != nil {
+			return execErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// applyColumnPatches 通过 PRAGMA table_info 检查目标表并无损补齐缺失列
+func applyColumnPatches(db *sql.DB, tableName string, specs []columnPatchSpec) error {
+	rows, err := db.Query("PRAGMA table_info(" + tableName + ")")
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		existing[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, spec := range specs {
+		if existing[spec.name] {
+			continue
+		}
+		if _, err := db.Exec(spec.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// initSyncSeq 读取本地表当前最大 sync_seq 初始化内存原子计数器
+func (s *Store) initSyncSeq() error {
+	var epMax, recMax int64
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(sync_seq), 0) FROM episodes`).Scan(&epMax); err != nil {
+		return err
+	}
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(sync_seq), 0) FROM upload_records`).Scan(&recMax); err != nil {
+		return err
+	}
+	s.syncSeq.Store(max(epMax, recMax))
+	return nil
 }
 
 // ensureUploadSettingsColumns 为既有 v2 数据库无损补齐 upload_settings 新增列

@@ -543,14 +543,15 @@ func (s *Store) UpsertUploadRecord(rec UploadRecordEntry) error {
 	if sourceID == "" {
 		sourceID = rec.EpisodeID
 	}
+	seq := s.nextSyncSeq()
 	_, err := s.db.Exec(`
 		INSERT INTO upload_records (
 			source_id, episode_id, task_dir, user_id, upload_id, review_id,
 			bucket, region, endpoint, prefix, status, resumed,
 			file_count, total_bytes, duration_seconds, elapsed_ms,
 			meta_json, qc_record_json, manifest_json, receipt_json, error_message,
-			started_at, completed_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			started_at, completed_at, sync_seq, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(source_id, upload_id) DO UPDATE SET
 			episode_id = excluded.episode_id,
 			task_dir = excluded.task_dir,
@@ -572,12 +573,16 @@ func (s *Store) UpsertUploadRecord(rec UploadRecordEntry) error {
 			receipt_json = COALESCE(NULLIF(excluded.receipt_json, ''), upload_records.receipt_json),
 			error_message = excluded.error_message,
 			completed_at = COALESCE(NULLIF(excluded.completed_at, ''), upload_records.completed_at),
+			sync_seq = excluded.sync_seq,
 			updated_at = excluded.updated_at
 	`, sourceID, rec.EpisodeID, rec.TaskDir, rec.UserID, rec.UploadID, rec.ReviewID,
 		rec.Bucket, rec.Region, rec.Endpoint, rec.Prefix, rec.Status, boolToInt(rec.Resumed),
 		rec.FileCount, rec.TotalBytes, rec.DurationSeconds, rec.ElapsedMS,
 		rec.MetaJSON, rec.QCRecordJSON, rec.ManifestJSON, rec.ReceiptJSON, rec.ErrorMessage,
-		startedAt, rec.CompletedAt, now)
+		startedAt, rec.CompletedAt, seq, now)
+	if err == nil {
+		s.notifySyncDirty()
+	}
 	return err
 }
 

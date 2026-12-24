@@ -2708,3 +2708,144 @@ func TestManualReviewFailDoesNotCreateSyntheticCancelledUploadTask(t *testing.T)
 		t.Fatalf("已开始传输的任务取消后应保留 cancelled 状态，实际: ok=%v st=%+v", ok, st)
 	}
 }
+
+func TestManualReviewTriggersOnManualReviewedCallback(t *testing.T) {
+	baseDir := t.TempDir()
+	rootDir := filepath.Join(baseDir, "data_original")
+	epDir := filepath.Join(rootDir, "PRT-001_site_001_op05", "20261224_120000_000_ep_cb")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "20261224_120000_000_ep_cb.FIN.mcap"), []byte("dummy-mcap"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []ManualReviewedInfo
+	mgr, err := NewManager(ManagerOptions{
+		StateDir: t.TempDir(),
+		OnManualReviewed: func(info ManualReviewedInfo) {
+			events = append(events, info)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.OpenRoot(context.Background(), rootDir); err != nil {
+		t.Fatal(err)
+	}
+	const epID = "PRT-001_site_001_op05/20261224_120000_000_ep_cb"
+
+	// 1. 标记不合格
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:     epID,
+		Status: "fail",
+	}); err != nil {
+		t.Fatalf("标记不合格失败: %v", err)
+	}
+	// 2. 撤销为待质检
+	if _, err := mgr.UndoManualReview(context.Background(), epID); err != nil {
+		t.Fatalf("撤销质检失败: %v", err)
+	}
+	// 3. 标记合格
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:          epID,
+		Status:      "pass",
+		TaskOutcome: "Success",
+	}); err != nil {
+		t.Fatalf("标记合格失败: %v", err)
+	}
+
+	if len(events) != 3 {
+		t.Fatalf("期望触发 3 次 OnManualReviewed，实际 %d: %+v", len(events), events)
+	}
+	if events[0].QCStatus != "fail" || !strings.Contains(filepath.ToSlash(events[0].Directory), "/fail_data/") {
+		t.Fatalf("第 1 次回调应为 fail 且位于 fail_data，实际: %+v", events[0])
+	}
+	if events[1].QCStatus != "pending" || !strings.Contains(filepath.ToSlash(events[1].Directory), "/data_original/") {
+		t.Fatalf("第 2 次回调应为 pending 且移回 data_original，实际: %+v", events[1])
+	}
+	if events[2].QCStatus != "pass" || !strings.Contains(filepath.ToSlash(events[2].Directory), "/data_original/") {
+		t.Fatalf("第 3 次回调应为 pass 且位于 data_original，实际: %+v", events[2])
+	}
+}
+
+func TestUploadLifecycleSyncsLibraryAndReviewToStatsDB(t *testing.T) {
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "lifecycle_sync.db"))
+	if err != nil {
+		t.Fatalf("statsdb.Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	baseDir := t.TempDir()
+	rootDir := filepath.Join(baseDir, "data_original")
+	epDir := filepath.Join(rootDir, "PRT-801_site_002_op12", "20261224_170000_000_ep_sync")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "20261224_170000_000_ep_sync.FIN.mcap"), []byte("dummy-mcap"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:              store,
+		StateDir:           t.TempDir(),
+		SyncLibraryToStats: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// 1. 挂载目录后应自动批量入库到本地 SQLite episodes 表
+	if _, err := mgr.OpenRoot(context.Background(), rootDir); err != nil {
+		t.Fatalf("OpenRoot 失败: %v", err)
+	}
+	const uuid = "20261224_170000_000_ep_sync"
+	const epID = "PRT-801_site_002_op12/" + uuid
+	d, err := store.GetEpisodeDetail(uuid)
+	if err != nil {
+		t.Fatalf("挂载目录后未同步到 SQLite episodes: %v", err)
+	}
+	if d.OperatorCode != "op12" || d.QCStatus != "pending" {
+		t.Fatalf("挂载目录入库字段异常: %+v", d)
+	}
+
+	// 2. 手动质检不合格与改判合格应实时更新 SQLite
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{ID: epID, Status: "fail"}); err != nil {
+		t.Fatalf("标记不合格失败: %v", err)
+	}
+	d, _ = store.GetEpisodeDetail(uuid)
+	if d.QCStatus != "fail" || d.SourceBucket != "fail_data" {
+		t.Fatalf("标记不合格后 SQLite 未同步: %+v", d)
+	}
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{ID: epID, Status: "pass", TaskOutcome: TaskOutcomeSuccess}); err != nil {
+		t.Fatalf("改判合格失败: %v", err)
+	}
+	d, _ = store.GetEpisodeDetail(uuid)
+	if d.QCStatus != "pass" || d.SourceBucket != "data_original" {
+		t.Fatalf("改判合格后 SQLite 未同步: %+v", d)
+	}
+
+	// 3. 任务状态跃迁（error -> uploading）应记录并自动清空 upload 失败原因
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.UUID = uuid
+		st.Status = "error"
+		st.Error = "OSS timeout"
+	}, true)
+	d, _ = store.GetEpisodeDetail(uuid)
+	if d.LiveStatus != "error" || d.FailureStage != "upload" || d.FailureReason != "OSS timeout" {
+		t.Fatalf("上传报错未同步到 SQLite: %+v", d)
+	}
+	mgr.cloud.UpdateUploadState(epID, func(st *UploadTaskState) {
+		st.UUID = uuid
+		st.Status = "uploading"
+		st.Progress = 0.5
+		st.Error = ""
+	}, true)
+	d, _ = store.GetEpisodeDetail(uuid)
+	if d.LiveStatus != "uploading" || d.FailureStage != "" || d.FailureReason != "" {
+		t.Fatalf("重新上传后未清空 upload 失败原因: %+v", d)
+	}
+}

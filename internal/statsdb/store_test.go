@@ -744,3 +744,150 @@ func TestUploadTimingCacheFromEpisodesTable(t *testing.T) {
 		t.Fatalf("修改时间变更后不应命中旧缓存")
 	}
 }
+
+func TestUpsertManualReviewEpisode(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "manual_review.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	// 1. 尚未入库的条目被撤销为 pending 时不应新增空记录
+	if err := store.UpsertManualReviewEpisode(ManualReviewEpisodeIngestRequest{
+		EpisodeID: "20261224_090000_000_unseen",
+		TaskDir:   "PRT-500_site_001_op01",
+		QCStatus:  qcmeta.QCStatusPending,
+	}); err != nil {
+		t.Fatalf("UpsertManualReviewEpisode(pending unseen) 失败: %v", err)
+	}
+	if _, err := store.GetEpisodeDetail("20261224_090000_000_unseen"); !IsNotFound(err) {
+		t.Fatalf("未入库条目撤销为 pending 不应新增记录，实际 err=%v", err)
+	}
+
+	// 2. 未扫描条目直接标为不合格，应实时入库并归属到 fail_data
+	const epID = "20261224_100000_000_ep_fail"
+	if err := store.UpsertManualReviewEpisode(ManualReviewEpisodeIngestRequest{
+		EpisodeID:        epID,
+		RelativePath:     "rosbagdata/fail_data/PRT-500_site_001_op01/" + epID,
+		SourceBucket:     "fail_data",
+		TaskDir:          "PRT-500_site_001_op01",
+		PrimaryFinFile:   epID + ".FIN.mcap",
+		FinFileSize:      4096,
+		FinMtimeNS:       1798000000000000000,
+		GlobalStartNS:    1798000000000000000,
+		GlobalEndNS:      1798000030000000000,
+		GlobalDurationNS: 30_000_000_000,
+		QCStatus:         qcmeta.QCStatusFail,
+		QCRecordRaw:      `{"status":"fail","inspection_ended_at":"2026-12-24T10:05:00Z","inspector":{"id":"ins-1","username":"qc01"}}`,
+	}); err != nil {
+		t.Fatalf("UpsertManualReviewEpisode(fail) 失败: %v", err)
+	}
+	detail, err := store.GetEpisodeDetail(epID)
+	if err != nil {
+		t.Fatalf("查询不合格条目失败: %v", err)
+	}
+	if detail.QCStatus != qcmeta.QCStatusFail || detail.SourceBucket != "fail_data" || !detail.HasFailMarker || detail.HasPassMarker {
+		t.Fatalf("不合格条目字段异常: %+v", detail)
+	}
+	if detail.PrimaryDurationNS != 30_000_000_000 || detail.OperatorCode != "op01" || detail.InspectorUsername != "qc01" {
+		t.Fatalf("不合格条目时长/人员/质检员异常: %+v", detail)
+	}
+
+	// 3. 同一条目改判合格，应同步更新状态、路径、桶，并写入 episode_status_logs
+	if err := store.UpsertManualReviewEpisode(ManualReviewEpisodeIngestRequest{
+		EpisodeID:    epID,
+		RelativePath: "rosbagdata/data_original/PRT-500_site_001_op01/" + epID,
+		SourceBucket: "data_original",
+		TaskDir:      "PRT-500_site_001_op01",
+		QCStatus:     qcmeta.QCStatusPass,
+		QCRecordRaw:  `{"status":"pass","inspection_ended_at":"2026-12-24T10:06:00Z","inspector":{"id":"ins-1","username":"qc01"}}`,
+	}); err != nil {
+		t.Fatalf("UpsertManualReviewEpisode(pass) 失败: %v", err)
+	}
+	detail, err = store.GetEpisodeDetail(epID)
+	if err != nil {
+		t.Fatalf("查询改判合格条目失败: %v", err)
+	}
+	if detail.QCStatus != qcmeta.QCStatusPass || detail.SourceBucket != "data_original" || !detail.HasPassMarker || detail.HasFailMarker {
+		t.Fatalf("改判合格字段异常: %+v", detail)
+	}
+	if detail.RelativePath != "rosbagdata/data_original/PRT-500_site_001_op01/"+epID {
+		t.Fatalf("改判合格路径未更新: %s", detail.RelativePath)
+	}
+	var oldSt, newSt string
+	if err := store.db.QueryRow(`SELECT old_qc_status, new_qc_status FROM episode_status_logs WHERE episode_id = ? ORDER BY id DESC LIMIT 1`, epID).Scan(&oldSt, &newSt); err != nil {
+		t.Fatalf("查询状态审计日志失败: %v", err)
+	}
+	if oldSt != qcmeta.QCStatusFail || newSt != qcmeta.QCStatusPass {
+		t.Fatalf("状态审计日志异常: old=%s new=%s", oldSt, newSt)
+	}
+
+	// 4. 撤销质检恢复待检，应更新为 pending 并清空 inspection_ended_at
+	if err := store.UpsertManualReviewEpisode(ManualReviewEpisodeIngestRequest{
+		EpisodeID:    epID,
+		RelativePath: "rosbagdata/data_original/PRT-500_site_001_op01/" + epID,
+		SourceBucket: "data_original",
+		TaskDir:      "PRT-500_site_001_op01",
+		QCStatus:     qcmeta.QCStatusPending,
+	}); err != nil {
+		t.Fatalf("UpsertManualReviewEpisode(pending) 失败: %v", err)
+	}
+	detail, err = store.GetEpisodeDetail(epID)
+	if err != nil {
+		t.Fatalf("查询撤销后条目失败: %v", err)
+	}
+	if detail.QCStatus != qcmeta.QCStatusPending || detail.HasPassMarker || detail.HasFailMarker || detail.InspectionEndedAt != "" {
+		t.Fatalf("撤销后字段异常: %+v", detail)
+	}
+	var logCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM episode_status_logs WHERE episode_id = ?`, epID).Scan(&logCount); err != nil {
+		t.Fatalf("统计状态审计日志失败: %v", err)
+	}
+	if logCount != 2 {
+		t.Fatalf("期望 2 条状态审计日志，实际 %d", logCount)
+	}
+
+	// 5. 已通过目录扫描入库的条目（带精确主视频时长与排班人员），改判不合格时应保留原主视频时长与人员
+	const scannedID = "20261224_110000_000_ep_scanned"
+	if _, err := store.SaveScanBatch(SaveBatchRequest{
+		ScanRelativePath: "rosbagdata",
+		Episodes: []EpisodeIngestRecord{
+			{
+				EpisodeID:         scannedID,
+				RelativePath:      "rosbagdata/data_original/PRT-500_site_001_op01/" + scannedID,
+				SourceBucket:      "data_original",
+				TaskDir:           "PRT-500_site_001_op01",
+				OperatorCode:      "sched_op99",
+				OperatorSource:    "schedule_file",
+				ScanStatus:        "ok",
+				PrimaryFinFile:    scannedID + ".FIN.mcap",
+				PrimaryTopic:      "/camera/color/image_raw/compressed",
+				PrimaryDurationNS: 42_500_000_000,
+				QC:                qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPending},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveScanBatch 失败: %v", err)
+	}
+	if err := store.UpsertManualReviewEpisode(ManualReviewEpisodeIngestRequest{
+		EpisodeID:        scannedID,
+		RelativePath:     "rosbagdata/fail_data/PRT-500_site_001_op01/" + scannedID,
+		SourceBucket:     "fail_data",
+		TaskDir:          "PRT-500_site_001_op01",
+		GlobalDurationNS: 43_000_000_000,
+		QCStatus:         qcmeta.QCStatusFail,
+	}); err != nil {
+		t.Fatalf("更新已扫描条目为不合格失败: %v", err)
+	}
+	scannedDetail, err := store.GetEpisodeDetail(scannedID)
+	if err != nil {
+		t.Fatalf("查询已扫描条目失败: %v", err)
+	}
+	if scannedDetail.QCStatus != qcmeta.QCStatusFail || scannedDetail.SourceBucket != "fail_data" {
+		t.Fatalf("已扫描条目状态未更新: %+v", scannedDetail)
+	}
+	if scannedDetail.PrimaryDurationNS != 42_500_000_000 || scannedDetail.OperatorCode != "sched_op99" || scannedDetail.PrimaryTopic != "/camera/color/image_raw/compressed" {
+		t.Fatalf("已扫描条目的主视频时长或排班人员被覆盖: %+v", scannedDetail)
+	}
+}

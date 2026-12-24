@@ -25,7 +25,10 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 			COALESCE(SUM(CASE WHEN uploaded = 1 THEN primary_duration_ns ELSE 0 END), 0),
 			COUNT(DISTINCT CASE WHEN operator_code <> '' THEN operator_code END),
 			COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(task_code, ''), task_dir) <> '' THEN COALESCE(NULLIF(task_code, ''), task_dir) END),
-			COALESCE(SUM(CASE WHEN schedule_warning <> '' THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN schedule_warning <> '' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN live_status IN ('preparing', 'uploading', 'verifying') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN live_status = 'queued' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN failure_reason <> '' OR live_status = 'error' OR (scan_status <> 'ok' AND scan_status <> '') THEN 1 ELSE 0 END), 0)
 		FROM episodes
 	` + whereClause
 
@@ -43,6 +46,9 @@ func (s *Store) QuerySummary(filter StatsFilter) (StatsSummaryResponse, error) {
 		&resp.KPI.OperatorCount,
 		&resp.KPI.TaskCount,
 		&resp.KPI.ScheduleUncoveredCount,
+		&resp.KPI.UploadingCount,
+		&resp.KPI.QueuedCount,
+		&resp.KPI.FailedCount,
 	); err != nil {
 		return resp, err
 	}
@@ -147,7 +153,9 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 		SELECT
 			episode_id, relative_path, source_bucket, task_dir, task_code, task_name,
 			operate_time, operate_date, operator_code, operator_source, scan_status, qc_status, uploaded, upload_completed_at,
-			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at
+			primary_topic, primary_duration_ns, primary_frame_count, fin_file_size, inspector_username, schedule_warning, last_seen_at,
+			live_status, upload_progress, transferred_bytes, upload_total_bytes, upload_speed_bps,
+			current_upload_file, failure_stage, failure_reason, live_updated_at
 		FROM episodes
 	`+whereClause+` ORDER BY `+orderExpr+` LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
@@ -162,6 +170,8 @@ func (s *Store) QueryEpisodes(filter EpisodeListFilter) (EpisodeListResponse, er
 			&item.EpisodeID, &item.RelativePath, &item.SourceBucket, &item.TaskDir, &item.TaskCode, &item.TaskName,
 			&item.OperateTime, &item.OperateDate, &item.OperatorCode, &item.OperatorSource, &item.ScanStatus, &item.QCStatus, &uploadedInt, &item.UploadCompletedAt,
 			&item.PrimaryTopic, &item.PrimaryDurationNS, &item.PrimaryFrameCount, &item.FinFileSize, &item.InspectorUsername, &item.ScheduleWarning, &item.LastSeenAt,
+			&item.LiveStatus, &item.UploadProgress, &item.TransferredBytes, &item.UploadTotalBytes, &item.UploadSpeedBPS,
+			&item.CurrentUploadFile, &item.FailureStage, &item.FailureReason, &item.LiveUpdatedAt,
 		); err != nil {
 			return resp, err
 		}
@@ -195,7 +205,9 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 			e.software_baseline, e.sop_version, e.task_list_version, e.city, e.state_province, e.country,
 			COALESCE(m.collection_items_json, ''), COALESCE(m.versions_json, ''),
 			e.upload_status, e.upload_id, e.upload_prefix, e.upload_completed_at, COALESCE(m.upload_final_file, ''), COALESCE(m.upload_final_size, 0), COALESCE(m.upload_record_sha256, ''),
-			COALESCE(m.metadata_parse_error, ''), e.first_seen_at, COALESCE(m.qc_record_raw, ''), COALESCE(m.meta_json_raw, ''), COALESCE(m.upload_receipt_raw, '')
+			COALESCE(m.metadata_parse_error, ''), e.first_seen_at, COALESCE(m.qc_record_raw, ''), COALESCE(m.meta_json_raw, ''), COALESCE(m.upload_receipt_raw, ''),
+			e.live_status, e.upload_progress, e.transferred_bytes, e.upload_total_bytes, e.upload_speed_bps,
+			e.current_upload_file, e.failure_stage, e.failure_reason, e.live_updated_at
 		FROM episodes e
 		LEFT JOIN episode_metadata m ON m.episode_id = e.episode_id
 		WHERE e.episode_id = ?
@@ -218,6 +230,8 @@ func (s *Store) GetEpisodeDetail(episodeID string) (EpisodeDetailResponse, error
 		&d.CollectionItemsJSON, &d.VersionsJSON,
 		&d.UploadStatus, &d.UploadID, &d.UploadPrefix, &d.UploadCompletedAt, &d.UploadFinalFile, &d.UploadFinalSize, &d.UploadRecordSHA256,
 		&d.MetadataParseError, &d.FirstSeenAt, &d.QCRecordRaw, &d.MetaJSONRaw, &d.UploadReceiptRaw,
+		&d.LiveStatus, &d.UploadProgress, &d.TransferredBytes, &d.UploadTotalBytes, &d.UploadSpeedBPS,
+		&d.CurrentUploadFile, &d.FailureStage, &d.FailureReason, &d.LiveUpdatedAt,
 	)
 	if err != nil {
 		return d, err
@@ -386,14 +400,22 @@ func buildFilterWhere(filter StatsFilter) (string, []any) {
 		conds = append(conds, "uploaded = 1")
 	case "no":
 		conds = append(conds, "uploaded = 0")
+	case "uploading":
+		conds = append(conds, "live_status IN ('preparing', 'uploading', 'verifying')")
+	case "queued":
+		conds = append(conds, "live_status = 'queued'")
+	case "failed":
+		conds = append(conds, "(failure_reason <> '' OR live_status = 'error' OR (scan_status <> 'ok' AND scan_status <> ''))")
+	case "offline":
+		conds = append(conds, "1 = 0")
 	}
 	if filter.OnlyUncovered {
 		conds = append(conds, "schedule_warning <> ''")
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + kw + "%"
-		conds = append(conds, "(episode_id LIKE ? OR task_dir LIKE ? OR task_name LIKE ? OR inspector_username LIKE ? OR device_sn LIKE ?)")
-		args = append(args, like, like, like, like, like)
+		conds = append(conds, "(episode_id LIKE ? OR task_dir LIKE ? OR task_name LIKE ? OR inspector_username LIKE ? OR device_sn LIKE ? OR failure_reason LIKE ?)")
+		args = append(args, like, like, like, like, like, like)
 	}
 
 	if len(conds) == 0 {
@@ -418,6 +440,10 @@ func resolveOrderExpr(sortBy string, sortOrder string) string {
 		return fmt.Sprintf("task_dir %s, operate_unix_ns DESC", dir)
 	case "operate_time":
 		return fmt.Sprintf("operate_unix_ns %s, episode_id %s", dir, dir)
+	case "upload_speed_bps":
+		return fmt.Sprintf("upload_speed_bps %s, operate_unix_ns DESC", dir)
+	case "live_updated_at":
+		return fmt.Sprintf("live_updated_at %s, operate_unix_ns DESC", dir)
 	default:
 		return "operate_unix_ns DESC, episode_id DESC"
 	}

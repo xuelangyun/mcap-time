@@ -231,6 +231,7 @@ func parseStatsFilter(r *http.Request) statsdb.StatsFilter {
 		QCStatus:      strings.TrimSpace(q.Get("qcStatus")),
 		ScanStatus:    strings.TrimSpace(q.Get("scanStatus")),
 		Uploaded:      strings.TrimSpace(q.Get("uploaded")),
+		ClientFilter:  strings.TrimSpace(q.Get("client")),
 		Keyword:       strings.TrimSpace(q.Get("keyword")),
 		OnlyUncovered: uncoveredRaw == "1" || strings.EqualFold(uncoveredRaw, "true"),
 	}

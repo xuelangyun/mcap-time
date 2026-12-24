@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"mcap-time/internal/cloudpg"
 	"mcap-time/internal/fsbrowse"
 	"mcap-time/internal/scanner"
 	"mcap-time/internal/schedule"
@@ -31,6 +32,7 @@ type Config struct {
 	DefaultWorkers  int               // 扫描并发度（<=1 为单线程顺序扫描）
 	WebFS           fs.FS             // 嵌入的静态资源文件系统
 	Store           *statsdb.Store    // SQLite 统计存储（可为 nil）
+	CloudPG         *cloudpg.Manager  // 云端 PostgreSQL 集中同步与查询管理器（可为 nil）
 	DBPath          string            // 数据库文件路径展示文本
 	Uploader        *uploader.Manager   // 独立数据上传管理器（可为 nil）
 	Updater         *selfupdate.Manager // 独立程序自我更新管理器（可为 nil）
@@ -44,6 +46,7 @@ type configResponse struct {
 	DefaultWorkers     int    `json:"defaultWorkers"`     // 默认扫描协程数
 	CanShutdown        bool   `json:"canShutdown"`        // 当前连接是否允许安全关闭本机服务
 	DBEnabled          bool   `json:"dbEnabled"`          // 是否启用 SQLite 统计入库
+	CloudPGEnabled     bool   `json:"cloudPgEnabled"`     // 是否启用云端 PostgreSQL 集中同步
 	DBPath             string `json:"dbPath"`             // 数据库文件路径
 	TotalSavedEpisodes int    `json:"totalSavedEpisodes"` // 数据库已记录总条数
 	UploadActiveCount  int    `json:"uploadActiveCount"`  // 当前活跃上传任务数
@@ -205,6 +208,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			DefaultWorkers:     workers,
 			CanShutdown:        cfg.RequestShutdown != nil && isLoopbackClient(r),
 			DBEnabled:          cfg.Store != nil,
+			CloudPGEnabled:     cfg.CloudPG != nil,
 			DBPath:             cfg.DBPath,
 			TotalSavedEpisodes: savedCount,
 			UploadActiveCount:  uploadActive,
@@ -624,6 +628,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	registerVideoPlayback(mux)
 	registerStatsRoutes(mux, cfg.Store)
+	registerCloudStatsRoutes(mux, cfg.CloudPG)
 	registerUploadRoutes(mux, cfg.Uploader)
 	registerUpdateRoutes(mux, cfg.Updater)
 

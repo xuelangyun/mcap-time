@@ -1,6 +1,6 @@
 # 质检元数据、排班归属与人员时长统计
 
-本文档描述 `mcap-time` 的质检元数据解析、人员排班归属、人员时长统计看板与多 Sheet Excel 导出逻辑（后端对应 [qcmeta.go](../internal/qcmeta/qcmeta.go)、[schedule.go](../internal/schedule/schedule.go)、[ingest.go](../internal/statsdb/ingest.go)、[query.go](../internal/statsdb/query.go)、[export.go](../internal/statsdb/export.go)、[stats_api.go](../internal/server/stats_api.go)，前端对应 [stats.js](../web/js/stats.js)）。
+本文档描述 `mcap-time` 的质检元数据解析、人员排班归属、人员时长统计看板（含本地统计与云端 PostgreSQL 汇总子 Tab）与多 Sheet Excel 导出逻辑（后端对应 [qcmeta.go](../internal/qcmeta/qcmeta.go)、[schedule.go](../internal/schedule/schedule.go)、[ingest.go](../internal/statsdb/ingest.go)、[cloud_sync_store.go](../internal/statsdb/cloud_sync_store.go)、[query.go](../internal/statsdb/query.go)、[export.go](../internal/statsdb/export.go)、[stats_api.go](../internal/server/stats_api.go)、[cloud_stats_api.go](../internal/server/cloud_stats_api.go) 及 [internal/cloudpg/](../internal/cloudpg/)，前端对应 [stats.js](../web/js/stats.js)；云端数据库表结构见 [postgres.md](postgres.md)）。
 
 该模块对采集目录**严格保持只读**，不会修改或生成采集目录内的任何文件。
 
@@ -77,7 +77,8 @@ op02  13:00-18:00,19:00-21:30
 
 | 触发场景 | 数据库动作 | 时长与人员处理原则 |
 | --- | --- | --- |
-| **本工具实际完成 OSS 上传并成功调用 `POST /api/uploads/:id/complete`** | `OnActualUploadCompleted` -> `UpsertUploadedEpisode` | **零额外磁盘 I/O**：<br>1. 若 `episode_id` **已在 `episodes` 中**（此前已扫描过）：严格保留原 `primary_duration_ns`、`primary_topic`、`operator_code`、排班字段与 `episode_video_topics`，仅更新 `qc_status='pass'`、`has_pass_marker=1`、`has_upload_receipt=1`、`uploaded=1` 与上传/元数据字段。<br>2. 若 `episode_id` **尚不在库中**：直接按 `FIN.mcap` `global_duration_ns` 作为初始 `primary_duration_ns`（`primary_topic = "upload_global"`），采集员按 `dir_operator_suffix -> meta.json operator-id -> 未分配` 归属（若后续用户执行了目录扫描，`SaveScanBatch` 会将其平滑升级为精确主视频 Topic 时长与排班规则匹配人员）。 |
+| **本工具实际完成 OSS 上传并成功调用 `POST /api/uploads/:id/complete`** | `OnActualUploadCompleted` -> `UpsertUploadedEpisode` | **零额外磁盘 I/O**：<br>1. 若 `episode_id` **已在 `episodes` 中**（此前已扫描过）：严格保留原 `primary_duration_ns`、`primary_topic`、`operator_code`、排班字段与 `episode_video_topics`，仅更新 `qc_status='pass'`、`has_pass_marker=1`、`has_upload_receipt=1`、`uploaded=1`、`live_status='completed'` 并清空失败原因。<br>2. 若 `episode_id` **尚不在库中**：直接按 `FIN.mcap` `global_duration_ns` 作为初始 `primary_duration_ns`（`primary_topic = "upload_global"`），采集员按 `dir_operator_suffix -> meta.json operator-id -> 未分配` 归属（若后续用户执行了目录扫描，`SaveScanBatch` 会将其平滑升级为精确主视频 Topic 时长与排班规则匹配人员）。 |
+| **手动质检判定合格 / 不合格 / 撤销及上传目录挂载刷新** | `SyncManualReviewState` / `SyncUploadLibraryBatch` / `UpdateEpisodeLiveUploadState` | 实时同步质检状态、目录桶（`data_original` / `fail_data`）、上传实时阶段与统一失败原因（`scan`/`validate`/`review_sync`/`upload`）至本地 SQLite 并异步补推至云端 PostgreSQL；修复重扫或重新开传后自动清空失败原因。 |
 | **仅云端对账确认（`Reconcile` 命中 `/api/uploads/status` 历史记录，或 `/authorize` 直接返回 `complete`）** | `OnUploaded` -> `MarkEpisodeUploaded` | 仅当 `episode_id` 已存在于 `episodes` 时同步更新其 `uploaded=1` 与回执字段，**不向统计表新增未扫描条目**。 |
 
 ---
@@ -91,7 +92,7 @@ op02  13:00-18:00,19:00-21:30
 | **人员汇总** | 按当前筛选条件展示每位采集人员的总条数、总时长（`[h]:mm:ss` 原生 Excel 数值）、合格/不合格/待质检/已上传拆分条数与时长、合格率（`0.00%`）、出勤天数与涉及任务数 |
 | **每日人员统计** | 按「采集人员 + 操作日期」二维聚合每天工作量，日期列使用 `yyyy-mm-dd` 原生日期类型，时长使用 `[h]:mm:ss` 与小时（`0.0`）双列呈现 |
 | **每日时长柱状图** | 专门汇总并绘制各采集人员**每日合格/不合格堆积柱状图**：数值统一采用小时（保留 `1` 位小数），仅绘制合格与不合格（保留合格绿色与不合格红色语义区分，待质检不计入图表），X 轴显式设置 `yyyy-mm-dd` 日期格式 |
-| **数据明细** | 导出筛选范围内的逐条明细（共 36 列，含原排班告警高亮）；**严禁包含「相对路径」「来源桶」「时间来源」三列**；所有日期/时间列均使用 Excel 原生日期时间格式（`yyyy-mm-dd hh:mm:ss`），时长使用 `[h]:mm:ss` |
+| **数据明细** | 导出筛选范围内的逐条明细（本地导出固定 36 列，云端导出在第 37~41 列追加「实时上传状态」「上传进度」「实时上传速度(MB/s)」「失败原因」「来源客户端」）；**严禁包含「相对路径」「来源桶」「时间来源」「归属来源」四列**；所有日期/时间列均使用 Excel 原生日期时间格式（`yyyy-mm-dd hh:mm:ss`），时长使用 `[h]:mm:ss` |
 
 ---
 
