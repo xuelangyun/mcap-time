@@ -421,12 +421,12 @@ func TestSaveManualReviewMetadata1223Rules(t *testing.T) {
 		t.Fatalf("expected review timing fileName=%q, got %q", row.FileName, sub.Timing.FileName)
 	}
 
-	// 4. 1.2.24: fail 同样落盘 task_outcome，且允许在 timing=nil、operator-consent=no 时正常归档
+	// 4. 1.2.24: fail 同样落盘 task_outcome、task_variation 与 source_recording_id，且允许在 timing=nil、operator-consent=no 时正常归档
 	failDir := filepath.Join(baseDir, "PRT-001", "ep_fail_1224")
 	if err := os.MkdirAll(failDir, 0o755); err != nil {
 		t.Fatalf("mkdir fail episode: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(failDir, "meta.json"), []byte(`{"operator-consent":"no"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(failDir, "meta.json"), []byte(`{"operator-consent":"no","source_recording_id":"PRT-001/ep_fail_1224/ep_fail_1224.FIN.mcap"}`), 0o600); err != nil {
 		t.Fatalf("write fail meta.json: %v", err)
 	}
 	failRow := EpisodeRow{
@@ -436,15 +436,19 @@ func TestSaveManualReviewMetadata1223Rules(t *testing.T) {
 		Directory: failDir,
 		FileName:  "ep_fail_1224.FIN.mcap",
 	}
+	failVar := "  机械臂碰撞导致任务未完成  "
+	failSrc := "galbot_0999_20261224_115500"
 	failBundle, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
-		Row:         failRow,
-		Decision:    "fail",
-		Task:        task,
-		EnvID:       "site_01",
-		OperatorID:  "op01",
-		User:        user,
-		Timing:      nil,
-		TaskOutcome: TaskOutcomeFailure,
+		Row:               failRow,
+		Decision:          "fail",
+		Task:              task,
+		EnvID:             "site_01",
+		OperatorID:        "op01",
+		User:              user,
+		Timing:            nil,
+		TaskVariation:     &failVar,
+		TaskOutcome:       TaskOutcomeFailure,
+		SourceRecordingID: &failSrc,
 	})
 	if err != nil {
 		t.Fatalf("save fail 1.2.24 metadata failed: %v", err)
@@ -456,14 +460,136 @@ func TestSaveManualReviewMetadata1223Rules(t *testing.T) {
 	if failMeta["task_outcome"] != TaskOutcomeFailure || failMeta["task_outcome_confirmed"] != true {
 		t.Fatalf("unexpected fail task_outcome in meta.json: %+v", failMeta)
 	}
+	if failMeta["task_variation"] != "机械臂碰撞导致任务未完成" {
+		t.Fatalf("expected fail task_variation written, got %v", failMeta["task_variation"])
+	}
+	if failMeta["source_recording_id"] != failSrc || failMeta["source_recording_id_confirmed"] != true {
+		t.Fatalf("expected fail source_recording_id written, got %+v", failMeta)
+	}
 	var failRec map[string]any
 	if err := json.Unmarshal(failBundle.Inspection.Raw, &failRec); err != nil {
 		t.Fatalf("unmarshal fail qc_record: %v", err)
 	}
-	if failRec["task_outcome"] != TaskOutcomeFailure {
-		t.Fatalf("expected fail qc_record task_outcome=%q, got %v", TaskOutcomeFailure, failRec["task_outcome"])
+	if failRec["task_outcome"] != TaskOutcomeFailure || failRec["source_recording_id"] != failSrc {
+		t.Fatalf("expected fail qc_record task_outcome/source_recording_id, got %+v", failRec)
 	}
 	if err := SaveEpisodeOfflineReviewFields(nil, "", failRow, "fail", nil, TaskOutcomeFailure, nil); err != nil {
 		t.Fatalf("offline fail save with operator-consent=no should succeed, got %v", err)
+	}
+
+	// 5. 旧 meta.json 中非法/自指 source_recording_id 在手动质检（SourceRecordingID=nil）、离线保存与自动验收中均应被清洗
+	cleanDir := filepath.Join(baseDir, "PRT-001", "galbot_0777_20261224_101010")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatalf("mkdir clean episode: %v", err)
+	}
+	cleanRow := EpisodeRow{
+		ID:           "PRT-001/galbot_0777_20261224_101010",
+		Task:         "PRT-001",
+		UUID:         "galbot_0777_20261224_101010",
+		Directory:    cleanDir,
+		FileName:     "galbot_0777_20261224_101010.FIN.mcap",
+		RelativeFile: "PRT-001/galbot_0777_20261224_101010/galbot_0777_20261224_101010.FIN.mcap",
+	}
+	// 5a. 旧版写入的相对路径在手动质检未传 SourceRecordingID 时清洗为 "" 且标记 confirmed=true
+	if err := os.WriteFile(filepath.Join(cleanDir, "meta.json"), []byte(`{"source_recording_id":"PRT-001/galbot_0777_20261224_101010/galbot_0777_20261224_101010.FIN.mcap"}`), 0o600); err != nil {
+		t.Fatalf("write legacy path meta.json: %v", err)
+	}
+	cleanBundle, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:         cleanRow,
+		Decision:    "pass",
+		Task:        task,
+		EnvID:       "site_01",
+		OperatorID:  "op01",
+		User:        user,
+		Timing:      timing,
+		TaskOutcome: TaskOutcomeSuccess,
+	})
+	if err != nil {
+		t.Fatalf("save manual review cleaning legacy source_recording_id: %v", err)
+	}
+	var cleanMeta map[string]any
+	if err := json.Unmarshal(cleanBundle.Meta, &cleanMeta); err != nil {
+		t.Fatalf("unmarshal cleanMeta: %v", err)
+	}
+	if cleanMeta["source_recording_id"] != "" || cleanMeta["source_recording_id_confirmed"] != true {
+		t.Fatalf("expected legacy path cleaned to empty with confirmed=true, got %+v", cleanMeta)
+	}
+	var cleanRec map[string]any
+	if err := json.Unmarshal(cleanBundle.Inspection.Raw, &cleanRec); err != nil {
+		t.Fatalf("unmarshal cleanRec: %v", err)
+	}
+	if cleanRec["source_recording_id"] != "" {
+		t.Fatalf("expected qc_record source_recording_id empty, got %v", cleanRec["source_recording_id"])
+	}
+
+	// 5b. 指向自身录制编号的旧 source_recording_id 同样被离线保存清洗
+	if err := os.WriteFile(filepath.Join(cleanDir, "meta.json"), []byte(`{"source_recording_id":"galbot_0777_20261224_101010"}`), 0o600); err != nil {
+		t.Fatalf("write self source meta.json: %v", err)
+	}
+	if err := SaveEpisodeOfflineReviewFields(nil, "", cleanRow, "pass", nil, TaskOutcomeSuccess, nil); err != nil {
+		t.Fatalf("offline clean self source_recording_id: %v", err)
+	}
+	rawOffline, err := os.ReadFile(filepath.Join(cleanDir, "meta.json"))
+	if err != nil {
+		t.Fatalf("read offline meta.json: %v", err)
+	}
+	var offlineMeta map[string]any
+	if err := json.Unmarshal(rawOffline, &offlineMeta); err != nil {
+		t.Fatalf("unmarshal offlineMeta: %v", err)
+	}
+	if offlineMeta["source_recording_id"] != "" || offlineMeta["source_recording_id_confirmed"] != true {
+		t.Fatalf("expected offline self source_recording_id cleaned with confirmed=true, got %+v", offlineMeta)
+	}
+
+	// 5c. 合法的非自指旧 source_recording_id 在未显式覆盖时应保留并标记 confirmed=true
+	const validPrevSrc = "galbot_0777_20261224_090000"
+	if err := os.WriteFile(filepath.Join(cleanDir, "meta.json"), []byte(`{"source_recording_id":"`+validPrevSrc+`"}`), 0o600); err != nil {
+		t.Fatalf("write valid prev source meta.json: %v", err)
+	}
+	keepBundle, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:         cleanRow,
+		Decision:    "pass",
+		Task:        task,
+		EnvID:       "site_01",
+		OperatorID:  "op01",
+		User:        user,
+		Timing:      timing,
+		TaskOutcome: TaskOutcomeSuccess,
+	})
+	if err != nil {
+		t.Fatalf("save preserving valid prev source_recording_id: %v", err)
+	}
+	var keepMeta map[string]any
+	if err := json.Unmarshal(keepBundle.Meta, &keepMeta); err != nil {
+		t.Fatalf("unmarshal keepMeta: %v", err)
+	}
+	if keepMeta["source_recording_id"] != validPrevSrc || keepMeta["source_recording_id_confirmed"] != true {
+		t.Fatalf("expected valid prev source_recording_id preserved with confirmed=true, got %+v", keepMeta)
+	}
+
+	// 5d. 自动验收同样清洗非法旧路径（且不写 source_recording_id_confirmed）
+	if err := os.WriteFile(filepath.Join(cleanDir, "meta.json"), []byte(`{"source_recording_id":"PRT-001/legacy/FIN.mcap"}`), 0o600); err != nil {
+		t.Fatalf("write auto legacy meta.json: %v", err)
+	}
+	autoBundle, err := SaveAutoAcceptMetadata(SaveAutoAcceptMetadataRequest{
+		Row:        cleanRow,
+		Task:       *task,
+		EnvID:      "site_01",
+		OperatorID: "op01",
+		User:       user,
+		Timing:     *timing,
+	})
+	if err != nil {
+		t.Fatalf("SaveAutoAcceptMetadata cleaning legacy source: %v", err)
+	}
+	var autoMeta map[string]any
+	if err := json.Unmarshal(autoBundle.Meta, &autoMeta); err != nil {
+		t.Fatalf("unmarshal autoMeta: %v", err)
+	}
+	if autoMeta["source_recording_id"] != "" {
+		t.Fatalf("expected auto accept cleaned legacy source_recording_id, got %v", autoMeta["source_recording_id"])
+	}
+	if _, hasConfirmed := autoMeta["source_recording_id_confirmed"]; hasConfirmed {
+		t.Fatalf("auto accept should not set source_recording_id_confirmed, got %+v", autoMeta)
 	}
 }

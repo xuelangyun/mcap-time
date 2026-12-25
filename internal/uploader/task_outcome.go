@@ -172,6 +172,23 @@ func resolveRecordingFromRow(directoryName string, row EpisodeRow) (RecordingNam
 	return RecordingNameInfo{}, false
 }
 
+// sanitizePreviousSourceRecordingID 清洗旧 meta.json 中的 source_recording_id：
+// 仅保留符合标准录制编号格式且不等于当前录制自身编号的值，其余（如旧版写入的相对路径、非法值或自指）清空为 ""。
+func sanitizePreviousSourceRecordingID(prev any, rec RecordingNameInfo, hasRec bool) string {
+	raw, ok := prev.(string)
+	if !ok {
+		return ""
+	}
+	src := strings.TrimSpace(raw)
+	if src == "" {
+		return ""
+	}
+	if _, valid := ParseRecordingName(src); !valid || (hasRec && src == rec.ID) {
+		return ""
+	}
+	return src
+}
+
 // defaultFixedMetadata 返回与 MCAP Inspector 1.2.23 FIXED_METADATA 一致的固定元数据兜底对象。
 func defaultFixedMetadata() map[string]any {
 	return map[string]any{

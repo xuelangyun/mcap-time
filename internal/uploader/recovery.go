@@ -711,8 +711,7 @@ func SaveAutoAcceptMetadata(req SaveAutoAcceptMetadataRequest) (EpisodeMetadataB
 		rec, hasRec := resolveRecordingFromRow(directoryName, req.Row)
 		applyProtectedDeviceAndConsentFields(metaObj, prevObj, defaultsObj, rec, hasRec)
 		metaObj["episode-uuid"] = directoryName
-		prevSource, _ := prevObj["source_recording_id"].(string)
-		metaObj["source_recording_id"] = strings.TrimSpace(prevSource)
+		metaObj["source_recording_id"] = sanitizePreviousSourceRecordingID(prevObj["source_recording_id"], rec, hasRec)
 		if tID != "" {
 			metaObj["task-id"] = tID
 		}
@@ -937,6 +936,9 @@ func SaveEpisodeOfflineReviewFields(store *statsdb.Store, recoveryRoot string, r
 		if sourceRecordingID != nil {
 			metaObj["source_recording_id"] = strings.TrimSpace(*sourceRecordingID)
 			metaObj["source_recording_id_confirmed"] = true
+		} else {
+			metaObj["source_recording_id"] = sanitizePreviousSourceRecordingID(metaObj["source_recording_id"], rec, hasRec)
+			metaObj["source_recording_id_confirmed"] = true
 		}
 		if len(metaObj) == 0 {
 			return nil
@@ -963,9 +965,9 @@ type SaveManualReviewMetadataRequest struct {
 	Timing            *RecordingTiming // 可选：采集起止时间（fail 时允许为 nil）
 	Defaults          json.RawMessage  // 可选：云端固定元数据默认值
 	StartedAt         string           // 可选：前端开始质检时间 ISO8601
-	TaskVariation     *string          // 可选：任务变化与采集物品说明（pass 时覆盖写入 meta.json；nil 表示保留原值）
-	TaskOutcome       string           // 可选/合格必填：任务结果（Success / Failure / Recovered）
-	SourceRecordingID *string          // 可选：切分录制的源录制编号（nil 表示保留原值）
+	TaskVariation     *string          // 可选：任务变化与采集物品说明（覆盖写入 meta.json；nil 表示保留原值）
+	TaskOutcome       string           // 必填：任务结果（Success / Failure / Recovered）
+	SourceRecordingID *string          // 可选：切分录制的源录制编号（nil 表示保留合法原值并清洗非法旧值）
 }
 
 // SaveManualReviewMetadata 在手动质检流程中备份并原子写入 meta.json 与 qc_record.json
@@ -1029,8 +1031,8 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			metaObj["source_recording_id"] = src
 			metaObj["source_recording_id_confirmed"] = true
 		} else {
-			prevSource, _ := prevObj["source_recording_id"].(string)
-			metaObj["source_recording_id"] = strings.TrimSpace(prevSource)
+			metaObj["source_recording_id"] = sanitizePreviousSourceRecordingID(prevObj["source_recording_id"], rec, hasRec)
+			metaObj["source_recording_id_confirmed"] = true
 		}
 
 		reqOutcome := strings.TrimSpace(req.TaskOutcome)
