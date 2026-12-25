@@ -57,7 +57,7 @@ func main() {
 	defaultRoot := flag.String("root", "", "界面自动加载的默认目录路径")
 	workers := flag.Int("workers", defaultScanWorkers(), "MCAP 扫描并发协程数（默认按 CPU 核心数取 4~8，适配 SSD 并发读取；设为 1 可切回顺序扫描）")
 	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
-	pgDSNFlag := flag.String("pg-dsn", "", "PostgreSQL 云端集中统计连接串（默认使用内置 10.20.100.10:5432 配置）")
+	pgDSNFlag := flag.String("pg-dsn", "", "PostgreSQL 云端集中统计连接串（默认使用内置 10.20.100.10:5432 配置；设为 off 或 disabled 可完全关闭云端同步）")
 	updateProxy := flag.String("update-proxy", os.Getenv("MCAP_TIME_UPDATE_PROXY"), "GitHub 自我更新优先使用的加速地址前缀（留空使用内置加速列表）")
 	flag.Parse()
 
@@ -147,39 +147,44 @@ func main() {
 	}
 	defer uploadMgr.Close()
 
-	cloudPG := cloudpg.NewManager(cloudpg.ManagerOptions{
-		Store:      store,
-		DSN:        cloudpg.ResolveDSN(*pgDSNFlag),
-		AppVersion: appVersion,
-		LiveTransferProvider: func() cloudpg.LiveTransferReport {
-			src := uploadMgr.CaptureLiveTransferReport()
-			items := make([]cloudpg.LiveTransferItem, 0, len(src.Items))
-			for _, it := range src.Items {
-				items = append(items, cloudpg.LiveTransferItem{
-					EpisodeID:           it.EpisodeID,
-					Status:              it.Status,
-					Progress:            it.Progress,
-					TransferredBytes:    it.TransferredBytes,
-					TotalBytes:          it.TotalBytes,
-					SpeedBytesPerSecond: it.SpeedBytesPerSecond,
-					CurrentFile:         it.CurrentFile,
-				})
-			}
-			return cloudpg.LiveTransferReport{
-				Account: cloudpg.CloudAccountBrief{
-					UserID:       src.Account.UserID,
-					Username:     src.Account.Username,
-					Supplier:     src.Account.Supplier,
-					SupplierAbbr: src.Account.SupplierAbbr,
-				},
-				ActiveUploads: src.ActiveUploads,
-				QueuedUploads: src.QueuedUploads,
-				TotalSpeedBPS: src.TotalSpeedBPS,
-				Items:         items,
-			}
-		},
-	})
-	defer cloudPG.Close()
+	var cloudPG *cloudpg.Manager
+	if pgDSN := cloudpg.ResolveDSN(*pgDSNFlag); pgDSN == "" {
+		log.Print("云端 PostgreSQL 同步已关闭（-pg-dsn / MCAP_PG_DSN 设为 off/disabled）")
+	} else {
+		cloudPG = cloudpg.NewManager(cloudpg.ManagerOptions{
+			Store:      store,
+			DSN:        pgDSN,
+			AppVersion: appVersion,
+			LiveTransferProvider: func() cloudpg.LiveTransferReport {
+				src := uploadMgr.CaptureLiveTransferReport()
+				items := make([]cloudpg.LiveTransferItem, 0, len(src.Items))
+				for _, it := range src.Items {
+					items = append(items, cloudpg.LiveTransferItem{
+						EpisodeID:           it.EpisodeID,
+						Status:              it.Status,
+						Progress:            it.Progress,
+						TransferredBytes:    it.TransferredBytes,
+						TotalBytes:          it.TotalBytes,
+						SpeedBytesPerSecond: it.SpeedBytesPerSecond,
+						CurrentFile:         it.CurrentFile,
+					})
+				}
+				return cloudpg.LiveTransferReport{
+					Account: cloudpg.CloudAccountBrief{
+						UserID:       src.Account.UserID,
+						Username:     src.Account.Username,
+						Supplier:     src.Account.Supplier,
+						SupplierAbbr: src.Account.SupplierAbbr,
+					},
+					ActiveUploads: src.ActiveUploads,
+					QueuedUploads: src.QueuedUploads,
+					TotalSpeedBPS: src.TotalSpeedBPS,
+					Items:         items,
+				}
+			},
+		})
+		defer cloudPG.Close()
+	}
 
 	shutdownRequested := make(chan struct{}, 1)
 	restartRequested := make(chan struct{}, 1)

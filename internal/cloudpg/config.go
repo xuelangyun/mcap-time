@@ -43,12 +43,29 @@ func DefaultDSN() string {
 	)
 }
 
-// ResolveDSN 按优先级解析 PostgreSQL 连接串：CLI 参数 > 环境变量 MCAP_PG_DSN > 内置默认配置
+// IsDisabledDSN 判断传入的 DSN 配置是否为显式关闭标记（off / disabled / none / false / 0，不区分大小写）
+func IsDisabledDSN(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "disabled", "none", "false", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveDSN 按优先级解析 PostgreSQL 连接串：CLI 参数 > 环境变量 MCAP_PG_DSN > 内置默认配置；
+// 当显式设置为 off / disabled（或 none / false / 0）时返回空字符串，表示彻底关闭云端 PG 同步。
 func ResolveDSN(cliFlag string) string {
 	if trimmed := strings.TrimSpace(cliFlag); trimmed != "" {
+		if IsDisabledDSN(trimmed) {
+			return ""
+		}
 		return trimmed
 	}
 	if env := strings.TrimSpace(os.Getenv("MCAP_PG_DSN")); env != "" {
+		if IsDisabledDSN(env) {
+			return ""
+		}
 		return env
 	}
 	return DefaultDSN()

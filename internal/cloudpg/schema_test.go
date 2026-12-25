@@ -18,6 +18,27 @@ func TestConfigAndIdentity(t *testing.T) {
 		t.Fatalf("CLI 参数优先级异常: %s", got)
 	}
 
+	// 验证 off / disabled 等关闭标记在 CLI 与环境变量中的优先级和语义
+	for _, raw := range []string{"off", "OFF", " disabled ", "none", "false", "0"} {
+		if !IsDisabledDSN(raw) {
+			t.Fatalf("IsDisabledDSN(%q) 应返回 true", raw)
+		}
+		if got := ResolveDSN(raw); got != "" {
+			t.Fatalf("ResolveDSN(%q) 应返回空字符串以禁用 PG，实际 %q", raw, got)
+		}
+	}
+	t.Setenv("MCAP_PG_DSN", "disabled")
+	if got := ResolveDSN(""); got != "" {
+		t.Fatalf("环境变量 MCAP_PG_DSN=disabled 时 ResolveDSN 应返回空字符串，实际 %q", got)
+	}
+	if got := ResolveDSN("postgres://u:p@127.0.0.1:5432/db"); got != "postgres://u:p@127.0.0.1:5432/db" {
+		t.Fatalf("CLI 显式 DSN 应覆盖 MCAP_PG_DSN=disabled，实际 %q", got)
+	}
+	t.Setenv("MCAP_PG_DSN", "postgres://env:env@127.0.0.1:5432/envdb")
+	if got := ResolveDSN("off"); got != "" {
+		t.Fatalf("CLI -pg-dsn=off 应覆盖环境变量 MCAP_PG_DSN，实际 %q", got)
+	}
+
 	id1 := ResolveClientIdentity("test-v1", DefaultDSN())
 	id2 := ResolveClientIdentity("test-v1", DefaultDSN())
 	if !strings.HasPrefix(id1.ClientID, "node_") || len(id1.ClientID) != 21 {
