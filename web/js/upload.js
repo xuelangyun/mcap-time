@@ -1105,7 +1105,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     if (c.locked && c.loggedIn && c.lockReason) warnings.push(c.lockReason);
     if (c.connectionWarning) warnings.push(c.connectionWarning);
     if (c.syncError) warnings.push(c.syncError);
-    if (snap.summary?.networkWaitNotice) warnings.push(snap.summary.networkWaitNotice);
+    if ((snap.summary?.activeCount || 0) > 0 && snap.summary?.networkWaitNotice) {
+      warnings.push(snap.summary.networkWaitNotice);
+    }
     if (Array.isArray(snap.library?.warnings) && snap.library.warnings.length > 0) {
       warnings.push(`目录提示：${snap.library.warnings[0]}${snap.library.warnings.length > 1 ? ` 等 ${snap.library.warnings.length} 条` : ""}`);
     }
@@ -1484,7 +1486,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       } else if (isPaused) {
         el.uploadProgressLabel.textContent = "上传已全局暂停";
         el.uploadProgressLabel.title = "";
-      } else if (sum.networkWaitNotice) {
+      } else if ((sum.activeCount || 0) > 0 && sum.networkWaitNotice) {
         el.uploadProgressLabel.textContent = "网络中断，等待恢复…";
         el.uploadProgressLabel.title = sum.networkWaitNotice;
       } else if ((sum.activeCount || 0) > 0) {

@@ -20,9 +20,9 @@ const effectiveLiveStatusExpr = `CASE
 	ELSE live_status
 END`
 
-// effectiveSpeedExpr 统一在 SQL 层计算有效实时速度（超过 30 秒无心跳归零）
+// effectiveSpeedExpr 统一在 SQL 层计算有效实时速度（仅未完成且处于 uploading 且 30 秒内有心跳时计入，否则归零）
 const effectiveSpeedExpr = `CASE
-	WHEN live_status IN ('preparing', 'uploading', 'verifying')
+	WHEN uploaded = 0 AND live_status = 'uploading'
 	     AND live_updated_at >= NOW() - INTERVAL '30 seconds' THEN upload_speed_bps
 	ELSE 0
 END`
@@ -91,22 +91,25 @@ func (m *Manager) QuerySummary(ctx context.Context, filter statsdb.StatsFilter) 
 	resp.KPI.PGSyncedCount = resp.KPI.TotalCount
 	resp.KPI.PGPendingCount = 0
 
-	// 统计近 45 秒内在线客户端数与节点实测总上传速率（优先取节点实测总速率）
+	// 统计在线客户端数（45 秒心跳容错）与活跃节点实测总上传速率（与明细 30 秒离线超时窗口严格对齐，且要求 active_uploads > 0）
 	var onlineNodes int
 	var nodeSpeedSum float64
-	if err := pool.QueryRow(qCtx, `
-		SELECT COUNT(1), COALESCE(SUM(total_speed_bps), 0)
+	nodeQuery := `
+		SELECT
+			COUNT(1) FILTER (WHERE last_heartbeat_at >= NOW() - INTERVAL '45 seconds'),
+			COALESCE(SUM(total_speed_bps) FILTER (WHERE last_heartbeat_at >= NOW() - INTERVAL '30 seconds' AND active_uploads > 0), 0)
 		FROM mcap_client_nodes
-		WHERE last_heartbeat_at >= NOW() - INTERVAL '45 seconds'
-	`).Scan(&onlineNodes, &nodeSpeedSum); err == nil {
+	`
+	var nodeArgs []any
+	if clientVal := strings.TrimSpace(filter.ClientFilter); clientVal != "" {
+		nodeQuery += ` WHERE client_id = $1 OR upload_username = $1`
+		nodeArgs = append(nodeArgs, clientVal)
+	}
+	if err := pool.QueryRow(qCtx, nodeQuery, nodeArgs...).Scan(&onlineNodes, &nodeSpeedSum); err == nil {
 		resp.KPI.OnlineClientCount = onlineNodes
-		if nodeSpeedSum > 0 {
-			resp.KPI.GlobalSpeedBPS = nodeSpeedSum
-		} else {
-			resp.KPI.GlobalSpeedBPS = episodesSpeedSum
-		}
+		resp.KPI.GlobalSpeedBPS = resolveGlobalSpeedBPS(resp.KPI.UploadingCount, hasEpisodeLevelFilter(filter), nodeSpeedSum, episodesSpeedSum)
 	} else {
-		resp.KPI.GlobalSpeedBPS = episodesSpeedSum
+		resp.KPI.GlobalSpeedBPS = resolveGlobalSpeedBPS(resp.KPI.UploadingCount, true, 0, episodesSpeedSum)
 	}
 
 	queryOperators := `
@@ -630,4 +633,48 @@ func calcCloudRates(passCount, failCount, totalCount int) (float64, float64) {
 		totalRatio = float64(passCount) * 100 / float64(totalCount)
 	}
 	return inspectedRate, totalRatio
+}
+
+// hasEpisodeLevelFilter 判断当前筛选是否包含明细级条件（日期/人员/任务/质检/数据状态/上传状态/关键字）
+func hasEpisodeLevelFilter(filter statsdb.StatsFilter) bool {
+	if strings.TrimSpace(filter.DateFrom) != "" ||
+		strings.TrimSpace(filter.DateTo) != "" ||
+		strings.TrimSpace(filter.OperatorCode) != "" ||
+		strings.TrimSpace(filter.TaskCode) != "" ||
+		strings.TrimSpace(filter.ScanStatus) != "" ||
+		strings.TrimSpace(filter.Keyword) != "" {
+		return true
+	}
+	qc := strings.TrimSpace(filter.QCStatus)
+	if qc != "" && qc != "all" {
+		return true
+	}
+	up := strings.TrimSpace(filter.Uploaded)
+	if up != "" && up != "all" {
+		return true
+	}
+	return false
+}
+
+// resolveGlobalSpeedBPS 按筛选口径与在途数量计算云端汇总实时总速度：
+// 1. 当前筛选范围内无正在上传任务（uploadingCount <= 0）时恒为 0；
+// 2. 存在明细级筛选条件时直接采用命中明细的速率之和 episodesSpeedSum；
+// 3. 无明细筛选（或仅按客户端筛选）时优先采用节点实测总速率 nodeSpeedSum，归零时回退 episodesSpeedSum。
+func resolveGlobalSpeedBPS(uploadingCount int, hasDetailFilter bool, nodeSpeedSum, episodesSpeedSum float64) float64 {
+	if uploadingCount <= 0 {
+		return 0
+	}
+	if hasDetailFilter {
+		if episodesSpeedSum < 0 {
+			return 0
+		}
+		return episodesSpeedSum
+	}
+	if nodeSpeedSum > 0 {
+		return nodeSpeedSum
+	}
+	if episodesSpeedSum > 0 {
+		return episodesSpeedSum
+	}
+	return 0
 }

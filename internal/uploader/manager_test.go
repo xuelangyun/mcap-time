@@ -1302,18 +1302,22 @@ func TestManagerSummaryTotalETAAndBatchProgress(t *testing.T) {
 
 	mgr.mu.Lock()
 	mgr.paused = false
-	mgr.netWaitNotice = "网络中断，等待恢复"
+	mgr.setNetWaitNoticeLocked("T1/ep1", "网络中断，等待恢复")
 	mgr.mu.Unlock()
 	waitSt := mgr.State()
 	if waitSt.Summary.ETASeconds != 0 || waitSt.Summary.ETAFinishUnixMs != 0 {
 		t.Fatalf("断网等待状态下不应返回 ETA: sec=%.2f finish=%d", waitSt.Summary.ETASeconds, waitSt.Summary.ETAFinishUnixMs)
 	}
 
-	// 清理测试中手工注入的 active 句柄，避免 defer mgr.Close() 等待
+	// 清理测试中手工注入的 active 句柄，避免 defer mgr.Close() 等待；同时验证空闲态不再残留 networkWaitNotice
 	mgr.mu.Lock()
 	delete(mgr.active, "T1/ep1")
 	delete(mgr.queue, "T1/ep2")
 	mgr.mu.Unlock()
+	idleSt := mgr.State()
+	if idleSt.Summary.NetworkWaitNotice != "" {
+		t.Fatalf("无活跃任务时不应残留 networkWaitNotice，实际 %q", idleSt.Summary.NetworkWaitNotice)
+	}
 }
 
 func TestManagerUploadExcludesNonFinMcap(t *testing.T) {
@@ -2857,5 +2861,135 @@ func TestUploadLifecycleSyncsLibraryAndReviewToStatsDB(t *testing.T) {
 	d, _ = store.GetEpisodeDetail(uuid)
 	if d.LiveStatus != "uploading" || d.FailureStage != "" || d.FailureReason != "" {
 		t.Fatalf("重新上传后未清空 upload 失败原因: %+v", d)
+	}
+}
+
+func TestCaptureLiveTransferReportSpeedResetAndMeterSampling(t *testing.T) {
+	mgr, err := NewManager(ManagerOptions{
+		StateDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer mgr.Close()
+	// 测试向 active/finalizing 注入了桩句柄，需在 mgr.Close() 前清理，避免 stopActiveTasks 无限等待桩句柄退出
+	defer func() {
+		mgr.mu.Lock()
+		clear(mgr.active)
+		clear(mgr.finalizing)
+		clear(mgr.netWaitNotices)
+		mgr.mu.Unlock()
+	}()
+
+	// 向全局 meter 注入最近 1 秒 20 MB/s 的滑窗采样，模拟刚结束传输但 5 秒窗口内仍有残留速率
+	now := nowFloatSec()
+	mgr.meter.mu.Lock()
+	mgr.meter.total = 20 * 1024 * 1024
+	mgr.meter.q = []meterPoint{
+		{t: now - 1.0, total: 0},
+		{t: now, total: 20 * 1024 * 1024},
+	}
+	mgr.meter.mu.Unlock()
+
+	// 1. 无活跃任务时，TotalSpeedBPS 必须立即归零，不得上报滑窗残留速率
+	rep := mgr.CaptureLiveTransferReport()
+	if rep.ActiveUploads != 0 || rep.TotalSpeedBPS != 0 {
+		t.Fatalf("无活跃上传时 TotalSpeedBPS 应归零，实际: %+v", rep)
+	}
+
+	const taskID = "PRT-900/ep-speed-1"
+	mgr.cloud.UpdateUploadState(taskID, func(st *UploadTaskState) {
+		st.UUID = "ep-speed-1"
+		st.Status = "uploading"
+		st.Progress = 0.4
+		st.SpeedBytesPerSecond = 99 * 1024 * 1024 // 故意写入静止的高速旧值，验证不会直接沿用
+	}, false)
+
+	newClosedHandle := func() *activeTaskHandle {
+		done := make(chan struct{})
+		close(done)
+		return &activeTaskHandle{
+			cancel: func() {},
+			done:   done,
+		}
+	}
+
+	// 2. 仅在 finalizing（收尾校验）时，总速率与单包速率均应为 0
+	mgr.mu.Lock()
+	mgr.finalizing[taskID] = newClosedHandle()
+	mgr.mu.Unlock()
+	rep = mgr.CaptureLiveTransferReport()
+	if rep.ActiveUploads != 1 || rep.TotalSpeedBPS != 0 || len(rep.Items) != 1 || rep.Items[0].SpeedBytesPerSecond != 0 {
+		t.Fatalf("仅收尾校验阶段时速度应归零，实际: %+v", rep)
+	}
+
+	// 3. 活跃 uploading 但单包 Meter 停滞超 5 秒时，单包速度应自动归零而非沿用 99 MB/s 旧值
+	stalePkgMeter := NewMeter()
+	stalePkgMeter.mu.Lock()
+	stalePkgMeter.total = 10 * 1024 * 1024
+	stalePkgMeter.q = []meterPoint{
+		{t: now - 8.0, total: 0},
+		{t: now - 6.0, total: 10 * 1024 * 1024},
+	}
+	stalePkgMeter.mu.Unlock()
+
+	activeH := newClosedHandle()
+	activeH.meter.Store(stalePkgMeter)
+	mgr.mu.Lock()
+	delete(mgr.finalizing, taskID)
+	mgr.active[taskID] = activeH
+	mgr.mu.Unlock()
+
+	rep = mgr.CaptureLiveTransferReport()
+	if rep.TotalSpeedBPS <= 0 {
+		t.Fatalf("有活跃上传且全局 meter 有效时 TotalSpeedBPS 应 > 0，实际 %v", rep.TotalSpeedBPS)
+	}
+	if len(rep.Items) != 1 || rep.Items[0].SpeedBytesPerSecond != 0 {
+		t.Fatalf("单包 Meter 停滞超 5 秒时单包速度应自动归零，实际: %+v", rep.Items)
+	}
+
+	// 4. 单包 Meter 有实时流量时，单包速度应返回实时采样值
+	livePkgMeter := NewMeter()
+	livePkgMeter.mu.Lock()
+	livePkgMeter.total = 10 * 1024 * 1024
+	livePkgMeter.q = []meterPoint{
+		{t: now - 1.0, total: 0},
+		{t: now, total: 10 * 1024 * 1024},
+	}
+	livePkgMeter.mu.Unlock()
+	activeH.meter.Store(livePkgMeter)
+
+	rep = mgr.CaptureLiveTransferReport()
+	if len(rep.Items) != 1 || rep.Items[0].SpeedBytesPerSecond <= 5*1024*1024 {
+		t.Fatalf("单包 Meter 活跃时应返回实时采样速率，实际: %+v", rep.Items)
+	}
+
+	// 5. 状态切换为 verifying 或处于暂停/断网等待态时，速度立即归零
+	mgr.cloud.UpdateUploadState(taskID, func(st *UploadTaskState) {
+		st.Status = "verifying"
+	}, false)
+	rep = mgr.CaptureLiveTransferReport()
+	if len(rep.Items) != 1 || rep.Items[0].SpeedBytesPerSecond != 0 {
+		t.Fatalf("verifying 阶段单包速度应归零，实际: %+v", rep.Items)
+	}
+
+	mgr.cloud.UpdateUploadState(taskID, func(st *UploadTaskState) {
+		st.Status = "uploading"
+	}, false)
+	mgr.mu.Lock()
+	mgr.paused = true
+	mgr.mu.Unlock()
+	rep = mgr.CaptureLiveTransferReport()
+	if rep.TotalSpeedBPS != 0 || (len(rep.Items) > 0 && rep.Items[0].SpeedBytesPerSecond != 0) {
+		t.Fatalf("暂停状态下总速率与单包速率均应归零，实际: %+v", rep)
+	}
+
+	mgr.mu.Lock()
+	mgr.paused = false
+	mgr.setNetWaitNoticeLocked(taskID, "等待网络恢复")
+	mgr.mu.Unlock()
+	rep = mgr.CaptureLiveTransferReport()
+	if rep.TotalSpeedBPS != 0 || (len(rep.Items) > 0 && rep.Items[0].SpeedBytesPerSecond != 0) {
+		t.Fatalf("断网等待状态下总速率与单包速率均应归零，实际: %+v", rep)
 	}
 }

@@ -632,14 +632,39 @@ func (c *OSSTransferClient) waitNetworkIfAllowed(ctx context.Context, cause erro
 		return fmt.Errorf("网络中断超过 %g 分钟仍未恢复，已保留断点: %w", c.opts.NetWaitMinutes, cause)
 	}
 
+	// 先立刻探测一次目标 OSS 端点连通性：若端点可达说明仅是单连接瞬时抖动（EOF/reset/单次超时），
+	// 短退避后直接交由上层重试，绝不误报全局「网络中断」。
+	if probeErr := c.testBucket(ctx); probeErr == nil {
+		timer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	} else if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	t0 := time.Now()
+	downEmitted := false
+	resolved := false
+	defer func() {
+		// 只要触发过 down 回调，即使等待期间因暂停/取消/切目录触发 ctx.Done() 也必须清理，杜绝断网提示永久残留
+		if downEmitted && !resolved && c.opts.NetWaitCallback != nil {
+			c.opts.NetWaitCallback("cancelled", time.Since(t0).Seconds(), "")
+		}
+	}()
 	if c.opts.NetWaitCallback != nil {
 		c.opts.NetWaitCallback("down", 0, cause.Error())
+		downEmitted = true
 	}
 	sleepSec := probeMinSec
 	for {
 		waited := time.Since(t0).Seconds()
 		if waited >= rem {
+			resolved = true
 			if c.opts.NetWaitCallback != nil {
 				c.opts.NetWaitCallback("giveup", waited, cause.Error())
 			}
@@ -663,6 +688,7 @@ func (c *OSSTransferClient) waitNetworkIfAllowed(ctx context.Context, cause erro
 			c.waitedMu.Lock()
 			c.waitedUsed += waited
 			c.waitedMu.Unlock()
+			resolved = true
 			if c.opts.NetWaitCallback != nil {
 				c.opts.NetWaitCallback("up", waited, "")
 			}
@@ -675,6 +701,7 @@ func (c *OSSTransferClient) waitNetworkIfAllowed(ctx context.Context, cause erro
 func (c *OSSTransferClient) runWithRetry(ctx context.Context, op func() error) error {
 	tries := 0
 	nets := 0
+	quickNetRetries := 0
 	budgetSec := c.opts.NetWaitMinutes * 60.0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -691,6 +718,18 @@ func (c *OSSTransferClient) runWithRetry(ctx context.Context, op func() error) e
 			return fmt.Errorf("%w: %v", ErrCredentialsExpired, err)
 		}
 		if budgetSec > 0 && LooksNetwork(err) && nets < 60 {
+			// 首次遇到单连接偶发抖动时先快速重试 1 次，避免无谓进入断网探测
+			if quickNetRetries == 0 {
+				quickNetRetries++
+				timer := time.NewTimer(300 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
 			nets++
 			if werr := c.waitNetworkIfAllowed(ctx, err); werr != nil {
 				return werr

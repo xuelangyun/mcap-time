@@ -200,3 +200,156 @@ func TestLiveSyncAntiDegradationAndQueries(t *testing.T) {
 		t.Fatalf("云端导出 Excel 为空")
 	}
 }
+
+func TestGlobalSpeedResolutionAndFilterScope(t *testing.T) {
+	if hasEpisodeLevelFilter(statsdb.StatsFilter{}) {
+		t.Fatalf("空筛选不应判定为明细级筛选")
+	}
+	if hasEpisodeLevelFilter(statsdb.StatsFilter{ClientFilter: "node_abc", QCStatus: "all", Uploaded: "all"}) {
+		t.Fatalf("仅按客户端筛选不应判定为明细级筛选")
+	}
+	for _, f := range []statsdb.StatsFilter{
+		{DateFrom: "2026-12-24"},
+		{OperatorCode: "op01"},
+		{TaskCode: "PRT-100"},
+		{QCStatus: "pass"},
+		{ScanStatus: "ok"},
+		{Uploaded: "uploading"},
+		{Keyword: "ep"},
+	} {
+		if !hasEpisodeLevelFilter(f) {
+			t.Fatalf("筛选 %+v 应判定为明细级筛选", f)
+		}
+	}
+
+	// 1. 当前筛选范围内无正在上传任务时，无论全网节点速率多高都必须归零
+	if got := resolveGlobalSpeedBPS(0, false, 80_000_000, 10_000_000); got != 0 {
+		t.Fatalf("UploadingCount=0 时 GlobalSpeedBPS 必须为 0，实际 %v", got)
+	}
+	// 2. 无明细筛选（或仅按客户端筛选）优先采用节点实测总速率，为 0 时回退明细速率之和
+	if got := resolveGlobalSpeedBPS(2, false, 80_000_000, 60_000_000); got != 80_000_000 {
+		t.Fatalf("无明细筛选应优先取节点速率 80MB/s，实际 %v", got)
+	}
+	if got := resolveGlobalSpeedBPS(2, false, 0, 60_000_000); got != 60_000_000 {
+		t.Fatalf("节点速率为 0 时应回退明细速率之和 60MB/s，实际 %v", got)
+	}
+	// 3. 存在明细级筛选时，严格采用命中筛选条件的明细速率之和，不被全网节点速率覆盖
+	if got := resolveGlobalSpeedBPS(1, true, 80_000_000, 18_000_000); got != 18_000_000 {
+		t.Fatalf("明细级筛选应取命中明细速率 18MB/s，实际 %v", got)
+	}
+}
+
+func TestLiveGlobalSpeedWindowAndFiltering(t *testing.T) {
+	if os.Getenv("MCAP_PG_VERIFY_LIVE") != "1" {
+		t.Skip("设置 MCAP_PG_VERIFY_LIVE=1 时执行线上 PG 实时总速度窗口与筛选校验")
+	}
+
+	const (
+		testClientID = "__test_client_speed_20261225__"
+		testEpID     = "__test_ep_speed_20261225__"
+		testTaskCode = "__PRT_SPEED_TEST__"
+	)
+	ctx := context.Background()
+	dsn := ResolveDSN("")
+
+	pool, err := NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("连接线上 PG 失败: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM mcap_episodes WHERE episode_id = $1`, testEpID)
+		_, _ = pool.Exec(ctx, `DELETE FROM mcap_client_nodes WHERE client_id = $1`, testClientID)
+		pool.Close()
+	}()
+	if err := EnsureSchema(ctx, pool); err != nil {
+		t.Fatalf("EnsureSchema 失败: %v", err)
+	}
+	_, _ = pool.Exec(ctx, `DELETE FROM mcap_episodes WHERE episode_id = $1`, testEpID)
+	_, _ = pool.Exec(ctx, `DELETE FROM mcap_client_nodes WHERE client_id = $1`, testClientID)
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO mcap_client_nodes (
+			client_id, hostname, local_ip, os_name, app_version,
+			upload_user_id, upload_username, supplier, supplier_abbr,
+			active_uploads, queued_uploads, total_speed_bps,
+			last_heartbeat_at, first_seen_at, updated_at
+		) VALUES (
+			$1, 'test-speed-host', '127.0.0.1', 'windows', 'test',
+			'u-spd', 'speed_tester', '', '',
+			1, 0, 50000000,
+			NOW(), NOW(), NOW()
+		)
+	`, testClientID)
+	if err != nil {
+		t.Fatalf("写入测试节点失败: %v", err)
+	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO mcap_episodes (
+			episode_id, task_dir, task_code, operate_date, operator_code,
+			qc_status, uploaded, live_status, upload_progress, upload_speed_bps,
+			source_client_id, source_hostname, source_local_ip, source_upload_username,
+			live_updated_at, first_seen_at, last_seen_at
+		) VALUES (
+			$1, $2, $2, '2026-12-25', 'op_spd',
+			'pass', 0, 'uploading', 0.5, 22000000,
+			$3, 'test-speed-host', '127.0.0.1', 'speed_tester',
+			NOW(), NOW(), NOW()
+		)
+	`, testEpID, testTaskCode, testClientID)
+	if err != nil {
+		t.Fatalf("写入测试在途记录失败: %v", err)
+	}
+
+	mgr := &Manager{pool: pool, online: true, schemaReady: true}
+
+	// 1. 仅按测试客户端筛选（无明细级筛选）：应返回该节点 30 秒内实测总速率 50MB/s
+	sumClient, err := mgr.QuerySummary(ctx, statsdb.StatsFilter{ClientFilter: testClientID})
+	if err != nil {
+		t.Fatalf("QuerySummary(client) 失败: %v", err)
+	}
+	if sumClient.KPI.UploadingCount != 1 || sumClient.KPI.GlobalSpeedBPS != 50000000 {
+		t.Fatalf("按客户端筛选应取节点总速率 50000000，实际: uploading=%d speed=%v", sumClient.KPI.UploadingCount, sumClient.KPI.GlobalSpeedBPS)
+	}
+
+	// 2. 按命中任务号筛选（明细级筛选）：应返回明细速率 22MB/s，而非节点总速率 50MB/s
+	sumTask, err := mgr.QuerySummary(ctx, statsdb.StatsFilter{TaskCode: testTaskCode})
+	if err != nil {
+		t.Fatalf("QuerySummary(task) 失败: %v", err)
+	}
+	if sumTask.KPI.UploadingCount != 1 || sumTask.KPI.GlobalSpeedBPS != 22000000 {
+		t.Fatalf("按任务筛选应取命中明细速率 22000000，实际: uploading=%d speed=%v", sumTask.KPI.UploadingCount, sumTask.KPI.GlobalSpeedBPS)
+	}
+
+	// 3. 按不匹配任务号筛选（UploadingCount=0）：总速率必须为 0
+	sumNone, err := mgr.QuerySummary(ctx, statsdb.StatsFilter{TaskCode: "__NON_EXISTENT_TASK_SPEED__"})
+	if err != nil {
+		t.Fatalf("QuerySummary(none) 失败: %v", err)
+	}
+	if sumNone.KPI.UploadingCount != 0 || sumNone.KPI.GlobalSpeedBPS != 0 {
+		t.Fatalf("无命中在途任务时 GlobalSpeedBPS 必须为 0，实际: uploading=%d speed=%v", sumNone.KPI.UploadingCount, sumNone.KPI.GlobalSpeedBPS)
+	}
+
+	// 4. 节点心跳回拨至 35 秒前（超过 30 秒速率窗口但仍在 45 秒在线窗口内）：节点速率不再计入，回退明细速率或归零
+	if _, err := pool.Exec(ctx, `
+		UPDATE mcap_client_nodes
+		SET last_heartbeat_at = NOW() - INTERVAL '35 seconds'
+		WHERE client_id = $1
+	`, testClientID); err != nil {
+		t.Fatalf("更新节点心跳失败: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE mcap_episodes
+		SET live_updated_at = NOW() - INTERVAL '35 seconds'
+		WHERE episode_id = $1
+	`, testEpID); err != nil {
+		t.Fatalf("更新明细心跳失败: %v", err)
+	}
+	sumStale, err := mgr.QuerySummary(ctx, statsdb.StatsFilter{ClientFilter: testClientID})
+	if err != nil {
+		t.Fatalf("QuerySummary(stale) 失败: %v", err)
+	}
+	if sumStale.KPI.UploadingCount != 0 || sumStale.KPI.OfflineCount != 1 || sumStale.KPI.GlobalSpeedBPS != 0 {
+		t.Fatalf("超时 35 秒后应转为 offline 且 GlobalSpeedBPS=0，实际: uploading=%d offline=%d speed=%v",
+			sumStale.KPI.UploadingCount, sumStale.KPI.OfflineCount, sumStale.KPI.GlobalSpeedBPS)
+	}
+}

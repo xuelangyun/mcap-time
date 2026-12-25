@@ -42,6 +42,7 @@ type activeTaskHandle struct {
 	done   chan struct{}
 	plan   UploadPartPlan
 	root   string
+	meter  atomic.Pointer[Meter] // 单包实时速率计量器，供云端心跳按需实时采样并在停滞超 5 秒后自动归零
 }
 
 // episodeFinalizeJob 描述已完成 OSS 传输、移交独立收尾队列执行二次校验、/complete 与回执落盘的上下文
@@ -122,7 +123,7 @@ type Manager struct {
 	scanActive           atomic.Bool
 	lastReconcile        *ReconcileResult
 	lastAuth             lastOSSAuthSummary
-	netWaitNotice        string
+	netWaitNotices       map[string]string // 按活跃任务 ID 追踪断网等待提示，避免多任务覆盖或空闲残留
 	cloudStateObserved   bool
 	lastCloudLocked      bool
 	lastCloudHardLock    bool
@@ -219,6 +220,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		finalizing:     make(map[string]*activeTaskHandle),
 		cancelled:      make(map[string]bool),
 		ejectingRoots:  make(map[string]int),
+		netWaitNotices: make(map[string]string),
 		cloudRefreshCh: make(chan struct{}, 1),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
@@ -1382,6 +1384,9 @@ func (m *Manager) PauseWithMode(mode string) LiveStateSnapshot {
 	m.pauseDraining = false
 	m.mu.Unlock()
 	m.stopActiveTasks()
+	m.mu.Lock()
+	clear(m.netWaitNotices)
+	m.mu.Unlock()
 	m.meter.Reset()
 	m.appendLog("已立即暂停全部上传任务（已保留续传断点）")
 	m.sse.Notify()
@@ -1997,6 +2002,7 @@ func (m *Manager) wake() {
 					m.mu.Lock()
 					if cur, ok := m.active[ep.ID]; ok && cur == h {
 						delete(m.active, ep.ID)
+						delete(m.netWaitNotices, ep.ID)
 						m.queueEpoch++
 					}
 					drainedNow := m.finishPauseDrainingIfIdleLocked()
@@ -3273,6 +3279,7 @@ func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *active
 	m.mu.Lock()
 	if cur, ok := m.active[job.row.ID]; ok && cur == prevHandle {
 		delete(m.active, job.row.ID)
+		delete(m.netWaitNotices, job.row.ID)
 	}
 	m.finalizing[job.row.ID] = finHandle
 	m.queueEpoch++
@@ -3481,6 +3488,9 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 	var progMu sync.Mutex
 	var pkgTransferred int64
 	pkgMeter := NewMeter()
+	if handle != nil {
+		handle.meter.Store(pkgMeter)
+	}
 	lastReportAt := time.Now()
 	cleanPrefix := strings.TrimSuffix(authResp.Prefix, "/")
 
@@ -4173,26 +4183,68 @@ func (m *Manager) newOSSClientForAuth(auth UploadAuthorizeResponse, settings Upl
 			switch ev {
 			case "down":
 				m.mu.Lock()
-				m.netWaitNotice = fmt.Sprintf("网络中断（%s），等待恢复后自动续传…", episodeID)
+				if _, alive := m.active[episodeID]; alive {
+					m.setNetWaitNoticeLocked(episodeID, fmt.Sprintf("网络中断（%s），等待恢复后自动续传…", episodeID))
+				}
 				m.mu.Unlock()
 				m.appendLog(fmt.Sprintf("⚠ [%s] 网络中断，等待恢复后自动续传：%s", episodeID, errText))
 			case "tick":
 				m.mu.Lock()
-				m.netWaitNotice = fmt.Sprintf("网络中断，已等待 %d 秒（恢复后自动续传）", int(waited))
+				if _, alive := m.active[episodeID]; alive {
+					m.setNetWaitNoticeLocked(episodeID, fmt.Sprintf("网络中断，已等待 %d 秒（恢复后自动续传）", int(waited)))
+				}
 				m.mu.Unlock()
 			default:
 				m.mu.Lock()
-				m.netWaitNotice = ""
+				m.setNetWaitNoticeLocked(episodeID, "")
 				m.mu.Unlock()
-				if ev == "up" {
+				switch ev {
+				case "up":
 					m.appendLog(fmt.Sprintf("✔ [%s] 网络已恢复（等待 %d 秒），继续传输", episodeID, int(waited)))
-				} else {
+				case "giveup":
 					m.appendLog(fmt.Sprintf("✘ [%s] 网络等待超时，已保留断点", episodeID))
 				}
 			}
 			m.sse.Notify()
 		},
 	})
+}
+
+// setNetWaitNoticeLocked 持锁更新或清除指定任务的断网等待提示
+func (m *Manager) setNetWaitNoticeLocked(episodeID, notice string) {
+	if episodeID == "" {
+		return
+	}
+	if notice == "" {
+		delete(m.netWaitNotices, episodeID)
+		return
+	}
+	if m.netWaitNotices == nil {
+		m.netWaitNotices = make(map[string]string)
+	}
+	m.netWaitNotices[episodeID] = notice
+}
+
+// currentNetWaitNoticeLocked 持锁汇总当前仍在传输中的断网等待提示，并顺带剔除已退出 m.active 的陈旧条目
+func (m *Manager) currentNetWaitNoticeLocked() string {
+	if len(m.active) == 0 || len(m.netWaitNotices) == 0 {
+		if len(m.active) == 0 && len(m.netWaitNotices) > 0 {
+			clear(m.netWaitNotices)
+		}
+		return ""
+	}
+	var chosenID, chosenMsg string
+	for id, msg := range m.netWaitNotices {
+		if _, alive := m.active[id]; !alive {
+			delete(m.netWaitNotices, id)
+			continue
+		}
+		if chosenID == "" || id < chosenID {
+			chosenID = id
+			chosenMsg = msg
+		}
+	}
+	return chosenMsg
 }
 
 func (m *Manager) persistUploadRecord(
@@ -4726,29 +4778,47 @@ func (m *Manager) CaptureLiveTransferReport() LiveTransferReport {
 			}
 		}
 	}
-	if m.meter != nil {
-		report.TotalSpeedBPS = m.meter.SpeedWindow(5.0)
-	}
 
+	type activeEntry struct {
+		id         string
+		meter      *Meter
+		finalizing bool
+	}
 	m.mu.Lock()
+	paused := m.paused
+	netNotice := m.currentNetWaitNoticeLocked()
 	report.QueuedUploads = len(m.queue)
-	activeIDs := make([]string, 0, len(m.active)+len(m.finalizing))
-	for id := range m.active {
-		activeIDs = append(activeIDs, id)
+	activeEntries := make([]activeEntry, 0, len(m.active)+len(m.finalizing))
+	uploadingActiveCount := 0
+	for id, h := range m.active {
+		var pm *Meter
+		if h != nil {
+			pm = h.meter.Load()
+		}
+		activeEntries = append(activeEntries, activeEntry{id: id, meter: pm})
+		uploadingActiveCount++
 	}
 	for id := range m.finalizing {
 		if _, dup := m.active[id]; !dup {
-			activeIDs = append(activeIDs, id)
+			activeEntries = append(activeEntries, activeEntry{id: id, finalizing: true})
 		}
 	}
 	m.mu.Unlock()
 
-	report.ActiveUploads = len(activeIDs)
-	if len(activeIDs) == 0 || m.cloud == nil {
+	report.ActiveUploads = len(activeEntries)
+	// 无活跃传输任务、仅剩收尾校验、已暂停或断网等待时强制归零，避免 5 秒滑窗残留速度被上报并停留
+	if uploadingActiveCount == 0 || paused || netNotice != "" {
+		report.TotalSpeedBPS = 0
+	} else if m.meter != nil {
+		report.TotalSpeedBPS = m.meter.SpeedWindow(5.0)
+	}
+
+	if len(activeEntries) == 0 || m.cloud == nil {
 		return report
 	}
-	report.Items = make([]LiveTransferItem, 0, len(activeIDs))
-	for _, id := range activeIDs {
+	report.Items = make([]LiveTransferItem, 0, len(activeEntries))
+	for _, entry := range activeEntries {
+		id := entry.id
 		st, ok := m.cloud.GetUploadState(id)
 		if !ok {
 			continue
@@ -4768,7 +4838,16 @@ func (m *Manager) CaptureLiveTransferReport() LiveTransferReport {
 		}
 		status := st.Status
 		if status == "" {
-			status = "uploading"
+			if entry.finalizing {
+				status = "verifying"
+			} else {
+				status = "uploading"
+			}
+		}
+		// 实时读取单包 Meter（停滞超 5 秒自动归零）；非 uploading 阶段、暂停或断网等待时直接上报 0
+		itemSpeed := 0.0
+		if !paused && netNotice == "" && !entry.finalizing && status == "uploading" && entry.meter != nil {
+			itemSpeed = entry.meter.Speed()
 		}
 		report.Items = append(report.Items, LiveTransferItem{
 			EpisodeID:           epID,
@@ -4776,7 +4855,7 @@ func (m *Manager) CaptureLiveTransferReport() LiveTransferReport {
 			Progress:            st.Progress,
 			TransferredBytes:    st.TransferredBytes,
 			TotalBytes:          st.TotalBytes,
-			SpeedBytesPerSecond: st.SpeedBytesPerSecond,
+			SpeedBytesPerSecond: itemSpeed,
 			CurrentFile:         st.CurrentFile,
 		})
 	}
@@ -5318,7 +5397,7 @@ func (m *Manager) captureRuntimeSummary(includeScanProgress bool) runtimeSummary
 	batchDoneBytes := m.batchDoneBytes
 	paused := m.paused
 	pauseDraining := m.pauseDraining
-	netNotice := m.netWaitNotice
+	netNotice := m.currentNetWaitNoticeLocked()
 	scanActive := m.scanProgress != nil && m.scanProgress.Active
 	var scanProg *UploadScanProgress
 	if includeScanProgress && m.scanProgress != nil {
@@ -5459,7 +5538,7 @@ func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	paused := m.paused
 	pauseDraining := m.pauseDraining
 	batchQCActive := m.batchQCActive
-	netNotice := m.netWaitNotice
+	netNotice := m.currentNetWaitNoticeLocked()
 	lastAuth := m.lastAuth
 	var lastRec *ReconcileResult
 	if m.lastReconcile != nil {

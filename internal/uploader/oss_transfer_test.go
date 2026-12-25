@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -396,5 +397,95 @@ func TestDeadlineConnWriteExtendsReadDeadline(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
 		t.Fatalf("空闲读超时耗时异常过长: %v", elapsed)
+	}
+}
+
+func TestWaitNetworkIfAllowedProbePreventsFalseDownAndCancelCleansUp(t *testing.T) {
+	// 1. 端点 HEAD 可达时（模拟单连接偶发 EOF/reset 抖动），不应触发 down 回调
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+
+	var okEvents []string
+	okCli, err := NewOSSTransferClient(OSSClientOptions{
+		Endpoint:        okSrv.URL,
+		Region:          AllowedRegion,
+		Bucket:          AllowedBucket,
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+		NetWaitMinutes:  1,
+		UsePathStyle:    true,
+		HTTPClient:      okSrv.Client(),
+		NetWaitCallback: func(ev string, _ float64, _ string) {
+			okEvents = append(okEvents, ev)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOSSTransferClient(ok) 失败: %v", err)
+	}
+	if err := okCli.waitNetworkIfAllowed(context.Background(), fmt.Errorf("read tcp: connection reset by peer")); err != nil {
+		t.Fatalf("端点可达时 waitNetworkIfAllowed 应静默返回 nil 允许重试，实际: %v", err)
+	}
+	if len(okEvents) != 0 {
+		t.Fatalf("端点可达时不应误报网络中断回调，实际回调: %v", okEvents)
+	}
+
+	// 2. 端点真正不可用（返回 503）且等待期间 ctx 被取消时，必须先发 down 再经 defer 发 cancelled 清理
+	downSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer downSrv.Close()
+
+	var downMu sync.Mutex
+	var downEvents []string
+	downHit := make(chan struct{}, 1)
+	downCli, err := NewOSSTransferClient(OSSClientOptions{
+		Endpoint:        downSrv.URL,
+		Region:          AllowedRegion,
+		Bucket:          AllowedBucket,
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+		NetWaitMinutes:  1,
+		UsePathStyle:    true,
+		HTTPClient:      downSrv.Client(),
+		NetWaitCallback: func(ev string, _ float64, _ string) {
+			downMu.Lock()
+			downEvents = append(downEvents, ev)
+			downMu.Unlock()
+			if ev == "down" {
+				select {
+				case downHit <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOSSTransferClient(down) 失败: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- downCli.waitNetworkIfAllowed(ctx, fmt.Errorf("read tcp: i/o timeout"))
+	}()
+
+	select {
+	case <-downHit:
+		cancel()
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("等待触发 down 回调超时")
+	}
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消等待应返回 context.Canceled，实际: %v", err)
+	}
+	downMu.Lock()
+	gotEvents := append([]string(nil), downEvents...)
+	downMu.Unlock()
+	if len(gotEvents) < 2 || gotEvents[0] != "down" || gotEvents[len(gotEvents)-1] != "cancelled" {
+		t.Fatalf("取消断网等待后必须触发 cancelled 清理回调，实际回调序列: %v", gotEvents)
 	}
 }

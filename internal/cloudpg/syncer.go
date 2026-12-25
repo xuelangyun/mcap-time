@@ -211,12 +211,15 @@ func (m *Manager) runLoop() {
 	backoffIdx := 0
 	lastHeartbeat := time.Time{}
 	prevHadActive := false
+	prevActiveCount := 0
 
 	// 启动即尝试首次建连、存量回填与心跳上报
-	if err := m.syncOnce(m.ctx, true); err != nil {
+	if rep, err := m.syncOnceWithReport(m.ctx, true); err != nil {
 		m.markOffline(err)
 	} else {
 		lastHeartbeat = time.Now()
+		prevHadActive = rep.ActiveUploads > 0 || len(rep.Items) > 0
+		prevActiveCount = rep.ActiveUploads
 	}
 
 	ticker := time.NewTicker(3 * time.Second)
@@ -233,7 +236,11 @@ func (m *Manager) runLoop() {
 			if wasOffline && time.Now().Before(nextRetryAt) {
 				continue
 			}
-			if err := m.syncOnce(m.ctx, wasOffline); err != nil {
+			curRep := m.captureLiveReport()
+			curActive := curRep.ActiveUploads > 0 || len(curRep.Items) > 0
+			// 离线恢复或活跃上传数量发生跃迁（含从有变无停传/暂停）时，立即补发一次心跳归零或更新速度
+			pushHB := wasOffline || curActive != prevHadActive || curRep.ActiveUploads != prevActiveCount
+			if rep, err := m.syncOnceWithReport(m.ctx, pushHB); err != nil {
 				m.markOffline(err)
 				nextRetryAt = time.Now().Add(backoffSteps[backoffIdx])
 				if backoffIdx < len(backoffSteps)-1 {
@@ -242,8 +249,10 @@ func (m *Manager) runLoop() {
 			} else {
 				backoffIdx = 0
 				nextRetryAt = time.Time{}
-				if wasOffline {
+				if pushHB {
 					lastHeartbeat = time.Now()
+					prevHadActive = rep.ActiveUploads > 0 || len(rep.Items) > 0
+					prevActiveCount = rep.ActiveUploads
 				}
 			}
 		case <-ticker.C:
@@ -251,13 +260,16 @@ func (m *Manager) runLoop() {
 				if time.Now().Before(nextRetryAt) {
 					continue
 				}
-				if err := m.syncOnce(m.ctx, true); err != nil {
+				if rep, err := m.syncOnceWithReport(m.ctx, true); err != nil {
 					m.markOffline(err)
 					nextRetryAt = time.Now().Add(backoffSteps[backoffIdx])
 					if backoffIdx < len(backoffSteps)-1 {
 						backoffIdx++
 					}
 					continue
+				} else {
+					prevHadActive = rep.ActiveUploads > 0 || len(rep.Items) > 0
+					prevActiveCount = rep.ActiveUploads
 				}
 				backoffIdx = 0
 				nextRetryAt = time.Time{}
@@ -267,16 +279,17 @@ func (m *Manager) runLoop() {
 
 			report := m.captureLiveReport()
 			hasActive := report.ActiveUploads > 0 || len(report.Items) > 0
-			needHeartbeat := hasActive || prevHadActive || time.Since(lastHeartbeat) >= 15*time.Second
-			prevHadActive = hasActive
+			needHeartbeat := hasActive || prevHadActive || report.ActiveUploads != prevActiveCount || time.Since(lastHeartbeat) >= 15*time.Second
 
-			// 定时检查是否有尚未推送的本地变更或需要刷新实时速度/心跳
-			if err := m.syncOnce(m.ctx, needHeartbeat); err != nil {
+			// 定时检查是否有尚未推送的本地变更或需要刷新实时速度/心跳（成功后才更新状态基线）
+			if rep, err := m.syncOnceWithReport(m.ctx, needHeartbeat); err != nil {
 				m.markOffline(err)
 				nextRetryAt = time.Now().Add(backoffSteps[0])
 				backoffIdx = 1
 			} else if needHeartbeat {
 				lastHeartbeat = time.Now()
+				prevHadActive = rep.ActiveUploads > 0 || len(rep.Items) > 0
+				prevActiveCount = rep.ActiveUploads
 			}
 		}
 	}
@@ -365,29 +378,34 @@ func (m *Manager) captureLiveReport() LiveTransferReport {
 
 // syncOnce 执行一次完整的连通校验、本地增量批次推送与可选的实时速度/心跳刷新
 func (m *Manager) syncOnce(ctx context.Context, pushHeartbeat bool) error {
+	_, err := m.syncOnceWithReport(ctx, pushHeartbeat)
+	return err
+}
+
+func (m *Manager) syncOnceWithReport(ctx context.Context, pushHeartbeat bool) (LiveTransferReport, error) {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
 	pool, err := m.ensurePool(ctx)
 	if err != nil {
-		return err
+		return LiveTransferReport{}, err
 	}
 
 	report := m.captureLiveReport()
 	syncedAny, err := m.flushLocalChanges(ctx, pool, report.Account)
 	if err != nil {
-		return err
+		return report, err
 	}
 
 	onlineClients := -1
 	if pushHeartbeat {
 		if err := m.pushHeartbeatAndLiveProgress(ctx, pool, report); err != nil {
-			return err
+			return report, err
 		}
 		onlineClients = m.queryOnlineClientCount(ctx, pool)
 	}
 	m.markOnline(syncedAny || pushHeartbeat, onlineClients)
-	return nil
+	return report, nil
 }
 
 func (m *Manager) queryOnlineClientCount(ctx context.Context, pool *pgxpool.Pool) int {
