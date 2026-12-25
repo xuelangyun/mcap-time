@@ -2768,8 +2768,8 @@ type ManualReviewRequest struct {
 	ID                string  `json:"id"`                          // 条目两级 ID（task/uuid）
 	Status            string  `json:"status"`                      // 质检结论：pass 或 fail
 	StartedAt         string  `json:"startedAt,omitempty"`         // 可选：前端开始播放质检时间（ISO8601）
-	TaskVariation     *string `json:"taskVariation,omitempty"`     // 可选：任务变化与采集物品说明（仅合格时写入 meta.json 的 task_variation；nil 表示保留原值）
-	TaskOutcome       string  `json:"taskOutcome,omitempty"`       // 合格必填：任务结果（Success / Failure / Recovered）
+	TaskVariation     *string `json:"taskVariation,omitempty"`     // 可选：任务变化与采集物品说明（写入 meta.json 的 task_variation；nil 表示保留原值）
+	TaskOutcome       string  `json:"taskOutcome,omitempty"`       // 必填：任务结果（Success / Failure / Recovered）
 	SourceRecordingID *string `json:"sourceRecordingId,omitempty"` // 可选：切分录制的源录制编号（nil 表示保留原值）
 	AutoUpload        bool    `json:"autoUpload,omitempty"`        // 可选：批量质检标为合格后自动加入单条串行上传队列
 }
@@ -2807,11 +2807,11 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		return ManualReviewResult{}, fmt.Errorf("无效的质检结果：%s（仅支持 pass / fail）", req.Status)
 	}
 	taskOutcome := strings.TrimSpace(req.TaskOutcome)
-	if status == "pass" && !IsTaskOutcome(taskOutcome) {
+	if !IsTaskOutcome(taskOutcome) {
 		return ManualReviewResult{}, fmt.Errorf("请先选择任务结果。")
 	}
 	var taskVariationPtr *string
-	if status == "pass" && req.TaskVariation != nil {
+	if req.TaskVariation != nil {
 		normalizedVar, verr := normalizeTaskVariation(*req.TaskVariation)
 		if verr != nil {
 			return ManualReviewResult{}, verr
@@ -2895,10 +2895,8 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		savedBundle = bundle
 	} else {
 		// 未登录或元信息不完整时仍允许先完成本地质检落盘，避免阻塞人工审片
-		if status == "pass" {
-			if serr := SaveEpisodeOfflineReviewFields(m.store, recRoot, row, taskVariationPtr, taskOutcome, req.SourceRecordingID); serr != nil {
-				return ManualReviewResult{}, serr
-			}
+		if serr := SaveEpisodeOfflineReviewFields(m.store, recRoot, row, status, taskVariationPtr, taskOutcome, req.SourceRecordingID); serr != nil {
+			return ManualReviewResult{}, serr
 		}
 		_ = RestoreEpisodeStatus(row.Directory, status)
 		if !hasSession {
@@ -2978,7 +2976,7 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 	}
 	m.syncManualReviewToStore(updatedRow, status, savedBundle, timingPtr, reviewSyncErr, reviewSynced)
 	m.notifyManualReviewed(updatedRow, status, savedBundle, timingPtr)
-	m.appendLog(fmt.Sprintf("手动质检：%s -> %s", id, label))
+	m.appendLog(fmt.Sprintf("手动质检：%s -> %s（任务结果：%s）", id, label, taskOutcome))
 	m.sse.NotifyEpisodePatch(id)
 	if len(taskIDs) > 0 {
 		m.sse.NotifyTaskPatch(id)

@@ -866,9 +866,9 @@
 
         <div class="qc-control-group">
           <label class="qc-control-label" for="uploadQcOutcomeSelect">任务结果 *</label>
-          <select id="uploadQcOutcomeSelect" class="qc-scope-select" aria-label="任务结果（合格必填）" title="任务结果描述录制中的执行情况，质检合格状态决定能否上传。">
-            <option value="">请选择录制中的任务结果</option>
-            <option value="Success" selected>Success · 顺利完成</option>
+          <select id="uploadQcOutcomeSelect" class="qc-scope-select" aria-label="任务结果（合格与不合格均必填）" title="默认按合格=Success、不合格=Failure 自动匹配；如需记录 Recovered 或跨状态指定任务结果，可在此手动切换（提交后自动复位）。">
+            <option value="auto" selected>自动（合格=Success / 不合格=Failure）</option>
+            <option value="Success">Success · 顺利完成</option>
             <option value="Failure">Failure · 未完成</option>
             <option value="Recovered">Recovered · 先失败、纠正后完成</option>
           </select>

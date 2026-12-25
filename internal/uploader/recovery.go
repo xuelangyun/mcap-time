@@ -887,8 +887,8 @@ func SaveEpisodeTaskVariation(store *statsdb.Store, recoveryRoot, directory, tas
 	})
 }
 
-// SaveEpisodeOfflineReviewFields 在未登录或元信息不完整时，将合格质检填写的 task_outcome / task_variation / source_recording_id 写入本机 meta.json
-func SaveEpisodeOfflineReviewFields(store *statsdb.Store, recoveryRoot string, row EpisodeRow, taskVariation *string, taskOutcome string, sourceRecordingID *string) error {
+// SaveEpisodeOfflineReviewFields 在未登录或元信息不完整时，将质检填写的 task_outcome / task_variation / source_recording_id 写入本机 meta.json
+func SaveEpisodeOfflineReviewFields(store *statsdb.Store, recoveryRoot string, row EpisodeRow, decision string, taskVariation *string, taskOutcome string, sourceRecordingID *string) error {
 	var variation string
 	if taskVariation != nil {
 		v, err := normalizeTaskVariation(*taskVariation)
@@ -924,7 +924,7 @@ func SaveEpisodeOfflineReviewFields(store *statsdb.Store, recoveryRoot string, r
 		if len(prevMetaRaw) > 0 {
 			_ = json.Unmarshal(prevMetaRaw, &metaObj)
 		}
-		if isOperatorConsentDenied(metaObj) {
+		if decision == "pass" && isOperatorConsentDenied(metaObj) {
 			return fmt.Errorf("原始录制标明操作员未同意，请先核对采集记录。")
 		}
 		if taskVariation != nil {
@@ -1072,7 +1072,7 @@ func SaveManualReviewMetadata(req SaveManualReviewMetadataRequest) (EpisodeMetad
 			metaObj["end_time_unix"] = req.Timing.EndTimeUnix
 			metaObj["collection_duration_seconds"] = req.Timing.DurationSeconds
 		}
-		if req.Decision == "pass" && req.TaskVariation != nil {
+		if req.TaskVariation != nil {
 			variation, verr := normalizeTaskVariation(*req.TaskVariation)
 			if verr != nil {
 				return verr

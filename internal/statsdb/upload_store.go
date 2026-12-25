@@ -170,7 +170,7 @@ func (s *Store) SaveUploadSettings(rec UploadSettingsRecord) error {
 	now := time.Now().Format(time.RFC3339)
 	ver := strings.TrimSpace(rec.ClientVersion)
 	if ver == "" {
-		ver = "1.2.23"
+		ver = "1.2.24"
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO upload_settings (id, api_url, client_version, auto_follow_version, use_internal_endpoint, concurrency, net_wait_minutes, updated_at)

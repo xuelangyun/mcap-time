@@ -9,7 +9,7 @@ const (
 	// DefaultCloudAPIURL 默认云端服务地址
 	DefaultCloudAPIURL = "http://8.141.26.175"
 	// ClientVersion 上报给云端的默认兼容客户端版本号
-	ClientVersion = "1.2.23"
+	ClientVersion = "1.2.24"
 
 	// PublicOSSEndpoint 阿里云北京 OSS 公网端点
 	PublicOSSEndpoint = "oss-cn-beijing.aliyuncs.com"
@@ -54,7 +54,7 @@ const (
 // UploadSettings 描述上传模块的持久化设置
 type UploadSettings struct {
 	APIURL              string  `json:"apiUrl"`                  // 云端接口根地址
-	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.23）
+	ClientVersion       string  `json:"clientVersion,omitempty"` // 上报云端的兼容客户端版本号（默认 1.2.24）
 	AutoFollowVersion   bool    `json:"autoFollowVersion"`       // 是否自动跟随云端策略版本号（小版本更新免手动改）
 	UseInternalEndpoint bool    `json:"useInternalEndpoint"`     // 是否使用 OSS 内网端点
 	Concurrency         int     `json:"concurrency"`             // 同时上传的数据包数（1..6）

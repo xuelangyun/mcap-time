@@ -420,4 +420,50 @@ func TestSaveManualReviewMetadata1223Rules(t *testing.T) {
 	if sub.Timing.FileName != row.FileName {
 		t.Fatalf("expected review timing fileName=%q, got %q", row.FileName, sub.Timing.FileName)
 	}
+
+	// 4. 1.2.24: fail 同样落盘 task_outcome，且允许在 timing=nil、operator-consent=no 时正常归档
+	failDir := filepath.Join(baseDir, "PRT-001", "ep_fail_1224")
+	if err := os.MkdirAll(failDir, 0o755); err != nil {
+		t.Fatalf("mkdir fail episode: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(failDir, "meta.json"), []byte(`{"operator-consent":"no"}`), 0o600); err != nil {
+		t.Fatalf("write fail meta.json: %v", err)
+	}
+	failRow := EpisodeRow{
+		ID:        "PRT-001/ep_fail_1224",
+		Task:      "PRT-001",
+		UUID:      "ep_fail_1224",
+		Directory: failDir,
+		FileName:  "ep_fail_1224.FIN.mcap",
+	}
+	failBundle, err := SaveManualReviewMetadata(SaveManualReviewMetadataRequest{
+		Row:         failRow,
+		Decision:    "fail",
+		Task:        task,
+		EnvID:       "site_01",
+		OperatorID:  "op01",
+		User:        user,
+		Timing:      nil,
+		TaskOutcome: TaskOutcomeFailure,
+	})
+	if err != nil {
+		t.Fatalf("save fail 1.2.24 metadata failed: %v", err)
+	}
+	var failMeta map[string]any
+	if err := json.Unmarshal(failBundle.Meta, &failMeta); err != nil {
+		t.Fatalf("unmarshal fail meta: %v", err)
+	}
+	if failMeta["task_outcome"] != TaskOutcomeFailure || failMeta["task_outcome_confirmed"] != true {
+		t.Fatalf("unexpected fail task_outcome in meta.json: %+v", failMeta)
+	}
+	var failRec map[string]any
+	if err := json.Unmarshal(failBundle.Inspection.Raw, &failRec); err != nil {
+		t.Fatalf("unmarshal fail qc_record: %v", err)
+	}
+	if failRec["task_outcome"] != TaskOutcomeFailure {
+		t.Fatalf("expected fail qc_record task_outcome=%q, got %v", TaskOutcomeFailure, failRec["task_outcome"])
+	}
+	if err := SaveEpisodeOfflineReviewFields(nil, "", failRow, "fail", nil, TaskOutcomeFailure, nil); err != nil {
+		t.Fatalf("offline fail save with operator-consent=no should succeed, got %v", err)
+	}
 }

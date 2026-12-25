@@ -191,15 +191,23 @@ export function createUploadQCController({
     }
   }
 
+  function resolveTaskOutcome(action) {
+    const raw = String(el.uploadQcOutcomeSelect?.value || "auto").trim();
+    if (raw === "auto") {
+      return action === "fail" ? "Failure" : "Success";
+    }
+    return raw;
+  }
+
   function syncOutcomeUI() {
     if (!el.uploadQcOutcomeSelect) return;
-    const val = String(el.uploadQcOutcomeSelect.value || "").trim();
-    el.uploadQcOutcomeSelect.classList.toggle("is-non-success", val !== "Success");
+    const val = String(el.uploadQcOutcomeSelect.value || "auto").trim();
+    el.uploadQcOutcomeSelect.classList.toggle("is-non-success", val !== "auto");
   }
 
   function resetOutcomeToDefault() {
     if (!el.uploadQcOutcomeSelect) return;
-    el.uploadQcOutcomeSelect.value = "Success";
+    el.uploadQcOutcomeSelect.value = "auto";
     syncOutcomeUI();
   }
 
@@ -977,15 +985,15 @@ export function createUploadQCController({
 
     if (action !== "pass" && action !== "fail") return false;
     let taskVariation;
-    let taskOutcome = "";
     let sourceRecordingId;
+    const selectedOutcomeMode = String(el.uploadQcOutcomeSelect?.value || "auto").trim();
+    const taskOutcome = resolveTaskOutcome(action);
+    if (!["Success", "Failure", "Recovered"].includes(taskOutcome)) {
+      showError("请先选择任务结果。");
+      el.uploadQcOutcomeSelect?.focus();
+      return false;
+    }
     if (action === "pass") {
-      taskOutcome = String(el.uploadQcOutcomeSelect?.value || "").trim();
-      if (!["Success", "Failure", "Recovered"].includes(taskOutcome)) {
-        showError("请先选择任务结果。");
-        el.uploadQcOutcomeSelect?.focus();
-        return false;
-      }
       taskVariation = String(el.uploadQcVariationInput?.value || "").trim();
       if (Array.from(taskVariation).length > MAX_VARIATION_LENGTH) {
         showError(`任务变化与采集物品说明不能超过 ${MAX_VARIATION_LENGTH} 个字符。`);
@@ -1012,10 +1020,10 @@ export function createUploadQCController({
       const payload = {
         id: ep.id,
         status: action,
+        taskOutcome,
         startedAt: slot.startedAt || undefined
       };
       if (action === "pass") {
-        payload.taskOutcome = taskOutcome;
         payload.taskVariation = taskVariation;
         if (sourceRecordingId !== undefined) {
           payload.sourceRecordingId = sourceRecordingId;
@@ -1048,17 +1056,20 @@ export function createUploadQCController({
           }
           syncVariationUI(lastVariationTaskKey);
         }
-        if (taskOutcome !== "Success" && !skipAutoClear) {
+        if (selectedOutcomeMode !== "auto" && !skipAutoClear) {
           resetOutcomeToDefault();
         }
       } else {
         sessionStats.fail++;
+        if (selectedOutcomeMode !== "auto" && !skipAutoClear) {
+          resetOutcomeToDefault();
+        }
       }
       undoStack.push({ id: ep.id, status: action });
       if (undoStack.length > 50) undoStack.shift();
 
       if (res.warning) {
-        showNotice(`${ep.id} · ${action === "pass" ? "已标记合格" : "已标记不合格（已移入 fail_data）"}（${res.warning}）`);
+        showNotice(`${ep.id} · ${action === "pass" ? `已标记合格（${taskOutcome}）` : `已保存 ${taskOutcome}，录制已归档至 fail_data`}（${res.warning}）`);
       }
 
       if (!slots.includes(slot)) {
@@ -1067,17 +1078,24 @@ export function createUploadQCController({
         return true;
       }
 
-      const passNotes = [];
-      if (action === "pass" && taskOutcome) {
-        passNotes.push(`任务结果：${taskOutcome}`);
+      let detailNote = res.warning;
+      if (!detailNote) {
+        if (action === "fail") {
+          detailNote = `不合格 · 任务结果：${taskOutcome} · 已移入 fail_data`;
+        } else {
+          const passNotes = [];
+          if (taskOutcome) {
+            passNotes.push(`任务结果：${taskOutcome}`);
+          }
+          if (taskVariation) {
+            passNotes.push(`变化说明：${taskVariation}`);
+          }
+          if (res.autoQueued) {
+            passNotes.push("已加入单条上传队列");
+          }
+          detailNote = passNotes.join(" · ");
+        }
       }
-      if (action === "pass" && taskVariation) {
-        passNotes.push(`变化说明：${taskVariation}`);
-      }
-      if (res.autoQueued) {
-        passNotes.push("已加入单条上传队列");
-      }
-      const detailNote = res.warning || passNotes.join(" · ");
       markSlotDecided(slot, action, detailNote);
       return true;
     } catch (err) {
@@ -1169,7 +1187,7 @@ export function createUploadQCController({
       return;
     }
     const hadVariation = Boolean(String(el.uploadQcVariationInput?.value || "").trim());
-    const hadNonSuccess = String(el.uploadQcOutcomeSelect?.value || "").trim() !== "Success";
+    const hadCustomOutcome = String(el.uploadQcOutcomeSelect?.value || "auto").trim() !== "auto";
     batchPassing = true;
     updateToolbarUI();
     try {
@@ -1187,7 +1205,7 @@ export function createUploadQCController({
           }
           syncVariationUI(lastVariationTaskKey);
         }
-        if (hadNonSuccess) {
+        if (hadCustomOutcome) {
           resetOutcomeToDefault();
         }
       }
@@ -1387,7 +1405,7 @@ export function createUploadQCController({
         evt.preventDefault();
         evt.stopPropagation();
         el.uploadQcVariationInput.blur();
-        if (!String(el.uploadQcVariationInput.value || "").trim()) {
+        if (!String(el.uploadQcVariationInput.value || "").trim() && !String(el.uploadQcSourceRecordingInput?.value || "").trim()) {
           variationOpen = false;
           syncVariationUI(lastVariationTaskKey);
         }
@@ -1552,6 +1570,7 @@ export function createUploadQCController({
     selectedStandardTaskDir = "";
     lastVariationTaskDir = "";
     resetVariationState({ keepOpen: false });
+    resetOutcomeToDefault();
     rebuildGridAndQueue(startEpisodeId);
     void fetchCloudTaskHints();
   }

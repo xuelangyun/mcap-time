@@ -2617,8 +2617,9 @@ func TestManualReviewFailDoesNotCreateSyntheticCancelledUploadTask(t *testing.T)
 
 	// 1. 从未上传过的条目首次标为不合格，不应凭空生成 cancelled 上传任务记录
 	res1, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
-		ID:     epID,
-		Status: "fail",
+		ID:          epID,
+		Status:      "fail",
+		TaskOutcome: TaskOutcomeFailure,
 	})
 	if err != nil {
 		t.Fatalf("首次标记不合格失败: %v", err)
@@ -2639,8 +2640,9 @@ func TestManualReviewFailDoesNotCreateSyntheticCancelledUploadTask(t *testing.T)
 		t.Fatalf("期望恢复为 pending，实际 %s", undoRes.Episode.Status)
 	}
 	res2, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
-		ID:     epID,
-		Status: "fail",
+		ID:          epID,
+		Status:      "fail",
+		TaskOutcome: TaskOutcomeFailure,
 	})
 	if err != nil {
 		t.Fatalf("重新质检后再次标记不合格失败: %v", err)
@@ -2676,8 +2678,9 @@ func TestManualReviewFailDoesNotCreateSyntheticCancelledUploadTask(t *testing.T)
 		st.Error = "network timeout"
 	}, true)
 	res3, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
-		ID:     epID,
-		Status: "fail",
+		ID:          epID,
+		Status:      "fail",
+		TaskOutcome: TaskOutcomeFailure,
 	})
 	if err != nil {
 		t.Fatalf("带旧错误记录再次标记不合格失败: %v", err)
@@ -2737,10 +2740,17 @@ func TestManualReviewTriggersOnManualReviewedCallback(t *testing.T) {
 	}
 	const epID = "PRT-001_site_001_op05/20261224_120000_000_ep_cb"
 
-	// 1. 标记不合格
+	// 1. 标记不合格（1.2.24 起 fail 亦需填写 taskOutcome，缺省应报错）
 	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
 		ID:     epID,
 		Status: "fail",
+	}); err == nil || !strings.Contains(err.Error(), "请先选择任务结果") {
+		t.Fatalf("期望 fail 缺省 taskOutcome 报错，实际: %v", err)
+	}
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{
+		ID:          epID,
+		Status:      "fail",
+		TaskOutcome: TaskOutcomeFailure,
 	}); err != nil {
 		t.Fatalf("标记不合格失败: %v", err)
 	}
@@ -2813,7 +2823,7 @@ func TestUploadLifecycleSyncsLibraryAndReviewToStatsDB(t *testing.T) {
 	}
 
 	// 2. 手动质检不合格与改判合格应实时更新 SQLite
-	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{ID: epID, Status: "fail"}); err != nil {
+	if _, err := mgr.ManualReview(context.Background(), ManualReviewRequest{ID: epID, Status: "fail", TaskOutcome: TaskOutcomeFailure}); err != nil {
 		t.Fatalf("标记不合格失败: %v", err)
 	}
 	d, _ = store.GetEpisodeDetail(uuid)
