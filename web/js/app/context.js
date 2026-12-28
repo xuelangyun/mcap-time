@@ -255,6 +255,8 @@ export const el = {
   uploadQcPendingBadge: document.getElementById("uploadQcPendingBadge"),
   uploadCheckOnlyBtn: document.getElementById("uploadCheckOnlyBtn"),
   uploadReconcileBtn: document.getElementById("uploadReconcileBtn"),
+  uploadRetryFailedBtn: document.getElementById("uploadRetryFailedBtn"),
+  uploadRetryFailedBadge: document.getElementById("uploadRetryFailedBadge"),
   uploadOssConfigDialog: document.getElementById("uploadOssConfigDialog"),
   uploadOssConfigStatus: document.getElementById("uploadOssConfigStatus"),
   uploadOssConfigBody: document.getElementById("uploadOssConfigBody"),

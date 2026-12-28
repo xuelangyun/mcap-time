@@ -37,6 +37,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let liveEpisodeIndexMap = new Map();
   let cachedPendingQcCount = 0;
   let cachedQcInspectableCount = 0;
+  let retryingFailedBatch = false;
   let supplierKeyCache = "";
   let ossConfigDialogKeyCache = "__init__";
   let rootsListKeyCache = "__init__";
@@ -402,6 +403,35 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       } finally {
         el.uploadReconcileBtn.disabled = false;
         el.uploadReconcileBtn.textContent = "开始上传全部合格数据";
+      }
+    });
+
+    el.uploadRetryFailedBtn?.addEventListener("click", async () => {
+      if (retryingFailedBatch) return;
+      showError("");
+      retryingFailedBatch = true;
+      el.uploadRetryFailedBtn.disabled = true;
+      try {
+        const res = await apiJSON("/api/upload/retry-failed", "POST", {});
+        const queued = res.queued || 0;
+        const confirmed = res.confirmed || 0;
+        const errCount = res.errors?.length || 0;
+        if (queued === 0 && confirmed === 0 && errCount === 0) {
+          showNotice("当前没有可重试的上传失败条目");
+        } else {
+          const parts = [`加入队列 ${queued} 条`];
+          if (confirmed > 0) parts.push(`云端已确认 ${confirmed} 条`);
+          if (errCount > 0) parts.push(`${errCount} 条异常`);
+          showNotice(`批量重试失败项完成：${parts.join("，")}`);
+        }
+        if (errCount > 0) {
+          showError(res.errors.slice(0, 6).map((e) => `${e.id}: ${e.error}`).join("；"));
+        }
+      } catch (err) {
+        showError(err.message || "批量重试失败项失败");
+      } finally {
+        retryingFailedBatch = false;
+        if (liveState) renderProgressAndKPIs(liveState);
       }
     });
 
@@ -844,6 +874,24 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       liveTaskMap.set(t.id, t);
       liveTaskIndexMap.set(t.id, i);
     }
+  }
+
+  function countRetryableFailed() {
+    const episodes = liveState?.library?.episodes;
+    if (!Array.isArray(episodes) || episodes.length === 0 || liveTaskMap.size === 0) {
+      return 0;
+    }
+    let count = 0;
+    for (const [id, task] of liveTaskMap) {
+      if (!task || task.status !== "error") continue;
+      const idx = liveEpisodeIndexMap.get(id);
+      if (idx === undefined) continue;
+      const ep = episodes[idx];
+      if (ep && ep.status === "pass" && !ep.uploaded && !ep.error) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   function isEpisodeQcInspectable(ep) {
@@ -1389,6 +1437,14 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     el.uploadCheckOnlyBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
     el.uploadReconcileBtn.disabled = !hasRoots || !c.loggedIn || c.locked || isScanning;
+    const failedCount = countRetryableFailed();
+    if (el.uploadRetryFailedBtn) {
+      el.uploadRetryFailedBtn.hidden = failedCount <= 0 && !retryingFailedBatch;
+      el.uploadRetryFailedBtn.disabled = retryingFailedBatch || !hasRoots || !c.loggedIn || c.locked || isScanning || failedCount <= 0;
+    }
+    if (el.uploadRetryFailedBadge) {
+      setText(el.uploadRetryFailedBadge, failedCount);
+    }
     const isPaused = Boolean(snap.paused);
     const isPauseDraining = Boolean(isPaused && snap.pauseDraining);
     const activeCount = sum.activeCount || 0;

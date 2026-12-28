@@ -1572,6 +1572,51 @@ func (m *Manager) RetryID(id string) (ReconcileResult, error) {
 	return m.EnqueueIDs([]string{id})
 }
 
+// RetryFailed 批量重试上传失败的合格数据（ids 为空时自动筛选当前所有 status=="error" 且可重试条目）
+func (m *Manager) RetryFailed(ids []string) (ReconcileResult, error) {
+	if err := m.cloud.AssertAllowed(); err != nil {
+		return ReconcileResult{}, err
+	}
+	if _, ok := m.cloud.CurrentSessionCopy(); !ok {
+		return ReconcileResult{}, fmt.Errorf("请先登录云端账号")
+	}
+
+	var targetIDs []string
+	if len(ids) > 0 {
+		seen := make(map[string]struct{}, len(ids))
+		targetIDs = make([]string, 0, len(ids))
+		for _, raw := range ids {
+			norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+			if norm == "" {
+				continue
+			}
+			if _, ok := seen[norm]; ok {
+				continue
+			}
+			seen[norm] = struct{}{}
+			targetIDs = append(targetIDs, norm)
+		}
+	} else {
+		libSnap := m.library.Snapshot()
+		for _, ep := range libSnap.Episodes {
+			if ep.Status != "pass" || ep.Uploaded || ep.Error != "" || m.isReserved(ep.ID) {
+				continue
+			}
+			st, ok := m.cloud.GetUploadState(ep.ID)
+			if !ok || st.Status != "error" {
+				continue
+			}
+			targetIDs = append(targetIDs, ep.ID)
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return ReconcileResult{}, nil
+	}
+	m.appendLog(fmt.Sprintf("已触发批量重试失败项：%d 条", len(targetIDs)))
+	return m.EnqueueIDs(targetIDs)
+}
+
 func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 	if row.Status != "pass" {
 		return false, fmt.Errorf("只有已标为 pass 的合格数据可以上传")

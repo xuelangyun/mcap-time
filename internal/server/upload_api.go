@@ -21,6 +21,12 @@ type uploadIDRequest struct {
 	CancelUpload bool   `json:"cancelUpload,omitempty"` // 可选：撤销质检时同步取消尚未完成的自动上传
 }
 
+type uploadRetryRequest struct {
+	ID        string   `json:"id,omitempty"`        // 单条数据 ID（task/uuid）
+	IDs       []string `json:"ids,omitempty"`       // 可选：指定多条待重试数据 ID
+	AllFailed bool     `json:"allFailed,omitempty"` // 可选：为 true 时批量重试当前所有上传失败条目
+}
+
 type uploadQCSessionRequest struct {
 	Active bool `json:"active"` // 是否处于批量质检单条自动上传模式
 }
@@ -350,16 +356,45 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			unavailable(w)
 			return
 		}
-		var req uploadIDRequest
-		if err := decodeJSONBody(r, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
-			return
+		var req uploadRetryRequest
+		if r.ContentLength != 0 {
+			if err := decodeJSONBody(r, &req); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+				return
+			}
 		}
-		if strings.TrimSpace(req.ID) == "" {
+		var (
+			res uploader.ReconcileResult
+			err error
+		)
+		if req.AllFailed || len(req.IDs) > 0 {
+			res, err = mgr.RetryFailed(req.IDs)
+		} else if strings.TrimSpace(req.ID) != "" {
+			res, err = mgr.RetryID(req.ID)
+		} else {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "缺少数据条目 ID"})
 			return
 		}
-		res, err := mgr.RetryID(req.ID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/upload/retry-failed", func(w http.ResponseWriter, r *http.Request) {
+		if mgr == nil {
+			unavailable(w)
+			return
+		}
+		var req uploadEnqueueRequest
+		if r.ContentLength != 0 {
+			if err := decodeJSONBody(r, &req); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+				return
+			}
+		}
+		res, err := mgr.RetryFailed(req.IDs)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
