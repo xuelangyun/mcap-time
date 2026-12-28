@@ -91,6 +91,33 @@ func (l *UploadLibrary) EpisodeByID(id string) (EpisodeRow, bool) {
 	return ep, ok
 }
 
+// EpisodeIDsByUUIDs 将 SQLite 的 episode_id（UUID）映射为当前上传列表中的两级 ID（task/uuid）
+func (l *UploadLibrary) EpisodeIDsByUUIDs(uuids []string) []string {
+	if l == nil || len(uuids) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		if u := strings.TrimSpace(raw); u != "" {
+			want[u] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	matched := make([]string, 0, len(want))
+	for _, id := range l.orderedIDs {
+		if ep, ok := l.episodes[id]; ok {
+			if _, hit := want[ep.UUID]; hit {
+				matched = append(matched, id)
+			}
+		}
+	}
+	return matched
+}
+
 // mutateEpisode 统一收口所有单条条目原地修改，同步更新主索引与所属根目录并触发增量回调
 func (l *UploadLibrary) mutateEpisode(id string, mutator func(ep *EpisodeRow) bool) bool {
 	l.mu.Lock()

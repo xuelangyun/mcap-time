@@ -1598,7 +1598,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const taskStruct = task
       ? `${task.status}|${task.error || ""}|${task.recoveryNote || ""}`
       : "";
-    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.inspectionStartedAt || ""}|${ep.inspectionEndedAt || ""}|${ep.uploaded ? 1 : 0}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
+    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.inspectionStartedAt || ""}|${ep.inspectionEndedAt || ""}|${ep.uploaded ? 1 : 0}|${ep.pgSynced ? 1 : 0}|${ep.pgSyncedAt || ""}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
   }
 
   function computeRowLiveSig(task) {
@@ -1696,8 +1696,29 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     );
     if (ep.uploaded) {
       const okBadge = document.createElement("span");
-      okBadge.className = "badge badge-ok";
+      okBadge.className = "badge badge-ok upload-uploaded-badge";
       okBadge.textContent = "已上传";
+
+      const pgMark = document.createElement("span");
+      if (ep.pgSynced) {
+        pgMark.className = "upload-pg-corner is-pg-synced";
+        pgMark.textContent = "✓";
+        const syncedTime = formatInspectionTime(ep.pgSyncedAt);
+        const tip = syncedTime !== "-"
+          ? `已上传 · 云端数据库已同步（${syncedTime}）`
+          : "已上传 · 云端数据库已同步";
+        okBadge.title = tip;
+        pgMark.title = tip;
+        pgMark.setAttribute("aria-label", "云端数据库已同步");
+      } else {
+        pgMark.className = "upload-pg-corner is-pg-pending";
+        pgMark.textContent = "…";
+        const tip = "已上传 · 云端数据库待同步";
+        okBadge.title = tip;
+        pgMark.title = tip;
+        pgMark.setAttribute("aria-label", "云端数据库待同步");
+      }
+      okBadge.appendChild(pgMark);
       cStatus.appendChild(okBadge);
     } else if (ep.error) {
       const errSpan = document.createElement("span");

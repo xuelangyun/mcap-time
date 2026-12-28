@@ -52,6 +52,7 @@ type ManagerOptions struct {
 	DSN                  string                    // PostgreSQL 连接串（空时使用内置默认配置）
 	AppVersion           string                    // 当前客户端版本号
 	LiveTransferProvider func() LiveTransferReport // 可选：采集本机账号与实时上传进度速度的函数
+	OnEpisodesSynced     func(episodeIDs []string) // 可选：每批 episodes 同步至云端 PG 并回写本地标记后的通知回调
 }
 
 // CloudSyncStatusResponse 描述 /api/cloud-stats/status 接口返回的云端在线与同步积压快照
@@ -74,8 +75,9 @@ type Manager struct {
 	store      *statsdb.Store
 	dsn        string
 	dbLabel    string
-	identity   ClientNodeIdentity
-	liveGetter func() LiveTransferReport
+	identity         ClientNodeIdentity
+	liveGetter       func() LiveTransferReport
+	onEpisodesSynced func(episodeIDs []string)
 
 	wakeCh    chan struct{}
 	closeOnce sync.Once
@@ -105,9 +107,10 @@ func NewManager(opts ManagerOptions) *Manager {
 		store:      opts.Store,
 		dsn:        dsn,
 		dbLabel:    DatabaseLabel(dsn),
-		identity:   ResolveClientIdentity(opts.AppVersion, dsn),
-		liveGetter: opts.LiveTransferProvider,
-		wakeCh:     make(chan struct{}, 1),
+		identity:         ResolveClientIdentity(opts.AppVersion, dsn),
+		liveGetter:       opts.LiveTransferProvider,
+		onEpisodesSynced: opts.OnEpisodesSynced,
+		wakeCh:           make(chan struct{}, 1),
 	}
 	if m.store != nil {
 		m.store.SetOnSyncDirty(m.Wake)
@@ -524,6 +527,13 @@ func (m *Manager) flushLocalChanges(ctx context.Context, pool *pgxpool.Pool, acc
 		// 先按批次回写单条 pg_synced_seq/pg_synced 再推进水位，避免故障中断导致水位前进但行标记遗漏
 		if err := m.store.MarkEpisodesPGSynced(acks); err != nil {
 			return syncedAny, err
+		}
+		if m.onEpisodesSynced != nil {
+			syncedIDs := make([]string, 0, len(acks))
+			for _, ack := range acks {
+				syncedIDs = append(syncedIDs, ack.EpisodeID)
+			}
+			m.onEpisodesSynced(syncedIDs)
 		}
 		epWatermark = bundles[len(bundles)-1].SyncSeq
 		if err := m.store.SetMetaValue(statsdb.MetaKeySyncedEpisodeSeq, strconv.FormatInt(epWatermark, 10)); err != nil {

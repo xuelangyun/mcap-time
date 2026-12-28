@@ -5473,6 +5473,42 @@ func (m *Manager) captureProgressForSSE() (LiveProgressSnapshot, bool) {
 	}, rt.active
 }
 
+// NotifyPGSynced 在云端 PostgreSQL 批次同步回写完成后，推送对应上传列表条目的轻量增量补丁
+func (m *Manager) NotifyPGSynced(episodeUUIDs []string) {
+	if m == nil || m.library == nil || m.sse == nil || len(episodeUUIDs) == 0 {
+		return
+	}
+	ids := m.library.EpisodeIDsByUUIDs(episodeUUIDs)
+	for _, id := range ids {
+		m.sse.NotifyEpisodePatch(id)
+	}
+}
+
+func (m *Manager) enrichEpisodesPGSync(rows []EpisodeRow) {
+	if m == nil || m.store == nil || len(rows) == 0 {
+		return
+	}
+	uuids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if u := strings.TrimSpace(row.UUID); u != "" {
+			uuids = append(uuids, u)
+		}
+	}
+	if len(uuids) == 0 {
+		return
+	}
+	states := m.store.LoadEpisodePGSyncStates(uuids)
+	if len(states) == 0 {
+		return
+	}
+	for i := range rows {
+		if st, ok := states[strings.TrimSpace(rows[i].UUID)]; ok {
+			rows[i].PGSynced = st.PGSynced
+			rows[i].PGSyncedAt = st.PGSyncedAt
+		}
+	}
+}
+
 // capturePatchForSSE 构造单条状态跃迁的轻量增量补丁（仅按脏 ID O(1) 定位完整对象与最新汇总）
 func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSnapshot, bool) {
 	rt := m.captureRuntimeSummary(false)
@@ -5485,6 +5521,7 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 				episodes = append(episodes, ep)
 			}
 		}
+		m.enrichEpisodesPGSync(episodes)
 	}
 	var tasks []UploadTaskState
 	var removedTaskIDs []string
@@ -5512,6 +5549,7 @@ func (m *Manager) capturePatchForSSE(episodeIDs, taskIDs []string) (LivePatchSna
 func (m *Manager) captureSnapshotForSSE() (LiveStateSnapshot, bool) {
 	cSnap := m.cloud.Snapshot()
 	libSnap := m.library.Snapshot()
+	m.enrichEpisodesPGSync(libSnap.Episodes)
 	settings := m.Settings()
 	activeFileSlots, fileSlotLimit := m.fileLimiter.Stats()
 	taskStates := m.cloud.UploadStateSnapshots()

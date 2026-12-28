@@ -289,7 +289,9 @@ type EpisodeRow struct {
 	Size              int64   `json:"size"`                      // 数据包待上传文件总字节数（含 FIN.mcap 等有效文件，排除 SYNC.mcap 等非 FIN 文件）
 	MtimeMs           float64 `json:"-"`                         // 主 FIN 修改时间毫秒值（后端内部使用）
 	Status            string  `json:"status"`                    // 质检状态（pass/fail/pending）
-	Uploaded          bool    `json:"uploaded,omitempty"`        // 是否已存在有效上传回执
+	Uploaded            bool    `json:"uploaded,omitempty"`            // 是否已存在有效上传回执
+	PGSynced            bool    `json:"pgSynced,omitempty"`            // 是否已同步至云端 PostgreSQL（来自本地 SQLite episodes.pg_synced）
+	PGSyncedAt          string  `json:"pgSyncedAt,omitempty"`          // 最近一次同步至云端 PostgreSQL 的时间（RFC3339）
 	DurationSeconds     float64 `json:"durationSeconds,omitempty"`     // 采集时长（秒）
 	InspectionStartedAt string  `json:"inspectionStartedAt,omitempty"` // 质检开始时间（ISO8601，来自 qc_record.json）
 	InspectionEndedAt   string  `json:"inspectionEndedAt,omitempty"`   // 质检结束时间（ISO8601，来自 qc_record.json）

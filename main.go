@@ -152,9 +152,10 @@ func main() {
 		log.Print("云端 PostgreSQL 同步已关闭（-pg-dsn / MCAP_PG_DSN 设为 off/disabled）")
 	} else {
 		cloudPG = cloudpg.NewManager(cloudpg.ManagerOptions{
-			Store:      store,
-			DSN:        pgDSN,
-			AppVersion: appVersion,
+			Store:            store,
+			DSN:              pgDSN,
+			AppVersion:       appVersion,
+			OnEpisodesSynced: uploadMgr.NotifyPGSynced,
 			LiveTransferProvider: func() cloudpg.LiveTransferReport {
 				src := uploadMgr.CaptureLiveTransferReport()
 				items := make([]cloudpg.LiveTransferItem, 0, len(src.Items))

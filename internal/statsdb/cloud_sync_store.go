@@ -1017,6 +1017,69 @@ func (s *Store) LoadUnsyncedUploadRecords(afterSeq int64, limit int) ([]UploadRe
 	return out, rows.Err()
 }
 
+// EpisodePGSyncState 描述单条数据在本地 SQLite 中的云端 PostgreSQL 行级同步状态
+type EpisodePGSyncState struct {
+	PGSynced   bool
+	PGSyncedAt string
+}
+
+// LoadEpisodePGSyncStates 按 episode_id 批量查询本地 episodes 表的云端 PG 同步状态
+func (s *Store) LoadEpisodePGSyncStates(episodeIDs []string) map[string]EpisodePGSyncState {
+	if s == nil || s.db == nil || len(episodeIDs) == 0 {
+		return nil
+	}
+	uniq := make([]string, 0, len(episodeIDs))
+	seen := make(map[string]struct{}, len(episodeIDs))
+	for _, raw := range episodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	if len(uniq) == 0 {
+		return nil
+	}
+
+	out := make(map[string]EpisodePGSyncState, len(uniq))
+	const batchSize = 400
+	for start := 0; start < len(uniq); start += batchSize {
+		end := start + batchSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		query := "SELECT episode_id, pg_synced, pg_synced_at FROM episodes WHERE episode_id IN (" + strings.Join(placeholders, ",") + ")"
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var epID, syncedAt string
+			var syncedInt int
+			if err := rows.Scan(&epID, &syncedInt, &syncedAt); err != nil {
+				continue
+			}
+			out[epID] = EpisodePGSyncState{
+				PGSynced:   syncedInt == 1,
+				PGSyncedAt: syncedAt,
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
 // EpisodeSyncAck 描述单条数据成功同步至云端 PostgreSQL 后的本地回写确认项
 type EpisodeSyncAck struct {
 	EpisodeID string // 单条数据文件夹名（主键）
