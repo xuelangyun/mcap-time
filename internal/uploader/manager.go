@@ -2686,6 +2686,28 @@ func newManualFixError(format string, args ...any) error {
 	return &manualFixError{err: fmt.Errorf(format, args...)}
 }
 
+func wrapManualFixError(err error) error {
+	if err == nil || isManualFixError(err) {
+		return err
+	}
+	return &manualFixError{err: err}
+}
+
+func isRecoverRecordManualFixError(err error) bool {
+	var apiErr *CloudAPIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	if apiErr.Status == http.StatusUnauthorized ||
+		apiErr.Status == http.StatusRequestTimeout ||
+		apiErr.Status == http.StatusUpgradeRequired ||
+		apiErr.Status == http.StatusTooManyRequests ||
+		apiErr.Code == "CLIENT_OUTDATED" {
+		return false
+	}
+	return apiErr.Status >= 400 && apiErr.Status < 500
+}
+
 func isManualFixError(err error) bool {
 	var target *manualFixError
 	return errors.As(err, &target)
@@ -3137,7 +3159,7 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 		}
 	}
 	if finCount != 1 {
-		return EpisodeMetadataBundle{}, fmt.Errorf("恢复云端质检记录需要唯一 FIN.mcap")
+		return EpisodeMetadataBundle{}, newManualFixError("恢复云端质检记录需要唯一 FIN.mcap")
 	}
 	var rt RecoverTiming
 	if timing, terr := ReadRecordingTiming(filepath.Join(row.Directory, filepath.FromSlash(finPath))); terr == nil {
@@ -3151,6 +3173,9 @@ func (m *Manager) recoverCloudRecord(ctx context.Context, row EpisodeRow) (Episo
 		Timing:   rt,
 	})
 	if err != nil {
+		if isRecoverRecordManualFixError(err) {
+			return EpisodeMetadataBundle{}, wrapManualFixError(err)
+		}
 		return EpisodeMetadataBundle{}, err
 	}
 	recRoot := m.legacyRecoveryRoot()
