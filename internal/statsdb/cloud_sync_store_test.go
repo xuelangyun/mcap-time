@@ -516,4 +516,19 @@ func TestPerEpisodePGSyncFlagRaceProtectionAndFilter(t *testing.T) {
 	if !d2.PGSynced {
 		t.Fatalf("最新序号回写后 ep2 应变为云端已同步: %+v", d2)
 	}
+
+	// 4. 批量查询 LoadEpisodePGSyncStates（含重复、空白与不存在 ID）
+	states := store.LoadEpisodePGSyncStates([]string{ep1, " ", ep2, ep1, "non_existent_ep"})
+	if len(states) != 2 {
+		t.Fatalf("LoadEpisodePGSyncStates 应返回 2 条有效记录，实际: %+v", states)
+	}
+	if st1, ok := states[ep1]; !ok || !st1.PGSynced || st1.PGSyncedAt == "" {
+		t.Fatalf("ep1 批量查询同步状态异常: %+v", st1)
+	}
+	if st2, ok := states[ep2]; !ok || !st2.PGSynced || st2.PGSyncedAt == "" {
+		t.Fatalf("ep2 批量查询同步状态异常: %+v", st2)
+	}
+	if _, exists := states["non_existent_ep"]; exists {
+		t.Fatalf("不存在的 ID 不应出现在批量查询结果中: %+v", states)
+	}
 }

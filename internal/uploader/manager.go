@@ -1599,7 +1599,7 @@ func (m *Manager) RetryFailed(ids []string) (ReconcileResult, error) {
 	} else {
 		libSnap := m.library.Snapshot()
 		for _, ep := range libSnap.Episodes {
-			if ep.Status != "pass" || ep.Uploaded || ep.Error != "" || m.isReserved(ep.ID) {
+			if ep.Status != "pass" || ep.Uploaded || ep.Error != "" || m.isInFlight(ep.ID) {
 				continue
 			}
 			st, ok := m.cloud.GetUploadState(ep.ID)
@@ -1665,6 +1665,16 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 		st.ManualRetryOnly = false
 	}, true)
 	return true, nil
+}
+
+func (m *Manager) isInFlight(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.active[id]; ok {
+		return true
+	}
+	_, ok := m.finalizing[id]
+	return ok
 }
 
 func (m *Manager) isReserved(id string) bool {
@@ -3438,6 +3448,9 @@ func (m *Manager) finalizeUploadedEpisode(ctx context.Context, job *episodeFinal
 	}
 	m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, "completed", "", job.totalBytes, job.startedAt, completedAt)
 	m.notifyActualUploadCompleted(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, completedAt)
+	if m.sse != nil {
+		m.sse.NotifyEpisodePatch(job.row.ID)
+	}
 	return nil
 }
 
@@ -4974,6 +4987,9 @@ func (m *Manager) completeLocalReceiptWithLog(row EpisodeRow, uploadID, prefix, 
 	}, true)
 	if receipt != nil && m.opts.OnUploaded != nil {
 		m.opts.OnUploaded(row.UUID, *receipt)
+	}
+	if m.sse != nil {
+		m.sse.NotifyEpisodePatch(row.ID)
 	}
 	m.appendLog(fmt.Sprintf("✔ 上传完成并写入回执：%s%s", row.ID, logSuffix))
 	return receipt, nil

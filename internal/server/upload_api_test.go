@@ -101,4 +101,21 @@ func TestUploadAPIRoutes(t *testing.T) {
 	if credRec.Code != http.StatusBadRequest {
 		t.Fatalf("未登录调用 POST /api/upload/oss/credentials 应返回 400, 实际=%d", credRec.Code)
 	}
+
+	// 6) 批量重试失败项接口与 /api/upload/retry 兼容参数校验（未登录 / 缺参应返回 400）
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/upload/retry-failed", `{}`},
+		{"/api/upload/retry", `{}`},
+		{"/api/upload/retry", `{"allFailed":true}`},
+	} {
+		r := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewBufferString(tc.body))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s (%s) 应返回 400, 实际=%d body=%s", tc.path, tc.body, w.Code, w.Body.String())
+		}
+	}
 }

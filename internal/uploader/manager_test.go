@@ -2993,3 +2993,292 @@ func TestCaptureLiveTransferReportSpeedResetAndMeterSampling(t *testing.T) {
 		t.Fatalf("断网等待状态下总速率与单包速率均应归零，实际: %+v", rep)
 	}
 }
+
+func TestRetryFailedIncludesBackoffAndManualFixAndSkipsInFlight(t *testing.T) {
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/policy":
+			_ = json.NewEncoder(w).Encode(CloudPolicy{
+				Locked:          false,
+				RequiredVersion: ClientVersion,
+				LatestVersion:   ClientVersion,
+				LeaseSeconds:    30,
+			})
+		case "/api/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token": "tok-retry-failed",
+				"user":  CloudUser{ID: "u-rf", Username: "inspector-rf"},
+			})
+		case "/api/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  CloudUser{ID: "u-rf", Username: "inspector-rf"},
+				"tasks": []CloudTask{},
+				"items": []CloudItem{},
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer cloudSrv.Close()
+
+	dataRoot := filepath.Join(t.TempDir(), "data_original")
+	makePassEpisode := func(uuid string) string {
+		dir := filepath.Join(dataRoot, "T1", uuid)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fin := filepath.Join(dir, uuid+"_FIN.mcap")
+		if err := os.WriteFile(fin, []byte("mcap-"+uuid), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".qc_pass"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return "T1/" + uuid
+	}
+
+	idBackoff := makePassEpisode("ep-backoff")
+	idManual := makePassEpisode("ep-manual")
+	idInFlight := makePassEpisode("ep-inflight")
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:        t.TempDir(),
+		CloudHTTPClient: cloudSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.UpdateSettings(UploadSettings{
+		APIURL:              cloudSrv.URL,
+		ClientVersion:       ClientVersion,
+		UseInternalEndpoint: false,
+		Concurrency:         2,
+		NetWaitMinutes:      5,
+	}); err != nil {
+		t.Fatalf("UpdateSettings 失败: %v", err)
+	}
+	if _, err := mgr.Login(context.Background(), LoginRequest{Username: "inspector-rf", Password: "pw"}); err != nil {
+		t.Fatalf("Login 失败: %v", err)
+	}
+	if _, err := mgr.OpenRoot(context.Background(), dataRoot); err != nil {
+		t.Fatalf("OpenRoot 失败: %v", err)
+	}
+	// 暂停调度，避免入队后后台 worker 抢跑改变 queued 状态
+	mgr.PauseAll()
+
+	for _, id := range []string{idBackoff, idManual, idInFlight} {
+		mgr.cloud.SaveReviewCache(id, CloudReviewRecord{
+			ID:     "rev-" + id,
+			Status: "pass",
+			UserID: "u-rf",
+		})
+	}
+
+	// 1. ep-backoff：模拟临时错误进入 30s 自动退避，且停留在 m.queue 中
+	rowBackoff, err := mgr.library.Locate(idBackoff)
+	if err != nil {
+		t.Fatalf("Locate backoff 失败: %v", err)
+	}
+	mgr.handleEpisodeFailure(rowBackoff, errors.New("temporary network error"))
+	// 强制确保测试下即使 paused=true 也把状态设为退避中 error 且在 m.queue
+	mgr.mu.Lock()
+	mgr.enqueueBackLocked(rowBackoff)
+	mgr.mu.Unlock()
+	mgr.recordTaskErrorState(idBackoff, errors.New("temporary network error"))
+
+	// 2. ep-manual：模拟云端无质检记录（ManualRetryOnly=true，不在 m.queue 中）
+	mgr.recordTaskErrorState(idManual, wrapManualFixError(&CloudAPIError{
+		Status:  http.StatusNotFound,
+		Code:    "REVIEW_NOT_FOUND",
+		Message: "云端没有这条数据的质检记录",
+	}))
+
+	// 3. ep-inflight：模拟正在上传的活跃任务（即使状态刚设为 error 也不应被 RetryFailed 抢占）
+	mgr.recordTaskErrorState(idInFlight, errors.New("transient"))
+	doneCh := make(chan struct{})
+	close(doneCh)
+	mgr.mu.Lock()
+	mgr.active[idInFlight] = &activeTaskHandle{cancel: func() {}, done: doneCh}
+	mgr.mu.Unlock()
+	defer func() {
+		mgr.mu.Lock()
+		delete(mgr.active, idInFlight)
+		mgr.mu.Unlock()
+	}()
+
+	res, err := mgr.RetryFailed(nil)
+	if err != nil {
+		t.Fatalf("RetryFailed 失败: %v", err)
+	}
+	if res.Queued != 2 || len(res.Errors) != 0 {
+		t.Fatalf("RetryFailed 应重新入队退避中与手动修正两类共 2 条失败项，实际: %+v", res)
+	}
+
+	for _, id := range []string{idBackoff, idManual} {
+		st, ok := mgr.cloud.GetUploadState(id)
+		if !ok || st.Status != "queued" || st.RetryAtUnixMs != 0 || st.RetryCount != 0 || st.ManualRetryOnly || st.Error != "" {
+			t.Fatalf("批量重试后 %s 应回到干净 queued 状态，实际: %+v", id, st)
+		}
+	}
+	if stInFlight, _ := mgr.cloud.GetUploadState(idInFlight); stInFlight.Status != "error" {
+		t.Fatalf("在途任务 %s 不应被 RetryFailed 修改状态，实际: %+v", idInFlight, stInFlight)
+	}
+}
+
+func TestRecoverCloudRecordErrorClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404 review not found", &CloudAPIError{Status: http.StatusNotFound, Code: "REVIEW_NOT_FOUND", Message: "云端没有这条数据的质检记录"}, true},
+		{"400 bad request", &CloudAPIError{Status: http.StatusBadRequest, Code: "PASS_REQUIRED", Message: "需要质检合格"}, true},
+		{"403 forbidden", &CloudAPIError{Status: http.StatusForbidden, Message: "无权恢复"}, true},
+		{"409 conflict", &CloudAPIError{Status: http.StatusConflict, Message: "状态冲突"}, true},
+		{"422 unprocessable", &CloudAPIError{Status: http.StatusUnprocessableEntity, Message: "元数据校验失败"}, true},
+		{"401 unauthorized", &CloudAPIError{Status: http.StatusUnauthorized, Message: "登录已过期"}, false},
+		{"408 timeout", &CloudAPIError{Status: http.StatusRequestTimeout, Message: "请求超时"}, false},
+		{"426 outdated", &CloudAPIError{Status: http.StatusUpgradeRequired, Code: "CLIENT_OUTDATED", Message: "版本过旧"}, false},
+		{"429 rate limited", &CloudAPIError{Status: http.StatusTooManyRequests, Message: "请求频繁"}, false},
+		{"503 server error", &CloudAPIError{Status: http.StatusServiceUnavailable, Message: "服务暂不可用"}, false},
+		{"plain network error", errors.New("connection reset by peer"), false},
+	}
+	for _, tc := range cases {
+		if got := isRecoverRecordManualFixError(tc.err); got != tc.want {
+			t.Fatalf("isRecoverRecordManualFixError(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	orig := &CloudAPIError{Status: http.StatusNotFound, Code: "REVIEW_NOT_FOUND", Message: "云端没有这条数据的质检记录"}
+	wrapped := wrapManualFixError(orig)
+	if !isManualFixError(wrapped) {
+		t.Fatalf("wrapManualFixError 包装后应满足 isManualFixError=true")
+	}
+	var target *CloudAPIError
+	if !errors.As(wrapped, &target) || target.Code != "REVIEW_NOT_FOUND" {
+		t.Fatalf("wrapManualFixError 必须保留 Unwrap 链以匹配 CloudAPIError，实际: %+v", target)
+	}
+	cc, err := NewCloudClient(CloudClientOptions{StateDir: t.TempDir(), APIURL: "http://127.0.0.1:1", AppVersion: ClientVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{cloud: cc}
+	manualOnly, delay := mgr.recordTaskErrorState("T1/ep-norev", wrapped)
+	if !manualOnly || delay != 0 {
+		t.Fatalf("云端无质检记录错误应停止自动退避重试，实际: manualOnly=%v delay=%v", manualOnly, delay)
+	}
+}
+
+func TestUploadCompletePGSyncPatchRaceAndNotifyPGSynced(t *testing.T) {
+	store, err := statsdb.Open(filepath.Join(t.TempDir(), "pg_badge_race.db"))
+	if err != nil {
+		t.Fatalf("statsdb.Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	dataRoot := filepath.Join(t.TempDir(), "data_original")
+	const epUUID = "20261228_120000_000_ep_race"
+	epDir := filepath.Join(dataRoot, "PRT-101", epUUID)
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, epUUID+"_FIN.mcap"), []byte("mcap-race-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, ".qc_pass"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 先在 SQLite 中预置一条已同步至 PG（pg_synced=1）的未上传 pass 记录
+	if err := store.SyncUploadLibraryBatch([]statsdb.UploadLibrarySyncItem{
+		{
+			EpisodeID:      epUUID,
+			RelativePath:   "data_original/PRT-101/" + epUUID,
+			SourceBucket:   "data_original",
+			TaskDir:        "PRT-101",
+			PrimaryFinFile: epUUID + "_FIN.mcap",
+			QCStatus:       "pass",
+			Uploaded:       false,
+		},
+	}); err != nil {
+		t.Fatalf("SyncUploadLibraryBatch 失败: %v", err)
+	}
+	initBundles, err := store.LoadUnsyncedEpisodes(0, 10)
+	if err != nil || len(initBundles) != 1 {
+		t.Fatalf("LoadUnsyncedEpisodes 失败: err=%v len=%d", err, len(initBundles))
+	}
+	if err := store.MarkEpisodesPGSynced([]statsdb.EpisodeSyncAck{{EpisodeID: epUUID, SyncSeq: initBundles[0].SyncSeq}}); err != nil {
+		t.Fatalf("MarkEpisodesPGSynced(init) 失败: %v", err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir: t.TempDir(),
+		Store:    store,
+		OnUploaded: func(episodeID string, receipt UploadReceipt) {
+			_ = store.MarkEpisodeUploaded(statsdb.UploadReceiptUpdate{
+				EpisodeID:         episodeID,
+				UploadStatus:      receipt.Status,
+				UploadID:          receipt.UploadID,
+				UploadPrefix:      receipt.Prefix,
+				UploadCompletedAt: receipt.CompletedAt,
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer mgr.Close()
+
+	if _, err := mgr.OpenRoot(context.Background(), dataRoot); err != nil {
+		t.Fatalf("OpenRoot 失败: %v", err)
+	}
+	rowID := "PRT-101/" + epUUID
+	row, err := mgr.library.Locate(rowID)
+	if err != nil {
+		t.Fatalf("Locate 失败: %v", err)
+	}
+	// 清空前期扫描残留脏 ID
+	_, _ = mgr.sse.drainDirtyIDs()
+
+	// 1. 触发本地回执落盘与 OnUploaded（将 SQLite pg_synced 重置为 0）
+	if _, err := mgr.completeLocalReceiptWithLog(row, "up-race-1", "sup/PRT-101/"+epUUID, "2026-12-28T12:05:00Z", ""); err != nil {
+		t.Fatalf("completeLocalReceiptWithLog 失败: %v", err)
+	}
+	dirtyEps, _ := mgr.sse.drainDirtyIDs()
+	foundDirty := false
+	for _, id := range dirtyEps {
+		if id == rowID {
+			foundDirty = true
+			break
+		}
+	}
+	if !foundDirty {
+		t.Fatalf("completeLocalReceiptWithLog 在 OnUploaded 后应标记脏 episode 以便推送最新 pgSynced=false，实际 dirty=%v", dirtyEps)
+	}
+	patch1, _ := mgr.capturePatchForSSE([]string{rowID}, nil)
+	if len(patch1.Episodes) != 1 || !patch1.Episodes[0].Uploaded || patch1.Episodes[0].PGSynced {
+		t.Fatalf("上传完成落库但尚未同步 PG 时，patch 必须为 Uploaded=true 且 PGSynced=false，实际: %+v", patch1.Episodes)
+	}
+
+	// 2. 模拟云端 PG 同步回写 pg_synced=1 并触发 NotifyPGSynced
+	afterBundles, err := store.LoadUnsyncedEpisodes(initBundles[0].SyncSeq, 10)
+	if err != nil || len(afterBundles) != 1 {
+		t.Fatalf("上传完成后应产生新的未同步记录: err=%v len=%d", err, len(afterBundles))
+	}
+	if err := store.MarkEpisodesPGSynced([]statsdb.EpisodeSyncAck{{EpisodeID: epUUID, SyncSeq: afterBundles[0].SyncSeq}}); err != nil {
+		t.Fatalf("MarkEpisodesPGSynced(after) 失败: %v", err)
+	}
+	mgr.NotifyPGSynced([]string{epUUID})
+	dirtyAfterSync, _ := mgr.sse.drainDirtyIDs()
+	if len(dirtyAfterSync) != 1 || dirtyAfterSync[0] != rowID {
+		t.Fatalf("NotifyPGSynced 应将两级 ID %s 标为脏条目，实际: %v", rowID, dirtyAfterSync)
+	}
+	patch2, _ := mgr.capturePatchForSSE([]string{rowID}, nil)
+	if len(patch2.Episodes) != 1 || !patch2.Episodes[0].PGSynced || patch2.Episodes[0].PGSyncedAt == "" {
+		t.Fatalf("PG 同步回写后 patch 应返回 PGSynced=true 且含时间戳，实际: %+v", patch2.Episodes)
+	}
+}
