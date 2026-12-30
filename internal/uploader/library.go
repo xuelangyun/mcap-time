@@ -539,12 +539,13 @@ func (l *UploadLibrary) Snapshot() LibrarySnapshot {
 		failRoot = l.roots[0].failRoot
 	}
 	return LibrarySnapshot{
-		Version:     l.version,
-		Root:        root,
-		FailRoot:    failRoot,
-		Directories: append([]UploadDirectorySummary(nil), l.directories...),
-		Warnings:    append([]string(nil), l.warnings...),
-		Episodes:    eps,
+		Version:       l.version,
+		Root:          root,
+		FailRoot:      failRoot,
+		Directories:   append([]UploadDirectorySummary(nil), l.directories...),
+		Warnings:      append([]string(nil), l.warnings...),
+		TaskDirIssues: collectTaskDirIssues(eps),
+		Episodes:      eps,
 	}
 }
 

@@ -170,11 +170,25 @@ type CloudTaskStandard struct {
 	ReviewNotes       string `json:"reviewNotes,omitempty"`
 }
 
-// CloudTaskHintsResponse 描述 GET /api/upload/tasks 返回的当前目录云端任务标准映射
+// CloudTaskHintsResponse 描述 GET /api/upload/tasks 返回的当前目录云端任务标准映射及可选的任务编号查询结果
 type CloudTaskHintsResponse struct {
 	LoggedIn   bool                         `json:"loggedIn"`
 	TasksCount int                          `json:"tasksCount"`
 	ByTaskDir  map[string]CloudTaskStandard `json:"byTaskDir"`
+	Query      string                       `json:"query,omitempty"`
+	Tasks      []CloudTaskStandard          `json:"tasks,omitempty"`
+}
+
+// TaskDirNameIssue 描述不符合严格命名规范（PRT-数字_site_数字_op数字）的任务目录提示
+type TaskDirNameIssue struct {
+	TaskDir       string `json:"taskDir"`                 // 原始任务目录名
+	Root          string `json:"root,omitempty"`          // 所属采集根目录绝对路径
+	Directory     string `json:"directory,omitempty"`     // 任务目录绝对路径（便于一键打开目录改名）
+	Reason        string `json:"reason"`                  // 不符合严格规范的具体原因
+	Suggested     string `json:"suggested,omitempty"`     // 建议修改后的标准目录名
+	TotalCount    int    `json:"totalCount"`              // 该任务目录下总数据条数
+	PendingCount  int    `json:"pendingCount"`            // 该任务目录下待质检条数
+	UploadedCount int    `json:"uploadedCount,omitempty"` // 该任务目录下已上传条数
 }
 
 // CloudItem 描述云端已登记采集物品
@@ -417,6 +431,7 @@ type LibrarySnapshot struct {
 	FailRoot        string                   `json:"failRoot,omitempty"`        // 首个目录对应的同级 fail_data 目录
 	Directories     []UploadDirectorySummary `json:"directories,omitempty"`     // 已挂载的上传目录列表与状态汇总
 	Warnings        []string                 `json:"warnings,omitempty"`        // 扫描警告列表
+	TaskDirIssues   []TaskDirNameIssue       `json:"taskDirIssues,omitempty"`   // 不符合严格命名规范的任务目录提示列表
 	Episodes        []EpisodeRow             `json:"episodes,omitempty"`        // 跨盘去重后的全量条目列表
 }
 

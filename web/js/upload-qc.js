@@ -107,6 +107,7 @@ export function createUploadQCController({
   formatSecHMS,
   QC_LABELS,
   getEpisodes,
+  getTaskDirIssues,
   isEpisodeReserved,
   onPatchUpdated,
   onStateUpdated,
@@ -136,8 +137,10 @@ export function createUploadQCController({
   let noticeTimer = null;
   let syncWaitSlots = new Set();
   let syncWaitTimer = null;
-  let cloudTaskHints = { loggedIn: false, tasksCount: 0, byTaskDir: {} };
+  let cloudTaskHints = { loggedIn: false, tasksCount: 0, byTaskDir: {}, tasks: [] };
   let selectedStandardTaskDir = "";
+  let taskSearchQuery = "";
+  let inspectedCloudTaskId = "";
   let taskHintsLoaded = false;
   let standardCollapsed = readStoredBoolean(STORAGE_STANDARD_COLLAPSED_KEY, false);
   let hasTaskStandardContent = false;
@@ -316,14 +319,21 @@ export function createUploadQCController({
     syncVariationUI(lastVariationTaskKey);
   }
 
+  function normalizeSearchKey(text) {
+    const s = String(text ?? "").trim();
+    const n = typeof s.normalize === "function" ? s.normalize("NFKC") : s;
+    return n.toLowerCase().replace(/[\s_-]+/g, "");
+  }
+
   async function fetchCloudTaskHints() {
     try {
-      const data = await apiJSON("/api/upload/tasks", "GET");
+      const data = await apiJSON("/api/upload/tasks?all=1", "GET");
       if (data && typeof data === "object") {
         cloudTaskHints = {
           loggedIn: Boolean(data.loggedIn),
           tasksCount: Number(data.tasksCount) || 0,
-          byTaskDir: data.byTaskDir && typeof data.byTaskDir === "object" ? data.byTaskDir : {}
+          byTaskDir: data.byTaskDir && typeof data.byTaskDir === "object" ? data.byTaskDir : {},
+          tasks: Array.isArray(data.tasks) ? data.tasks : []
         };
         taskHintsLoaded = true;
         renderTaskStandard();
@@ -331,6 +341,33 @@ export function createUploadQCController({
     } catch (_) {
       // 忽略瞬时拉取异常，不影响质检播放
     }
+  }
+
+  function renderBatchNamingWarning(dirs) {
+    if (!el.uploadQcNamingWarn) return;
+    const issues = typeof getTaskDirIssues === "function" ? (getTaskDirIssues() || []) : [];
+    if (!Array.isArray(issues) || issues.length === 0 || !Array.isArray(dirs) || dirs.length === 0) {
+      el.uploadQcNamingWarn.hidden = true;
+      el.uploadQcNamingWarn.replaceChildren();
+      return;
+    }
+    const dirSet = new Set(dirs);
+    const matched = issues.filter((item) => item && dirSet.has(item.taskDir));
+    if (matched.length === 0) {
+      el.uploadQcNamingWarn.hidden = true;
+      el.uploadQcNamingWarn.replaceChildren();
+      return;
+    }
+    const first = matched[0];
+    const parts = [
+      `当前批次任务目录「${first.taskDir}」不符合严格命名规范（${first.reason}）`
+    ];
+    if (first.suggested) {
+      parts.push(`建议改为「${first.suggested}」`);
+    }
+    parts.push("带错名质检会使云端记录与 OSS 路径绑定错名，影响后续改名、云端恢复或导致无法同步云端。");
+    el.uploadQcNamingWarn.textContent = parts.join("；");
+    el.uploadQcNamingWarn.hidden = false;
   }
 
   function syncTaskStandardVisibility() {
@@ -386,8 +423,60 @@ export function createUploadQCController({
       }
     }
 
-    if (dirs.length === 0) {
-      hasTaskStandardContent = false;
+    renderBatchNamingWarning(dirs);
+
+    const trimmedQuery = String(taskSearchQuery || "").trim();
+    const allTasks = Array.isArray(cloudTaskHints.tasks) ? cloudTaskHints.tasks : [];
+    const searchActive = Boolean(trimmedQuery || inspectedCloudTaskId);
+    if (el.uploadQcTaskSearchClearBtn) {
+      el.uploadQcTaskSearchClearBtn.hidden = !searchActive;
+    }
+
+    let searchMatches = [];
+    if (trimmedQuery) {
+      const tokens = trimmedQuery.split(/\s+/).filter(Boolean).map(normalizeSearchKey).filter(Boolean);
+      searchMatches = allTasks.filter((t) => {
+        const hay = normalizeSearchKey(`${t.id || ""} ${t.name || ""} ${t.sceneName || ""}`);
+        return tokens.every((tok) => hay.includes(tok));
+      });
+      if (inspectedCloudTaskId && !searchMatches.some((t) => t.id === inspectedCloudTaskId)) {
+        inspectedCloudTaskId = searchMatches[0]?.id || "";
+      } else if (!inspectedCloudTaskId && searchMatches.length > 0) {
+        inspectedCloudTaskId = searchMatches[0].id || "";
+      }
+    }
+
+    if (el.uploadQcTaskSearchResults) {
+      if (trimmedQuery) {
+        const frag = document.createDocumentFragment();
+        if (searchMatches.length === 0) {
+          const empty = document.createElement("p");
+          empty.className = "qc-task-search-empty";
+          empty.textContent = !cloudTaskHints.loggedIn
+            ? "请先登录云端账号后再查询任务清单"
+            : `未找到与「${trimmedQuery}」匹配的任务`;
+          frag.appendChild(empty);
+        } else {
+          for (const item of searchMatches.slice(0, 30)) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = `qc-task-search-item${item.id === inspectedCloudTaskId ? " is-active" : ""}`;
+            btn.dataset.qcSearchTaskId = item.id || "";
+            btn.textContent = item.name ? `${item.id} · ${item.name}` : item.id;
+            btn.title = item.sceneName ? `${item.id} · ${item.name}（${item.sceneName}）` : btn.textContent;
+            frag.appendChild(btn);
+          }
+        }
+        el.uploadQcTaskSearchResults.replaceChildren(frag);
+        el.uploadQcTaskSearchResults.hidden = false;
+      } else {
+        el.uploadQcTaskSearchResults.hidden = true;
+        el.uploadQcTaskSearchResults.replaceChildren();
+      }
+    }
+
+    if (dirs.length === 0 && !searchActive) {
+      hasTaskStandardContent = allTasks.length > 0;
       syncTaskStandardVisibility();
       lastVariationTaskDir = "";
       syncVariationUI("");
@@ -396,13 +485,16 @@ export function createUploadQCController({
     hasTaskStandardContent = true;
 
     if (!selectedStandardTaskDir || !dirs.includes(selectedStandardTaskDir)) {
-      selectedStandardTaskDir = dirs[0];
+      selectedStandardTaskDir = dirs[0] || "";
     }
     const activeDir = selectedStandardTaskDir;
-    const std = cloudTaskHints.byTaskDir?.[activeDir] || null;
+    const searchedStd = inspectedCloudTaskId
+      ? (allTasks.find((t) => t.id === inspectedCloudTaskId) || null)
+      : null;
+    const std = searchActive ? searchedStd : (cloudTaskHints.byTaskDir?.[activeDir] || null);
 
     if (el.uploadQcTaskStandardTabs) {
-      if (dirs.length > 1) {
+      if (!searchActive && dirs.length > 1) {
         const frag = document.createDocumentFragment();
         for (const dir of dirs) {
           const itemStd = cloudTaskHints.byTaskDir?.[dir];
@@ -483,13 +575,15 @@ export function createUploadQCController({
         el.uploadQcTaskStandardMeta.hidden = true;
       }
       if (el.uploadQcTaskStandardText) {
-        el.uploadQcTaskStandardText.textContent = !taskHintsLoaded
-          ? "正在加载云端任务清单…"
-          : !cloudTaskHints.loggedIn
-            ? "未登录云端账号，登录后可同步显示任务描述与操作要求。"
-            : cloudTaskHints.tasksCount === 0
-              ? "云端任务清单为空，请先在数据上传页点击「刷新云端」。"
-              : "当前任务目录未匹配到云端任务清单，请核对目录编号或刷新云端。";
+        el.uploadQcTaskStandardText.textContent = searchActive
+          ? "未找到匹配的云端任务，请检查任务编号或点击「返回当前」。"
+          : !taskHintsLoaded
+            ? "正在加载云端任务清单…"
+            : !cloudTaskHints.loggedIn
+              ? "未登录云端账号，登录后可同步显示任务描述与操作要求。"
+              : cloudTaskHints.tasksCount === 0
+                ? "云端任务清单为空，请先在数据上传页点击「刷新云端」。"
+                : "当前任务目录未匹配到云端任务清单，请核对目录编号或刷新云端。";
         el.uploadQcTaskStandardText.classList.add("is-muted");
       }
       if (el.uploadQcTaskStandardReview) {
@@ -1359,6 +1453,51 @@ export function createUploadQCController({
       const btn = evt.target.closest("[data-qc-standard-task]");
       if (!btn) return;
       selectedStandardTaskDir = btn.dataset.qcStandardTask || "";
+      taskSearchQuery = "";
+      inspectedCloudTaskId = "";
+      if (el.uploadQcTaskSearchInput) el.uploadQcTaskSearchInput.value = "";
+      renderTaskStandard();
+    });
+
+    el.uploadQcTaskSearchInput?.addEventListener("input", () => {
+      taskSearchQuery = String(el.uploadQcTaskSearchInput.value || "");
+      if (!taskSearchQuery.trim()) {
+        inspectedCloudTaskId = "";
+      }
+      renderTaskStandard();
+    });
+
+    el.uploadQcTaskSearchInput?.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (el.uploadQcTaskSearchInput.value) {
+          el.uploadQcTaskSearchInput.value = "";
+          taskSearchQuery = "";
+          inspectedCloudTaskId = "";
+          renderTaskStandard();
+        }
+        el.uploadQcTaskSearchInput.blur();
+      } else if (evt.key === "Enter") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        el.uploadQcTaskSearchInput.blur();
+      }
+    });
+
+    el.uploadQcTaskSearchClearBtn?.addEventListener("click", () => {
+      taskSearchQuery = "";
+      inspectedCloudTaskId = "";
+      if (el.uploadQcTaskSearchInput) {
+        el.uploadQcTaskSearchInput.value = "";
+      }
+      renderTaskStandard();
+    });
+
+    el.uploadQcTaskSearchResults?.addEventListener("click", (evt) => {
+      const btn = evt.target.closest("[data-qc-search-task-id]");
+      if (!btn) return;
+      inspectedCloudTaskId = btn.dataset.qcSearchTaskId || "";
       renderTaskStandard();
     });
 
@@ -1566,6 +1705,11 @@ export function createUploadQCController({
     }
     setBatchQCSession(true);
     selectedStandardTaskDir = "";
+    taskSearchQuery = "";
+    inspectedCloudTaskId = "";
+    if (el.uploadQcTaskSearchInput) {
+      el.uploadQcTaskSearchInput.value = "";
+    }
     lastVariationTaskDir = "";
     resetVariationState({ keepOpen: false });
     resetOutcomeToDefault();

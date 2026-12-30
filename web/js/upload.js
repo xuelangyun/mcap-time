@@ -41,6 +41,12 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
   let supplierKeyCache = "";
   let ossConfigDialogKeyCache = "__init__";
   let rootsListKeyCache = "__init__";
+  let taskDirIssuesKeyCache = "__init__";
+  let taskDirIssueMap = new Map();
+  let confirmedNamingDirs = new Set();
+  let pendingNamingConfirmAction = null;
+  let taskLookupCache = { loaded: false, loggedIn: false, tasksCount: 0, tasks: [] };
+  let taskLookupLoading = false;
   let progressBoxEl = null;
   let pendingSnapshotRender = false;
   let rowCache = new Map();
@@ -98,6 +104,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     formatSecHMS,
     QC_LABELS,
     getEpisodes: () => liveState?.library?.episodes || [],
+    getTaskDirIssues: () => liveState?.library?.taskDirIssues || [],
     isEpisodeReserved,
     onPatchUpdated: (patch) => applyPatch(patch),
     onStateUpdated: (snap) => applySnapshot(snap),
@@ -108,6 +115,254 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     }
   });
+
+  function extractTaskDirFromEpisodeId(id) {
+    const clean = String(id || "").replace(/\\/g, "/");
+    const slash = clean.indexOf("/");
+    return slash >= 0 ? clean.slice(0, slash) : clean;
+  }
+
+  function rebuildTaskDirIssueMap(issues) {
+    taskDirIssueMap.clear();
+    const list = Array.isArray(issues) ? issues : [];
+    for (const item of list) {
+      if (!item || !item.taskDir) continue;
+      if (!taskDirIssueMap.has(item.taskDir)) {
+        taskDirIssueMap.set(item.taskDir, item);
+      }
+    }
+    for (const dir of Array.from(confirmedNamingDirs)) {
+      if (!taskDirIssueMap.has(dir)) {
+        confirmedNamingDirs.delete(dir);
+      }
+    }
+  }
+
+  function normalizeLookupKey(text) {
+    const s = String(text ?? "").trim();
+    const n = typeof s.normalize === "function" ? s.normalize("NFKC") : s;
+    return n.toLowerCase().replace(/[\s_-]+/g, "");
+  }
+
+  function setTaskLookupError(msg) {
+    if (!el.uploadTaskLookupError) return;
+    el.uploadTaskLookupError.textContent = msg || "";
+    el.uploadTaskLookupError.hidden = !msg;
+  }
+
+  function renderTaskLookupList() {
+    if (!el.uploadTaskLookupList) return;
+    const rawQuery = String(el.uploadTaskLookupInput?.value || "").trim();
+    const tokens = rawQuery.split(/\s+/).filter(Boolean).map(normalizeLookupKey).filter(Boolean);
+    const allTasks = Array.isArray(taskLookupCache.tasks) ? taskLookupCache.tasks : [];
+
+    if (taskLookupLoading && !taskLookupCache.loaded) {
+      if (el.uploadTaskLookupCount) el.uploadTaskLookupCount.textContent = "正在加载…";
+      const p = document.createElement("p");
+      p.className = "empty-state";
+      p.textContent = "正在加载云端任务清单…";
+      el.uploadTaskLookupList.replaceChildren(p);
+      return;
+    }
+
+    if (!taskLookupCache.loggedIn) {
+      if (el.uploadTaskLookupCount) el.uploadTaskLookupCount.textContent = "未登录";
+      const p = document.createElement("p");
+      p.className = "empty-state";
+      p.textContent = "当前尚未登录云端账号，请先在数据上传页登录账号后再按任务编号查询云端任务清单。";
+      el.uploadTaskLookupList.replaceChildren(p);
+      return;
+    }
+
+    const matched = tokens.length === 0
+      ? allTasks
+      : allTasks.filter((t) => {
+        const hay = normalizeLookupKey(`${t.id || ""} ${t.name || ""} ${t.sceneName || ""}`);
+        return tokens.every((tok) => hay.includes(tok));
+      });
+
+    if (el.uploadTaskLookupCount) {
+      el.uploadTaskLookupCount.textContent = rawQuery
+        ? `匹配 ${matched.length} / ${allTasks.length} 项`
+        : `共 ${allTasks.length} 项`;
+    }
+
+    if (matched.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-state";
+      p.textContent = allTasks.length === 0
+        ? "云端任务清单为空，请点击「刷新清单」或联系管理员上传任务清单。"
+        : `未找到与「${rawQuery}」匹配的任务，请检查任务编号或切换关键字。`;
+      el.uploadTaskLookupList.replaceChildren(p);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    const limit = 200;
+    const shown = matched.slice(0, limit);
+    for (const t of shown) {
+      const card = document.createElement("article");
+      card.className = "upload-task-lookup-card";
+
+      const head = document.createElement("div");
+      head.className = "upload-task-lookup-card-head";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "upload-task-lookup-card-title";
+      const idEl = document.createElement("span");
+      idEl.className = "upload-task-lookup-id mono";
+      idEl.textContent = t.id || "-";
+      const nameEl = document.createElement("span");
+      nameEl.className = "upload-task-lookup-name";
+      nameEl.textContent = t.name || "（未命名任务）";
+      titleWrap.append(idEl, nameEl);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-ghost btn-sm";
+      copyBtn.dataset.taskCopy = t.id || "";
+      copyBtn.textContent = "复制编号";
+      head.append(titleWrap, copyBtn);
+      card.appendChild(head);
+
+      const metaParts = [];
+      if (t.sceneName) metaParts.push(`场景：${t.sceneName}`);
+      if (t.suggestedDuration) metaParts.push(`建议时长：${t.suggestedDuration}`);
+      if (metaParts.length > 0) {
+        const metaRow = document.createElement("div");
+        metaRow.className = "upload-task-lookup-meta";
+        for (const text of metaParts) {
+          const pill = document.createElement("span");
+          pill.className = "upload-task-lookup-pill";
+          pill.textContent = text;
+          metaRow.appendChild(pill);
+        }
+        card.appendChild(metaRow);
+      }
+
+      const instr = document.createElement("p");
+      instr.className = t.instruction ? "upload-task-lookup-instr" : "upload-task-lookup-instr is-muted";
+      instr.textContent = t.instruction || "云端清单暂未提供此任务的任务指令。";
+      card.appendChild(instr);
+
+      if (t.reviewStatus || t.reviewNotes) {
+        const rev = document.createElement("div");
+        rev.className = "upload-task-lookup-review";
+        if (t.reviewStatus) {
+          const st = document.createElement("strong");
+          st.textContent = `审核：${t.reviewStatus}`;
+          rev.appendChild(st);
+        }
+        if (t.reviewNotes) {
+          const note = document.createElement("span");
+          note.textContent = t.reviewNotes;
+          rev.appendChild(note);
+        }
+        card.appendChild(rev);
+      }
+
+      if (t.id) {
+        const ex = document.createElement("div");
+        ex.className = "upload-task-lookup-example";
+        ex.textContent = "标准目录名示例：";
+        const code = document.createElement("code");
+        code.className = "mono";
+        code.textContent = `${t.id}_site_001_op01`;
+        ex.appendChild(code);
+        card.appendChild(ex);
+      }
+
+      frag.appendChild(card);
+    }
+    if (matched.length > limit) {
+      const more = document.createElement("p");
+      more.className = "dialog-hint";
+      more.textContent = `当前仅展示前 ${limit} 项，共匹配 ${matched.length} 项；请输入更具体的任务编号缩小范围。`;
+      frag.appendChild(more);
+    }
+    el.uploadTaskLookupList.replaceChildren(frag);
+  }
+
+  async function loadTaskLookupList({ refreshCloud = false } = {}) {
+    if (taskLookupLoading) return;
+    taskLookupLoading = true;
+    setTaskLookupError("");
+    renderTaskLookupList();
+    try {
+      if (refreshCloud && liveState?.cloud?.loggedIn) {
+        const snap = await apiJSON("/api/upload/auth/refresh", "POST", {});
+        applySnapshot(snap);
+      }
+      const data = await apiJSON("/api/upload/tasks?all=1", "GET");
+      taskLookupCache = {
+        loaded: true,
+        loggedIn: Boolean(data?.loggedIn),
+        tasksCount: Number(data?.tasksCount) || 0,
+        tasks: Array.isArray(data?.tasks) ? data.tasks : []
+      };
+    } catch (err) {
+      setTaskLookupError(err?.message || "加载云端任务清单失败");
+    } finally {
+      taskLookupLoading = false;
+      renderTaskLookupList();
+    }
+  }
+
+  function openNamingImpactConfirm(issues, summaryText, onContinue) {
+    if (!el.uploadQcNamingDialog || !Array.isArray(issues) || issues.length === 0) {
+      onContinue?.();
+      return;
+    }
+    pendingNamingConfirmAction = typeof onContinue === "function" ? onContinue : null;
+    if (el.uploadQcNamingSummary) {
+      el.uploadQcNamingSummary.textContent = summaryText;
+    }
+    if (el.uploadQcNamingList) {
+      const frag = document.createDocumentFragment();
+      for (const issue of issues) {
+        const item = document.createElement("div");
+        item.className = "upload-naming-issue-item";
+        const main = document.createElement("div");
+        main.className = "upload-naming-issue-main";
+
+        const names = document.createElement("div");
+        names.className = "upload-naming-issue-names";
+        const bad = document.createElement("span");
+        bad.className = "upload-naming-bad mono";
+        bad.textContent = issue.taskDir;
+        names.appendChild(bad);
+        if (issue.suggested) {
+          const arr = document.createElement("span");
+          arr.className = "upload-naming-arrow";
+          arr.textContent = "→ 建议改为";
+          const good = document.createElement("span");
+          good.className = "upload-naming-good mono";
+          good.textContent = issue.suggested;
+          names.append(arr, good);
+        }
+
+        const reason = document.createElement("div");
+        reason.className = "upload-naming-issue-reason";
+        reason.textContent = `${issue.reason}（共 ${issue.totalCount || 0} 条，待质检 ${issue.pendingCount || 0} 条）`;
+        main.append(names, reason);
+        item.appendChild(main);
+
+        if (issue.root) {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "btn btn-ghost btn-sm";
+          openBtn.dataset.namingOpenDir = issue.root;
+          openBtn.textContent = "打开根目录";
+          item.appendChild(openBtn);
+        }
+        frag.appendChild(item);
+      }
+      el.uploadQcNamingList.replaceChildren(frag);
+    }
+    if (!el.uploadQcNamingDialog.open) {
+      el.uploadQcNamingDialog.showModal();
+    }
+  }
 
   function setOssDialogStatus(msg, isError = false) {
     if (!el.uploadOssConfigStatus) return;
@@ -567,7 +822,131 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadKeywordInput.addEventListener("search", applyKeywordFilterNow);
 
     el.uploadOpenQcBtn?.addEventListener("click", () => {
+      const issues = Array.isArray(liveState?.library?.taskDirIssues) ? liveState.library.taskDirIssues : [];
+      if (issues.length > 0) {
+        const totalBad = issues.reduce((acc, item) => acc + (item.totalCount || 0), 0);
+        openNamingImpactConfirm(
+          issues,
+          `当前已加载目录中有 ${issues.length} 个任务文件夹不符合严格命名规范（PRT-数字_site_数字_op数字，共涉及 ${totalBad} 条数据）。建议先修改文件夹名并点击「刷新目录」后再开始质检。`,
+          () => qcController.open()
+        );
+        return;
+      }
       qcController.open();
+    });
+
+    el.uploadTaskLookupBtn?.addEventListener("click", () => {
+      setTaskLookupError("");
+      if (!el.uploadTaskLookupDialog?.open) {
+        el.uploadTaskLookupDialog?.showModal();
+      }
+      el.uploadTaskLookupInput?.focus();
+      el.uploadTaskLookupInput?.select();
+      void loadTaskLookupList({ refreshCloud: false });
+    });
+
+    el.uploadTaskLookupInput?.addEventListener("input", () => {
+      renderTaskLookupList();
+    });
+
+    el.uploadTaskLookupClearBtn?.addEventListener("click", () => {
+      if (el.uploadTaskLookupInput) {
+        el.uploadTaskLookupInput.value = "";
+        el.uploadTaskLookupInput.focus();
+      }
+      renderTaskLookupList();
+    });
+
+    el.uploadTaskLookupRefreshBtn?.addEventListener("click", () => {
+      void loadTaskLookupList({ refreshCloud: true });
+    });
+
+    el.uploadTaskLookupList?.addEventListener("click", async (evt) => {
+      const copyBtn = evt.target.closest("[data-task-copy]");
+      if (!copyBtn) return;
+      const val = copyBtn.dataset.taskCopy || "";
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = "已复制";
+        setTimeout(() => {
+          copyBtn.textContent = orig;
+        }, 1400);
+      } catch (_) {
+        setTaskLookupError("当前浏览器不支持剪贴板写入，请手动选中任务编号复制。");
+      }
+    });
+
+    el.uploadTaskDirIssuesList?.addEventListener("click", async (evt) => {
+      const filterBtn = evt.target.closest("[data-naming-filter]");
+      if (filterBtn) {
+        const dirName = filterBtn.dataset.namingFilter || "";
+        if (el.uploadKeywordInput) {
+          el.uploadKeywordInput.value = dirName;
+          applyKeywordFilterNow();
+          el.uploadKeywordInput.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        return;
+      }
+      const copyBtn = evt.target.closest("[data-naming-copy]");
+      if (copyBtn) {
+        const val = copyBtn.dataset.namingCopy || "";
+        if (!val) return;
+        try {
+          await navigator.clipboard.writeText(val);
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = "已复制";
+          setTimeout(() => {
+            copyBtn.textContent = orig;
+          }, 1400);
+        } catch (_) {
+          showError("当前浏览器不支持剪贴板写入，请手动复制建议目录名。");
+        }
+        return;
+      }
+      const openBtn = evt.target.closest("[data-naming-open-dir]");
+      if (openBtn) {
+        const targetPath = openBtn.dataset.namingOpenDir || "";
+        if (!targetPath) return;
+        try {
+          await apiJSON("/api/fs/open", "POST", { path: targetPath });
+        } catch (err) {
+          showError(err?.message || "打开目录失败");
+        }
+      }
+    });
+
+    el.uploadQcNamingList?.addEventListener("click", async (evt) => {
+      const openBtn = evt.target.closest("[data-naming-open-dir]");
+      if (!openBtn) return;
+      const targetPath = openBtn.dataset.namingOpenDir || "";
+      if (!targetPath) return;
+      try {
+        await apiJSON("/api/fs/open", "POST", { path: targetPath });
+      } catch (err) {
+        showError(err?.message || "打开目录失败");
+      }
+    });
+
+    el.uploadQcNamingCancelBtn?.addEventListener("click", () => {
+      pendingNamingConfirmAction = null;
+      if (el.uploadQcNamingDialog?.open) {
+        el.uploadQcNamingDialog.close("cancel");
+      }
+    });
+
+    el.uploadQcNamingContinueBtn?.addEventListener("click", () => {
+      const nextAction = pendingNamingConfirmAction;
+      pendingNamingConfirmAction = null;
+      if (el.uploadQcNamingDialog?.open) {
+        el.uploadQcNamingDialog.close("continue");
+      }
+      nextAction?.();
+    });
+
+    el.uploadQcNamingDialog?.addEventListener("close", () => {
+      pendingNamingConfirmAction = null;
     });
 
     el.uploadTableContainer.addEventListener("click", async (evt) => {
@@ -588,31 +967,49 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
             await playFileLeftEye(fullPath, rowID);
           }
         } else if (action === "qc-pass" || action === "qc-fail") {
-          const status = action === "qc-pass" ? "pass" : "fail";
-          const startedAt = rowInspectStartMap.get(rowID) || new Date(Date.now() - 1000).toISOString();
-          const payload = { id: rowID, status, startedAt };
-          if (status === "pass") {
-            payload.taskOutcome = "Success";
-            payload.taskVariation = "";
-          } else {
-            payload.taskOutcome = "Failure";
-          }
-          actionBtn.disabled = true;
-          try {
-            const res = await apiJSON("/api/upload/review", "POST", payload);
-            rowInspectStartMap.delete(rowID);
-            if (res.patch) {
-              applyPatch(res.patch);
-            } else if (res.state) {
-              applySnapshot(res.state);
+          const executeRowReview = async () => {
+            const status = action === "qc-pass" ? "pass" : "fail";
+            const startedAt = rowInspectStartMap.get(rowID) || new Date(Date.now() - 1000).toISOString();
+            const payload = { id: rowID, status, startedAt };
+            if (status === "pass") {
+              payload.taskOutcome = "Success";
+              payload.taskVariation = "";
+            } else {
+              payload.taskOutcome = "Failure";
             }
-            const label = status === "pass"
-              ? `已记录质检合格，任务结果为 ${payload.taskOutcome}`
-              : `已保存 ${payload.taskOutcome}，录制已归档至 fail_data。`;
-            showNotice(res.warning ? `${rowID} ${label}（${res.warning}）` : `${rowID} · ${label}`);
-          } finally {
-            actionBtn.disabled = false;
+            actionBtn.disabled = true;
+            try {
+              const res = await apiJSON("/api/upload/review", "POST", payload);
+              rowInspectStartMap.delete(rowID);
+              if (res.patch) {
+                applyPatch(res.patch);
+              } else if (res.state) {
+                applySnapshot(res.state);
+              }
+              const label = status === "pass"
+                ? `已记录质检合格，任务结果为 ${payload.taskOutcome}`
+                : `已保存 ${payload.taskOutcome}，录制已归档至 fail_data。`;
+              showNotice(res.warning ? `${rowID} ${label}（${res.warning}）` : `${rowID} · ${label}`);
+            } catch (err) {
+              showError(err.message || "质检提交失败");
+            } finally {
+              actionBtn.disabled = false;
+            }
+          };
+          const taskDir = extractTaskDirFromEpisodeId(rowID);
+          const namingIssue = taskDirIssueMap.get(taskDir);
+          if (namingIssue && !confirmedNamingDirs.has(taskDir)) {
+            openNamingImpactConfirm(
+              [namingIssue],
+              `条目所属任务目录「${taskDir}」不符合严格命名规范（PRT-数字_site_数字_op数字），建议先修改文件夹名并点击「刷新目录」后再质检。`,
+              () => {
+                confirmedNamingDirs.add(taskDir);
+                void executeRowReview();
+              }
+            );
+            return;
           }
+          await executeRowReview();
         } else if (action === "qc-undo") {
           actionBtn.disabled = true;
           try {
@@ -961,7 +1358,11 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const reusedEpisodes = Boolean(snap.library?.episodesOmitted && liveState?.library?.episodes);
     if (reusedEpisodes) {
       snap.library.episodes = liveState.library.episodes;
+      if (!Array.isArray(snap.library.taskDirIssues) && Array.isArray(liveState.library.taskDirIssues)) {
+        snap.library.taskDirIssues = liveState.library.taskDirIssues;
+      }
     }
+    rebuildTaskDirIssueMap(snap.library?.taskDirIssues);
     const reusedTasks = Boolean(snap.tasksOmitted && Array.isArray(liveState?.tasks));
     snap.tasks = reusedTasks ? liveState.tasks : (Array.isArray(snap.tasks) ? snap.tasks : []);
     liveState = snap;
@@ -1161,6 +1562,92 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     }
     el.uploadWarnBanner.textContent = warnings.join(" | ");
     el.uploadWarnBanner.hidden = warnings.length === 0;
+    renderTaskDirIssues(snap.library);
+  }
+
+  function renderTaskDirIssues(lib) {
+    if (!el.uploadTaskDirIssuesBox || !el.uploadTaskDirIssuesList) return;
+    const issues = Array.isArray(lib?.taskDirIssues) ? lib.taskDirIssues : [];
+    const cacheKey = issues
+      .map((i) => `${i.root || ""}|${i.taskDir || ""}|${i.reason || ""}|${i.suggested || ""}|${i.totalCount || 0}|${i.pendingCount || 0}`)
+      .join("\n");
+    if (cacheKey === taskDirIssuesKeyCache) return;
+    taskDirIssuesKeyCache = cacheKey;
+
+    if (issues.length === 0) {
+      el.uploadTaskDirIssuesBox.hidden = true;
+      el.uploadTaskDirIssuesList.replaceChildren();
+      return;
+    }
+    const totalEps = issues.reduce((acc, i) => acc + (i.totalCount || 0), 0);
+    const pendingEps = issues.reduce((acc, i) => acc + (i.pendingCount || 0), 0);
+    if (el.uploadTaskDirIssuesTitle) {
+      el.uploadTaskDirIssuesTitle.textContent = `检测到 ${issues.length} 个任务目录命名不规范（共 ${totalEps} 条，待质检 ${pendingEps} 条）`;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const issue of issues) {
+      const item = document.createElement("div");
+      item.className = "upload-naming-issue-item";
+
+      const main = document.createElement("div");
+      main.className = "upload-naming-issue-main";
+
+      const names = document.createElement("div");
+      names.className = "upload-naming-issue-names";
+      const bad = document.createElement("span");
+      bad.className = "upload-naming-bad mono";
+      bad.textContent = issue.taskDir;
+      names.appendChild(bad);
+      if (issue.suggested) {
+        const arr = document.createElement("span");
+        arr.className = "upload-naming-arrow";
+        arr.textContent = "→ 建议改为";
+        const good = document.createElement("span");
+        good.className = "upload-naming-good mono";
+        good.textContent = issue.suggested;
+        names.append(arr, good);
+      }
+
+      const reason = document.createElement("div");
+      reason.className = "upload-naming-issue-reason";
+      reason.textContent = `${issue.reason} · 共 ${issue.totalCount || 0} 条（待质检 ${issue.pendingCount || 0} 条）`;
+      main.append(names, reason);
+
+      const actions = document.createElement("div");
+      actions.className = "upload-naming-issue-actions";
+
+      if (issue.suggested) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-ghost btn-sm";
+        copyBtn.dataset.namingCopy = issue.suggested;
+        copyBtn.textContent = "复制建议名";
+        actions.appendChild(copyBtn);
+      }
+
+      const filterBtn = document.createElement("button");
+      filterBtn.type = "button";
+      filterBtn.className = "btn btn-secondary btn-sm";
+      filterBtn.dataset.namingFilter = issue.taskDir;
+      filterBtn.textContent = "筛选定位";
+      actions.appendChild(filterBtn);
+
+      if (issue.root) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-secondary btn-sm";
+        openBtn.dataset.namingOpenDir = issue.root;
+        openBtn.title = `打开采集根目录 ${issue.root} 以便修改该任务文件夹名`;
+        openBtn.textContent = "打开根目录";
+        actions.appendChild(openBtn);
+      }
+
+      item.append(main, actions);
+      frag.appendChild(item);
+    }
+    el.uploadTaskDirIssuesList.replaceChildren(frag);
+    el.uploadTaskDirIssuesBox.hidden = false;
   }
 
   function renderOssConfigDialog(snap) {
@@ -1654,7 +2141,9 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     const taskStruct = task
       ? `${task.status}|${task.error || ""}|${task.recoveryNote || ""}`
       : "";
-    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.inspectionStartedAt || ""}|${ep.inspectionEndedAt || ""}|${ep.uploaded ? 1 : 0}|${ep.pgSynced ? 1 : 0}|${ep.pgSyncedAt || ""}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${taskStruct}`;
+    const namingIssue = taskDirIssueMap.get(extractTaskDirFromEpisodeId(ep.id));
+    const namingSig = namingIssue ? `${namingIssue.reason}|${namingIssue.suggested || ""}` : "";
+    return `${ep.id}|${ep.fileName || ""}|${rootTag}|${ep.status}|${ep.durationSeconds || 0}|${ep.size || 0}|${ep.inspectionStartedAt || ""}|${ep.inspectionEndedAt || ""}|${ep.uploaded ? 1 : 0}|${ep.pgSynced ? 1 : 0}|${ep.pgSyncedAt || ""}|${ep.error || ""}|${ep.directory || ""}|${canAct ? 1 : 0}|${namingSig}|${taskStruct}`;
   }
 
   function computeRowLiveSig(task) {
@@ -1702,11 +2191,24 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     let curFileEl = null;
 
     const cID = createTableCell(tr, "数据目录", "upload-col-id");
+    const idRow = document.createElement("div");
+    idRow.className = "upload-ep-id-row";
     const idLine = document.createElement("div");
     idLine.className = "upload-ep-id mono";
     idLine.textContent = ep.id;
     idLine.title = ep.id;
-    cID.appendChild(idLine);
+    idRow.appendChild(idLine);
+    const namingIssue = taskDirIssueMap.get(extractTaskDirFromEpisodeId(ep.id));
+    if (namingIssue) {
+      const warnBadge = document.createElement("span");
+      warnBadge.className = "upload-naming-row-badge";
+      warnBadge.textContent = "命名异常";
+      warnBadge.title = namingIssue.suggested
+        ? `${namingIssue.reason}（建议改为 ${namingIssue.suggested}）`
+        : namingIssue.reason;
+      idRow.appendChild(warnBadge);
+    }
+    cID.appendChild(idRow);
     if (ep.fileName || rootTag) {
       const sub = document.createElement("div");
       sub.className = "upload-row-sub upload-ep-file mono";

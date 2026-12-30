@@ -382,6 +382,7 @@
             </div>
           </div>
           <div class="upload-cloud-actions">
+            <button type="button" id="uploadTaskLookupBtn" class="btn btn-secondary btn-sm" title="按任务编号、名称或场景查询云端任务标准（对齐 exe 采集信息）">任务编号查询</button>
             <button type="button" id="uploadRefreshCloudBtn" class="btn btn-secondary btn-sm">刷新云端</button>
             <button type="button" id="uploadViewOssBtn" class="btn btn-secondary btn-sm" hidden>查看 OSS 配置</button>
             <button type="button" id="uploadOpenSettingsBtn" class="btn btn-secondary btn-sm">上传设置</button>
@@ -415,6 +416,13 @@
         <p class="error-banner" id="uploadErrorBanner" role="alert" hidden></p>
         <p class="status-notice" id="uploadNoticeBanner" aria-live="polite" hidden></p>
         <div class="warning-banner" id="uploadWarnBanner" role="status" hidden></div>
+        <section class="upload-naming-issues" id="uploadTaskDirIssuesBox" role="alert" aria-label="任务目录命名规范提示" hidden>
+          <div class="upload-naming-issues-head">
+            <strong id="uploadTaskDirIssuesTitle">检测到任务目录命名不规范</strong>
+            <span class="upload-naming-issues-rule">规范格式：<code>PRT-数字_site_数字_op数字</code>（强制小写 <code>site_</code> 带下划线），建议先改对文件夹名并点「刷新目录」后再开始质检</span>
+          </div>
+          <div class="upload-naming-issues-list" id="uploadTaskDirIssuesList"></div>
+        </section>
 
         <div class="upload-control-divider" aria-hidden="true"></div>
 
@@ -622,6 +630,64 @@
           <form method="dialog">
             <button type="submit" class="btn btn-secondary btn-sm" value="cancel">关闭</button>
           </form>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="uploadTaskLookupDialog" class="wide-dialog upload-task-lookup-dialog" closedby="any" aria-labelledby="uploadTaskLookupTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <div>
+          <h2 id="uploadTaskLookupTitle">任务编号查询（云端任务清单）</h2>
+          <p class="dialog-subtitle">对齐 exe「采集信息」云端任务检索，支持按任务编号（如 507 / PRT-507）、任务名称或场景搜索</p>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
+        </form>
+      </div>
+      <div class="upload-task-lookup-bar">
+        <input type="search" id="uploadTaskLookupInput" class="upload-task-lookup-input" placeholder="输入任务编号（如 507 或 PRT-507）、任务名称或场景名称" aria-label="搜索云端任务编号、名称或场景">
+        <button type="button" id="uploadTaskLookupClearBtn" class="btn btn-secondary btn-sm">显示全部</button>
+        <button type="button" id="uploadTaskLookupRefreshBtn" class="btn btn-secondary btn-sm">刷新清单</button>
+        <span id="uploadTaskLookupCount" class="upload-task-lookup-count tabular">共 0 项</span>
+      </div>
+      <p class="error-banner upload-task-lookup-err" id="uploadTaskLookupError" role="alert" hidden></p>
+      <div id="uploadTaskLookupList" class="upload-task-lookup-list" role="region" aria-label="云端任务查询结果"></div>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" class="btn btn-secondary btn-sm" value="cancel">关闭</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="uploadQcNamingDialog" class="upload-naming-dialog" closedby="any" aria-labelledby="uploadQcNamingTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h2 id="uploadQcNamingTitle">目录命名不规范 · 质检影响说明</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
+        </form>
+      </div>
+      <div class="upload-naming-dialog-body">
+        <p id="uploadQcNamingSummary" class="upload-naming-dialog-lead"></p>
+        <div id="uploadQcNamingList" class="upload-naming-dialog-list"></div>
+        <div class="upload-naming-impact-box">
+          <strong>带错误目录名直接质检的影响（尤其影响后续恢复）：</strong>
+          <ul>
+            <li><strong>云端记录与 OSS 路径永久绑定错名</strong>：质检提交后会以当前文件夹名作为云端 <code>sourceId</code> 与 OSS 目标目录前缀，之后本地改名将与云端路径脱节。</li>
+            <li><strong>后续恢复、撤销与断点续传受阻</strong>：若质检或上传后再修改目录名，后续按云端原记录恢复采集信息、撤销重检或重开 exe 时，可能因路径不匹配失败，或按旧记录把错名目录重新建回磁盘。</li>
+            <li><strong>场景/任务提取失败将阻断云端同步</strong>：若 <code>site</code> 拼写错误（如 <code>sitte</code> / <code>sisse</code>）导致无法解析环境编号，标为合格时仅保存本机标记，无法同步云端质检记录与上传。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <button type="button" id="uploadQcNamingCancelBtn" class="btn btn-primary btn-sm">先去修改文件夹名（推荐）</button>
+          <button type="button" id="uploadQcNamingContinueBtn" class="btn btn-secondary btn-sm">已知晓影响，继续质检</button>
         </div>
       </div>
     </div>
@@ -903,6 +969,7 @@
         <div id="uploadQcVariationChips" class="qc-variation-chips" role="group" aria-label="历史变化说明快捷选择" hidden></div>
       </div>
 
+      <div id="uploadQcNamingWarn" class="qc-naming-warn" role="alert" hidden></div>
       <p class="error-banner qc-banner qc-toast" id="uploadQcError" role="alert" hidden></p>
       <p class="status-notice qc-banner qc-toast" id="uploadQcNotice" aria-live="polite" hidden></p>
 
@@ -915,6 +982,11 @@
               <span class="qc-task-standard-badge">云端任务清单</span>
               <button type="button" id="uploadQcTaskStandardCloseBtn" class="btn btn-ghost btn-sm qc-task-standard-close" title="快捷键 T：收起云端任务清单" aria-label="收起云端任务清单">收起</button>
             </div>
+            <div class="qc-task-search-row">
+              <input type="search" id="uploadQcTaskSearchInput" class="qc-task-search-input" placeholder="按任务编号/名称/场景查询（如 507）" aria-label="在云端任务清单中按编号查询">
+              <button type="button" id="uploadQcTaskSearchClearBtn" class="btn btn-ghost btn-sm qc-task-search-clear" hidden>返回当前</button>
+            </div>
+            <div id="uploadQcTaskSearchResults" class="qc-task-search-results" hidden></div>
             <strong id="uploadQcTaskStandardTitle" class="qc-task-standard-title">任务描述与操作要求</strong>
             <div id="uploadQcTaskStandardTabs" class="qc-task-standard-tabs" role="tablist" aria-label="当前批次任务切换" hidden></div>
             <div id="uploadQcTaskStandardMeta" class="qc-task-standard-meta" hidden></div>

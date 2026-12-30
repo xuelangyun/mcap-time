@@ -2985,7 +2985,16 @@ func (m *Manager) ManualReview(ctx context.Context, req ManualReviewRequest) (Ma
 		if !hasSession {
 			warning = "未登录云端账号，已保存本机质检标记；登录后可继续同步与上传。"
 		} else if status == "pass" {
-			warning = "任务或场景元信息不完整，已保存本机合格标记，暂未同步云端质检记录。"
+			nameCheck := ValidateTaskDirName(row.Task)
+			if !nameCheck.Valid {
+				if nameCheck.Suggested != "" {
+					warning = fmt.Sprintf("任务目录 %q 命名不规范（%s，建议改为 %s），导致无法完整提取任务/场景信息，仅保存本机合格标记、未同步云端，后续改名或云端恢复均会受影响。", row.Task, nameCheck.Reason, nameCheck.Suggested)
+				} else {
+					warning = fmt.Sprintf("任务目录 %q 命名不规范（%s），导致无法完整提取任务/场景信息，仅保存本机合格标记、未同步云端，后续改名或云端恢复均会受影响。", row.Task, nameCheck.Reason)
+				}
+			} else {
+				warning = "任务或场景元信息不完整，已保存本机合格标记，暂未同步云端质检记录。"
+			}
 		}
 	}
 
@@ -5088,6 +5097,11 @@ func cloudTaskStandardOf(t CloudTask) CloudTaskStandard {
 
 // CloudTaskHints 按当前本地目录中的任务目录名匹配云端任务清单标准（仅返回已加载目录涉及的任务，保持低开销）
 func (m *Manager) CloudTaskHints() CloudTaskHintsResponse {
+	return m.SearchCloudTasks("", false)
+}
+
+// SearchCloudTasks 返回当前目录任务标准映射，并按需附带按编号/名称/场景筛选后的云端任务清单
+func (m *Manager) SearchCloudTasks(query string, includeAll bool) CloudTaskHintsResponse {
 	cSnap := m.cloud.Snapshot()
 	tasks, _, _ := m.cloud.TasksAndDefaults()
 	libSnap := m.library.Snapshot()
@@ -5117,11 +5131,17 @@ func (m *Manager) CloudTaskHints() CloudTaskHintsResponse {
 			}
 		}
 	}
-	return CloudTaskHintsResponse{
+	trimmedQuery := strings.TrimSpace(query)
+	resp := CloudTaskHintsResponse{
 		LoggedIn:   cSnap.LoggedIn,
 		TasksCount: len(tasks),
 		ByTaskDir:  byTaskDir,
 	}
+	if includeAll || trimmedQuery != "" {
+		resp.Query = trimmedQuery
+		resp.Tasks = filterCloudTasks(tasks, trimmedQuery)
+	}
+	return resp
 }
 
 func buildOSSConfigSnapshot(cSnap CloudStateSnapshot, settings UploadSettings, lastAuth lastOSSAuthSummary) OSSConfigSnapshot {

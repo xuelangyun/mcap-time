@@ -146,6 +146,7 @@ CGO_ENABLED=0 go build -o mcap-time .
 
 ## 持续改进记录
 
+- **2026-12-30**：新增严格任务目录命名校验与云端任务编号查询：按 `PRT-数字_site_数字_op数字`（强制 `site_` 下划线）在加载目录时提示拼写/格式错误与建议修改名（仅提示、不自动改名），并在质检前弹出影响说明（提示带错名质检对云端 `sourceId`、OSS 路径及后续恢复/撤销的影响）；扩展 `GET /api/upload/tasks` 支持按任务编号/名称/场景检索，在「数据上传」页顶栏与批量质检右侧「云端任务清单」均新增任务编号即时查询能力。
 - **2026-12-19**：升级 `/api/upload/events` SSE 为四通道增量推送（低频 `event: state` 同时省略未变更的 `episodes`/`tasks`、250ms 脏 ID 合并 `event: patch` 仅推单条状态跃迁、500ms 高频 `event: progress` 仅推汇总与活跃任务进度、`event: log` 独立推送日志），并裁剪 `EpisodeRow` 冗余 JSON 字段、前端 O(1) 原位更新活跃行与增量合并，上传期流量降至 2–5 KB/s；修复 OSS SDK 内部并发分片 `context.Canceled` 误判不重试及暂停残留错误提示；人员统计明细表将「帧数」列替换为「上传时间」。
 - **2026-12-18**：全面优化上传前后端性能与日志独立性：后端拆出独立 `logBuffer` 与 SSE `event: log` 通道，新增按盘串行 SHA-256 哈希门控与活跃任务优先后台预哈希、首次非续传跳过 `HeadObject`、目录遍历复用与包体积口径对齐，以及 `CreateManifest` / `AuthorizeUpload` / 传输 / 确认 / 总计阶段耗时日志；前端拆出独立日志模块 `web/js/upload-log.js`（5 行可视区、300 行增量 rAF 渲染、`contain: strict`），并在 `web/js/upload.js` 实现行内进度原位 `scaleX` patch、统一 rAF 合批与 OSS 配置弹窗 diff 缓存。
 - **2026-12-18**：新增上传总剩余时间与预计完成时刻估算（单实例 30s 窗口 `Meter` 同时提供 5s 实时速率与 30s 平滑 ETA）；修复启动恢复阻塞、外接盘扫描竞态与安全退出卡死；限定「数据上传」单条数据目录内的 `.mcap` 文件仅保留 `*FIN.mcap`，排除 `*.SYNC.mcap` 等其他非 `*FIN.mcap` 文件进入上传清单与 OSS 传输。

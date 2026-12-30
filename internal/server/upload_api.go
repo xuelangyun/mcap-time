@@ -510,6 +510,9 @@ func registerUploadRoutes(mux *http.ServeMux, mgr *uploader.Manager) {
 			unavailable(w)
 			return
 		}
-		writeJSON(w, http.StatusOK, mgr.CloudTaskHints())
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		allFlag := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("all")))
+		includeAll := allFlag == "1" || allFlag == "true" || q != ""
+		writeJSON(w, http.StatusOK, mgr.SearchCloudTasks(q, includeAll))
 	})
 }

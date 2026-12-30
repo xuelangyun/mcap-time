@@ -1138,3 +1138,329 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* 任务目录命名规范告警条与质检影响说明弹窗 */
+.upload-naming-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.58rem 0.78rem;
+  border: 1px solid #f59e0b;
+  border-left: 4px solid #d97706;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #78350f;
+}
+
+.upload-naming-issues-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  font-size: 0.8rem;
+}
+
+.upload-naming-issues-head strong {
+  color: #92400e;
+  font-size: 0.84rem;
+}
+
+.upload-naming-issues-rule {
+  font-size: 0.74rem;
+  color: #92400e;
+}
+
+.upload-naming-issues-rule code {
+  padding: 0.05rem 0.28rem;
+  border-radius: 4px;
+  background: rgba(180, 83, 9, 0.1);
+  color: #78350f;
+}
+
+.upload-naming-issues-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+  max-height: 185px;
+  overflow-y: auto;
+}
+
+.upload-naming-issue-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.7rem;
+  padding: 0.38rem 0.56rem;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.85);
+}
+
+.upload-naming-issue-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.upload-naming-issue-names {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+  font-size: 0.8rem;
+}
+
+.upload-naming-bad {
+  color: #b91c1c;
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.upload-naming-arrow {
+  color: #92400e;
+}
+
+.upload-naming-good {
+  color: #15803d;
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.upload-naming-issue-reason {
+  font-size: 0.73rem;
+  color: #78350f;
+  line-height: 1.4;
+}
+
+.upload-naming-issue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.upload-ep-id-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.upload-ep-id-row .upload-ep-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.upload-naming-row-badge {
+  flex: 0 0 auto;
+  padding: 0.04rem 0.34rem;
+  border-radius: 999px;
+  border: 1px solid #f59e0b;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.67rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.upload-naming-dialog {
+  width: min(680px, calc(100vw - 2rem));
+}
+
+.upload-naming-dialog-body {
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  overflow-y: auto;
+}
+
+.upload-naming-dialog-lead {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.upload-naming-dialog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.upload-naming-impact-box {
+  padding: 0.65rem 0.8rem;
+  border: 1px solid #fca5a5;
+  border-left: 4px solid #dc2626;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #7f1d1d;
+  font-size: 0.79rem;
+  line-height: 1.55;
+}
+
+.upload-naming-impact-box ul {
+  margin: 0.35rem 0 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.upload-naming-impact-box code {
+  padding: 0.04rem 0.26rem;
+  border-radius: 4px;
+  background: rgba(185, 28, 28, 0.1);
+}
+
+/* 任务编号查询弹窗 */
+.upload-task-lookup-dialog {
+  width: min(860px, calc(100vw - 2rem));
+}
+
+.dialog-subtitle {
+  margin: 0.16rem 0 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.upload-task-lookup-bar {
+  padding: 0.65rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.upload-task-lookup-input {
+  flex: 1 1 280px;
+  min-width: 0;
+  padding: 0.38rem 0.65rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.upload-task-lookup-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft, rgba(37, 99, 235, 0.14));
+}
+
+.upload-task-lookup-count {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.upload-task-lookup-err {
+  margin: 0.6rem 1rem 0;
+}
+
+.upload-task-lookup-list {
+  padding: 0.75rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  overflow-y: auto;
+  min-height: 220px;
+  max-height: 58vh;
+}
+
+.upload-task-lookup-card {
+  padding: 0.65rem 0.78rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+}
+
+.upload-task-lookup-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.6rem;
+}
+
+.upload-task-lookup-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.upload-task-lookup-id {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.upload-task-lookup-name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.upload-task-lookup-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.upload-task-lookup-pill {
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.upload-task-lookup-instr {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.upload-task-lookup-instr.is-muted {
+  color: var(--text-muted);
+}
+
+.upload-task-lookup-review {
+  padding: 0.36rem 0.56rem;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  border-left: 3px solid var(--primary);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.upload-task-lookup-example {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+.upload-task-lookup-example code {
+  color: var(--text);
+}
