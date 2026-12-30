@@ -254,7 +254,10 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 
 	selectStmt, err := tx.Prepare(`
 		SELECT qc_status, uploaded, live_status, failure_stage, failure_reason,
-		       relative_path, source_bucket, operator_code, upload_progress
+		       relative_path, source_bucket,
+		       task_dir, task_code, site_code, dir_operator_suffix,
+		       operator_code, operator_source, meta_task_id, meta_operator_id,
+		       upload_progress
 		FROM episodes
 		WHERE episode_id = ?
 	`)
@@ -284,14 +287,19 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 		valErr := strings.TrimSpace(item.ValidationError)
 
 		var (
-			oldQC, oldLive, oldFailStage, oldFailReason string
-			oldRel, oldBucket, oldOp                    string
-			oldUploaded                                 int
-			oldProgress                                 float64
+			oldQC, oldLive, oldFailStage, oldFailReason             string
+			oldRel, oldBucket                                       string
+			oldTaskDir, oldTaskCode, oldSiteCode, oldDirOpSuffix    string
+			oldOp, oldOpSource, oldMetaTaskID, oldMetaOperatorID    string
+			oldUploaded                                             int
+			oldProgress                                             float64
 		)
 		err := selectStmt.QueryRow(epID).Scan(
 			&oldQC, &oldUploaded, &oldLive, &oldFailStage, &oldFailReason,
-			&oldRel, &oldBucket, &oldOp, &oldProgress,
+			&oldRel, &oldBucket,
+			&oldTaskDir, &oldTaskCode, &oldSiteCode, &oldDirOpSuffix,
+			&oldOp, &oldOpSource, &oldMetaTaskID, &oldMetaOperatorID,
+			&oldProgress,
 		)
 		if err != nil && err != sql.ErrNoRows {
 			return err
@@ -337,15 +345,36 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 				newBucket = oldBucket
 			}
 
-			// 仅当关键状态字段真正变化时更新并递增 sync_seq，避免无变更刷新产生无效同步流量
+			parsedMeta := parseUploadedMetaSummary(item.MetaJSONRaw)
+			parsedQC := parseUploadedQCSummary(item.QCRecordRaw)
+			idRes := resolveUpdatedEpisodeIdentity(episodeIdentitySnapshot{
+				TaskDir:           oldTaskDir,
+				TaskCode:          oldTaskCode,
+				SiteCode:          oldSiteCode,
+				DirOperatorSuffix: oldDirOpSuffix,
+				OperatorCode:      oldOp,
+				OperatorSource:    oldOpSource,
+				MetaTaskID:        oldMetaTaskID,
+				MetaOperatorID:    oldMetaOperatorID,
+			}, episodeIdentityUpdate{
+				TaskDir:        item.TaskDir,
+				MetaTaskID:     parsedMeta.TaskID,
+				MetaOperatorID: parsedMeta.OperatorID,
+				QCTaskID:       parsedQC.TaskID,
+			})
+
+			// 仅当关键状态、路径、任务目录或人员字段真正变化时更新并递增 sync_seq，避免无变更刷新产生无效同步流量
 			if oldQC == qcStatus && oldUploaded == newUploaded && oldLive == newLive &&
 				oldFailStage == newFailStage && oldFailReason == newFailReason &&
-				oldRel == newRel && oldBucket == newBucket {
+				oldRel == newRel && oldBucket == newBucket &&
+				oldTaskDir == idRes.TaskDir && oldTaskCode == idRes.TaskCode &&
+				oldSiteCode == idRes.SiteCode && oldDirOpSuffix == idRes.DirOperatorSuffix &&
+				oldOp == idRes.OperatorCode && oldOpSource == idRes.OperatorSource {
 				continue
 			}
 
-			if oldQC != qcStatus || oldRel != newRel {
-				if _, err := insertLogStmt.Exec(epID, oldQC, qcStatus, oldOp, oldOp, oldRel, newRel, now); err != nil {
+			if oldQC != qcStatus || oldRel != newRel || oldOp != idRes.OperatorCode {
+				if _, err := insertLogStmt.Exec(epID, oldQC, qcStatus, oldOp, idRes.OperatorCode, oldRel, newRel, now); err != nil {
 					return err
 				}
 			}
@@ -357,6 +386,12 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 				UPDATE episodes
 				SET relative_path = ?,
 				    source_bucket = ?,
+				    task_dir = ?,
+				    task_code = ?,
+				    site_code = ?,
+				    dir_operator_suffix = ?,
+				    operator_code = ?,
+				    operator_source = ?,
 				    qc_status = ?,
 				    has_pass_marker = ?,
 				    has_fail_marker = ?,
@@ -374,7 +409,10 @@ func (s *Store) SyncUploadLibraryBatch(items []UploadLibrarySyncItem) error {
 				    pg_synced = 0,
 				    last_seen_at = ?
 				WHERE episode_id = ?
-			`, newRel, newBucket, qcStatus, hasPass, hasFail, newUploaded, newUploaded,
+			`, newRel, newBucket,
+				idRes.TaskDir, idRes.TaskCode, idRes.SiteCode, idRes.DirOperatorSuffix,
+				idRes.OperatorCode, idRes.OperatorSource,
+				qcStatus, hasPass, hasFail, newUploaded, newUploaded,
 				strings.TrimSpace(item.UploadID), strings.TrimSpace(item.UploadPrefix), strings.TrimSpace(item.UploadCompletedAt),
 				newLive, newProgress, newFailStage, newFailReason, now, seq, now, epID); err != nil {
 				return err
@@ -457,17 +495,23 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		oldQCStatus, oldOperatorCode, oldRelPath, oldBucket string
-		oldLiveStatus, oldFailStage, oldFailReason          string
-		oldUploaded                                         int
+		oldQCStatus, oldOperatorCode, oldOperatorSource, oldRelPath, oldBucket string
+		oldTaskDir, oldTaskCode, oldSiteCode, oldDirOpSuffix                   string
+		oldMetaTaskID, oldMetaOperatorID                                       string
+		oldLiveStatus, oldFailStage, oldFailReason                             string
+		oldUploaded                                                            int
 	)
 	err = tx.QueryRow(`
-		SELECT qc_status, operator_code, relative_path, source_bucket,
+		SELECT qc_status, operator_code, operator_source, relative_path, source_bucket,
+		       task_dir, task_code, site_code, dir_operator_suffix,
+		       meta_task_id, meta_operator_id,
 		       live_status, failure_stage, failure_reason, uploaded
 		FROM episodes
 		WHERE episode_id = ?
 	`, epID).Scan(
-		&oldQCStatus, &oldOperatorCode, &oldRelPath, &oldBucket,
+		&oldQCStatus, &oldOperatorCode, &oldOperatorSource, &oldRelPath, &oldBucket,
+		&oldTaskDir, &oldTaskCode, &oldSiteCode, &oldDirOpSuffix,
+		&oldMetaTaskID, &oldMetaOperatorID,
 		&oldLiveStatus, &oldFailStage, &oldFailReason, &oldUploaded,
 	)
 	if err != nil && err != sql.ErrNoRows {
@@ -500,6 +544,22 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			newBucket = oldBucket
 		}
 
+		idRes := resolveUpdatedEpisodeIdentity(episodeIdentitySnapshot{
+			TaskDir:           oldTaskDir,
+			TaskCode:          oldTaskCode,
+			SiteCode:          oldSiteCode,
+			DirOperatorSuffix: oldDirOpSuffix,
+			OperatorCode:      oldOperatorCode,
+			OperatorSource:    oldOperatorSource,
+			MetaTaskID:        oldMetaTaskID,
+			MetaOperatorID:    oldMetaOperatorID,
+		}, episodeIdentityUpdate{
+			TaskDir:        req.TaskDir,
+			MetaTaskID:     parsedMeta.TaskID,
+			MetaOperatorID: parsedMeta.OperatorID,
+			QCTaskID:       parsedQC.TaskID,
+		})
+
 		newLive := oldLiveStatus
 		if newLive == "" {
 			newLive = "idle"
@@ -527,13 +587,13 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			}
 		}
 
-		if oldQCStatus != newQC || oldRelPath != newRelPath {
+		if oldQCStatus != newQC || oldRelPath != newRelPath || oldOperatorCode != idRes.OperatorCode {
 			if _, err := tx.Exec(`
 				INSERT INTO episode_status_logs (
 					episode_id, old_qc_status, new_qc_status, old_operator_code, new_operator_code,
 					old_relative_path, new_relative_path, changed_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			`, epID, oldQCStatus, newQC, oldOperatorCode, oldOperatorCode, oldRelPath, newRelPath, now); err != nil {
+			`, epID, oldQCStatus, newQC, oldOperatorCode, idRes.OperatorCode, oldRelPath, newRelPath, now); err != nil {
 				return err
 			}
 		}
@@ -544,6 +604,12 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			UPDATE episodes
 			SET relative_path = ?,
 			    source_bucket = ?,
+			    task_dir = ?,
+			    task_code = ?,
+			    site_code = ?,
+			    dir_operator_suffix = ?,
+			    operator_code = ?,
+			    operator_source = ?,
 			    qc_status = ?,
 			    qc_status_source = ?,
 			    has_pass_marker = ?,
@@ -560,6 +626,11 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			    inspection_started_at = COALESCE(NULLIF(?, ''), inspection_started_at),
 			    inspection_updated_at = COALESCE(NULLIF(?, ''), inspection_updated_at),
 			    inspection_ended_at = CASE WHEN ? = 1 THEN '' ELSE COALESCE(NULLIF(?, ''), inspection_ended_at) END,
+			    meta_task_id = COALESCE(NULLIF(?, ''), meta_task_id),
+			    task_name = COALESCE(NULLIF(?, ''), task_name),
+			    environment_id = COALESCE(NULLIF(?, ''), environment_id),
+			    scene_name = COALESCE(NULLIF(?, ''), scene_name),
+			    meta_operator_id = COALESCE(NULLIF(?, ''), meta_operator_id),
 			    live_status = ?,
 			    failure_stage = ?,
 			    failure_reason = ?,
@@ -568,12 +639,16 @@ func (s *Store) SyncManualReviewState(req ManualReviewSyncRequest) error {
 			    pg_synced = 0,
 			    last_seen_at = ?
 			WHERE episode_id = ?
-		`, newRelPath, newBucket, newQC, qcStatusSource, hasPassMarker, hasFailMarker,
+		`, newRelPath, newBucket,
+			idRes.TaskDir, idRes.TaskCode, idRes.SiteCode, idRes.DirOperatorSuffix,
+			idRes.OperatorCode, idRes.OperatorSource,
+			newQC, qcStatusSource, hasPassMarker, hasFailMarker,
 			strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),
 			parsedQC.InspectorID, parsedQC.InspectorUsername, parsedQC.InspectorSupplier,
 			parsedQC.CollectorID, parsedQC.CollectorUsername, parsedQC.CollectorSupplier,
 			parsedQC.InspectionStartedAt, parsedQC.InspectionUpdatedAt,
 			clearEndedAt, parsedQC.InspectionEndedAt,
+			parsedMeta.TaskID, parsedMeta.TaskName, parsedMeta.EnvironmentID, parsedMeta.SceneName, parsedMeta.OperatorID,
 			newLive, newFailStage, newFailReason, now, seq, now, epID); err != nil {
 			return err
 		}
@@ -675,13 +750,26 @@ func (s *Store) UpdateEpisodeLiveUploadState(req LiveUploadStateUpdate) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var oldUploaded int
-	var oldFailStage, oldFailReason string
+	var (
+		oldUploaded                                           int
+		oldQCStatus, oldFailStage, oldFailReason              string
+		oldRel, oldBucket                                     string
+		oldTaskDir, oldTaskCode, oldSiteCode, oldDirOpSuffix  string
+		oldOp, oldOpSource, oldMetaTaskID, oldMetaOperatorID  string
+	)
 	err = tx.QueryRow(`
-		SELECT uploaded, failure_stage, failure_reason
+		SELECT uploaded, qc_status, failure_stage, failure_reason,
+		       relative_path, source_bucket,
+		       task_dir, task_code, site_code, dir_operator_suffix,
+		       operator_code, operator_source, meta_task_id, meta_operator_id
 		FROM episodes
 		WHERE episode_id = ?
-	`, epID).Scan(&oldUploaded, &oldFailStage, &oldFailReason)
+	`, epID).Scan(
+		&oldUploaded, &oldQCStatus, &oldFailStage, &oldFailReason,
+		&oldRel, &oldBucket,
+		&oldTaskDir, &oldTaskCode, &oldSiteCode, &oldDirOpSuffix,
+		&oldOp, &oldOpSource, &oldMetaTaskID, &oldMetaOperatorID,
+	)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -709,11 +797,55 @@ func (s *Store) UpdateEpisodeLiveUploadState(req LiveUploadStateUpdate) error {
 		}); err != nil {
 			return err
 		}
+		if err := tx.QueryRow(`
+			SELECT qc_status, relative_path, source_bucket,
+			       task_dir, task_code, site_code, dir_operator_suffix,
+			       operator_code, operator_source, meta_task_id, meta_operator_id
+			FROM episodes
+			WHERE episode_id = ?
+		`, epID).Scan(
+			&oldQCStatus, &oldRel, &oldBucket,
+			&oldTaskDir, &oldTaskCode, &oldSiteCode, &oldDirOpSuffix,
+			&oldOp, &oldOpSource, &oldMetaTaskID, &oldMetaOperatorID,
+		); err != nil {
+			return err
+		}
 	}
 
 	// 已完成上传的记录单向锁定，不被滞后的非 completed 事件回退
 	if oldUploaded == 1 && rawStatus != "completed" {
 		return tx.Commit()
+	}
+
+	newRel := strings.TrimSpace(req.RelativePath)
+	if newRel == "" {
+		newRel = oldRel
+	}
+	newBucket := strings.TrimSpace(req.SourceBucket)
+	if newBucket == "" {
+		newBucket = oldBucket
+	}
+	idRes := resolveUpdatedEpisodeIdentity(episodeIdentitySnapshot{
+		TaskDir:           oldTaskDir,
+		TaskCode:          oldTaskCode,
+		SiteCode:          oldSiteCode,
+		DirOperatorSuffix: oldDirOpSuffix,
+		OperatorCode:      oldOp,
+		OperatorSource:    oldOpSource,
+		MetaTaskID:        oldMetaTaskID,
+		MetaOperatorID:    oldMetaOperatorID,
+	}, episodeIdentityUpdate{
+		TaskDir: req.TaskDir,
+	})
+	if exists && (oldRel != newRel || oldOp != idRes.OperatorCode) {
+		if _, err := tx.Exec(`
+			INSERT INTO episode_status_logs (
+				episode_id, old_qc_status, new_qc_status, old_operator_code, new_operator_code,
+				old_relative_path, new_relative_path, changed_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, epID, oldQCStatus, oldQCStatus, oldOp, idRes.OperatorCode, oldRel, newRel, now); err != nil {
+			return err
+		}
 	}
 
 	liveStatus := rawStatus
@@ -767,7 +899,15 @@ func (s *Store) UpdateEpisodeLiveUploadState(req LiveUploadStateUpdate) error {
 	seq := s.nextSyncSeq()
 	if _, err := tx.Exec(`
 		UPDATE episodes
-		SET uploaded = ?,
+		SET relative_path = ?,
+		    source_bucket = ?,
+		    task_dir = ?,
+		    task_code = ?,
+		    site_code = ?,
+		    dir_operator_suffix = ?,
+		    operator_code = ?,
+		    operator_source = ?,
+		    uploaded = ?,
 		    has_upload_receipt = CASE WHEN ? = 1 THEN 1 ELSE has_upload_receipt END,
 		    upload_id = COALESCE(NULLIF(?, ''), upload_id),
 		    upload_prefix = COALESCE(NULLIF(?, ''), upload_prefix),
@@ -785,7 +925,10 @@ func (s *Store) UpdateEpisodeLiveUploadState(req LiveUploadStateUpdate) error {
 		    pg_synced = 0,
 		    last_seen_at = ?
 		WHERE episode_id = ?
-	`, uploaded, uploaded,
+	`, newRel, newBucket,
+		idRes.TaskDir, idRes.TaskCode, idRes.SiteCode, idRes.DirOperatorSuffix,
+		idRes.OperatorCode, idRes.OperatorSource,
+		uploaded, uploaded,
 		strings.TrimSpace(req.UploadID), strings.TrimSpace(req.UploadPrefix), strings.TrimSpace(req.UploadCompletedAt),
 		liveStatus, progress,
 		transferred, liveStatus, transferred,
@@ -1332,6 +1475,121 @@ func (s *Store) insertCoarseEpisodeTx(tx *sql.Tx, p coarseEpisodeInsertParams) e
 		return err
 	}
 	return nil
+}
+
+// episodeIdentitySnapshot 描述已有记录的任务目录与采集员归属快照
+type episodeIdentitySnapshot struct {
+	TaskDir           string // 当前任务目录名
+	TaskCode          string // 当前标准任务编号
+	SiteCode          string // 当前站点编号
+	DirOperatorSuffix string // 当前目录名人员后缀
+	OperatorCode      string // 当前归属采集人员编号
+	OperatorSource    string // 当前采集人员归属来源
+	MetaTaskID        string // 库内记录的 meta.json 任务 ID
+	MetaOperatorID    string // 库内记录的 meta.json 操作员 ID
+}
+
+// episodeIdentityUpdate 描述上传目录刷新、手动质检或上传完成传入的最新任务目录与元数据摘要
+type episodeIdentityUpdate struct {
+	TaskDir        string // 最新任务目录名
+	MetaTaskID     string // 最新 meta.json 任务 ID
+	MetaOperatorID string // 最新 meta.json 操作员 ID
+	QCTaskID       string // 最新 qc_record.json 任务 ID
+}
+
+// resolvedEpisodeIdentity 描述合并后的任务目录、编号与采集员归属结果
+type resolvedEpisodeIdentity struct {
+	TaskDir           string // 合并后的任务目录名
+	TaskCode          string // 合并后的标准任务编号
+	SiteCode          string // 合并后的站点编号
+	DirOperatorSuffix string // 合并后的目录名人员后缀
+	OperatorCode      string // 合并后的采集人员编号
+	OperatorSource    string // 合并后的采集人员归属来源
+}
+
+// isScheduleOperatorSource 判断采集员归属是否来自排班规则（优先级高于目录名后缀与 meta.json）
+func isScheduleOperatorSource(src string) bool {
+	s := strings.TrimSpace(src)
+	return s == "disk_schedule" || s == "db_schedule" || strings.HasPrefix(s, "schedule_")
+}
+
+// resolveUpdatedEpisodeIdentity 在保留排班人员优先的前提下，按最新任务目录名与元数据同步任务编号、站点与采集人员
+func resolveUpdatedEpisodeIdentity(cur episodeIdentitySnapshot, incoming episodeIdentityUpdate) resolvedEpisodeIdentity {
+	res := resolvedEpisodeIdentity{
+		TaskDir:           cur.TaskDir,
+		TaskCode:          cur.TaskCode,
+		SiteCode:          cur.SiteCode,
+		DirOperatorSuffix: cur.DirOperatorSuffix,
+		OperatorCode:      cur.OperatorCode,
+		OperatorSource:    cur.OperatorSource,
+	}
+
+	inMetaTaskID := strings.TrimSpace(incoming.MetaTaskID)
+	inQCTaskID := strings.TrimSpace(incoming.QCTaskID)
+	inMetaOpID := strings.TrimSpace(incoming.MetaOperatorID)
+	rawTaskDir := strings.TrimSpace(incoming.TaskDir)
+
+	if rawTaskDir == "" {
+		if res.TaskCode == "" {
+			if inMetaTaskID != "" {
+				res.TaskCode = inMetaTaskID
+			} else if inQCTaskID != "" {
+				res.TaskCode = inQCTaskID
+			}
+		}
+		if !isScheduleOperatorSource(cur.OperatorSource) && (res.OperatorCode == "" || res.OperatorCode == "未分配") && inMetaOpID != "" {
+			res.OperatorCode = inMetaOpID
+			res.OperatorSource = "meta_json"
+		}
+		return res
+	}
+
+	taskInfo := qcmeta.ParseTaskDir(rawTaskDir)
+	taskDirChanged := rawTaskDir != cur.TaskDir
+	res.TaskDir = rawTaskDir
+
+	if taskInfo.TaskCode != "" {
+		res.TaskCode = taskInfo.TaskCode
+	} else if inMetaTaskID != "" {
+		res.TaskCode = inMetaTaskID
+	} else if inQCTaskID != "" {
+		res.TaskCode = inQCTaskID
+	} else if strings.TrimSpace(cur.MetaTaskID) != "" {
+		res.TaskCode = strings.TrimSpace(cur.MetaTaskID)
+	} else if taskDirChanged {
+		res.TaskCode = ""
+	}
+
+	if taskInfo.SiteCode != "" {
+		res.SiteCode = taskInfo.SiteCode
+	} else if taskDirChanged {
+		res.SiteCode = ""
+	}
+
+	if taskInfo.OperatorSuffix != "" {
+		res.DirOperatorSuffix = taskInfo.OperatorSuffix
+	} else if taskDirChanged {
+		res.DirOperatorSuffix = ""
+	}
+
+	if isScheduleOperatorSource(cur.OperatorSource) {
+		return res
+	}
+
+	if taskInfo.OperatorSuffix != "" {
+		res.OperatorCode = taskInfo.OperatorSuffix
+		res.OperatorSource = "dir_suffix"
+	} else if inMetaOpID != "" {
+		res.OperatorCode = inMetaOpID
+		res.OperatorSource = "meta_json"
+	} else if strings.TrimSpace(cur.MetaOperatorID) != "" {
+		res.OperatorCode = strings.TrimSpace(cur.MetaOperatorID)
+		res.OperatorSource = "meta_json"
+	} else if taskDirChanged {
+		res.OperatorCode = "未分配"
+		res.OperatorSource = "unassigned"
+	}
+	return res
 }
 
 func normalizeQCStatus(raw string) string {

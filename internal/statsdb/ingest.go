@@ -683,8 +683,22 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingID string
-	err = tx.QueryRow(`SELECT episode_id FROM episodes WHERE episode_id = ?`, req.EpisodeID).Scan(&existingID)
+	var (
+		existingID, oldQC, oldRel, oldBucket                 string
+		oldTaskDir, oldTaskCode, oldSiteCode, oldDirOpSuffix string
+		oldOp, oldOpSource, oldMetaTaskID, oldMetaOperatorID string
+	)
+	err = tx.QueryRow(`
+		SELECT episode_id, qc_status, relative_path, source_bucket,
+		       task_dir, task_code, site_code, dir_operator_suffix,
+		       operator_code, operator_source, meta_task_id, meta_operator_id
+		FROM episodes
+		WHERE episode_id = ?
+	`, req.EpisodeID).Scan(
+		&existingID, &oldQC, &oldRel, &oldBucket,
+		&oldTaskDir, &oldTaskCode, &oldSiteCode, &oldDirOpSuffix,
+		&oldOp, &oldOpSource, &oldMetaTaskID, &oldMetaOperatorID,
+	)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -692,14 +706,62 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 
 	seq := s.nextSyncSeq()
 	if exists {
+		parsedMeta := parseUploadedMetaSummary(req.MetaJSONRaw)
+		parsedQC := parseUploadedQCSummary(req.QCRecordRaw)
+		newRel := strings.TrimSpace(req.RelativePath)
+		if newRel == "" {
+			newRel = oldRel
+		}
+		newBucket := strings.TrimSpace(req.SourceBucket)
+		if newBucket == "" {
+			newBucket = oldBucket
+		}
+		idRes := resolveUpdatedEpisodeIdentity(episodeIdentitySnapshot{
+			TaskDir:           oldTaskDir,
+			TaskCode:          oldTaskCode,
+			SiteCode:          oldSiteCode,
+			DirOperatorSuffix: oldDirOpSuffix,
+			OperatorCode:      oldOp,
+			OperatorSource:    oldOpSource,
+			MetaTaskID:        oldMetaTaskID,
+			MetaOperatorID:    oldMetaOperatorID,
+		}, episodeIdentityUpdate{
+			TaskDir:        req.TaskDir,
+			MetaTaskID:     parsedMeta.TaskID,
+			MetaOperatorID: parsedMeta.OperatorID,
+			QCTaskID:       parsedQC.TaskID,
+		})
+		if oldRel != newRel || oldOp != idRes.OperatorCode {
+			if _, err := tx.Exec(`
+				INSERT INTO episode_status_logs (
+					episode_id, old_qc_status, new_qc_status, old_operator_code, new_operator_code,
+					old_relative_path, new_relative_path, changed_at
+				) VALUES (?, ?, 'pass', ?, ?, ?, ?, ?)
+			`, req.EpisodeID, oldQC, oldOp, idRes.OperatorCode, oldRel, newRel, now); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(`
 			UPDATE episodes
-			SET qc_status = 'pass',
+			SET relative_path = ?,
+			    source_bucket = ?,
+			    task_dir = ?,
+			    task_code = ?,
+			    site_code = ?,
+			    dir_operator_suffix = ?,
+			    operator_code = ?,
+			    operator_source = ?,
+			    qc_status = 'pass',
 			    qc_status_source = 'upload_complete',
 			    has_pass_marker = 1,
 			    has_fail_marker = 0,
 			    has_qc_record = CASE WHEN ? <> '' THEN 1 ELSE has_qc_record END,
 			    has_meta_json = CASE WHEN ? <> '' THEN 1 ELSE has_meta_json END,
+			    meta_task_id = COALESCE(NULLIF(?, ''), meta_task_id),
+			    task_name = COALESCE(NULLIF(?, ''), task_name),
+			    environment_id = COALESCE(NULLIF(?, ''), environment_id),
+			    scene_name = COALESCE(NULLIF(?, ''), scene_name),
+			    meta_operator_id = COALESCE(NULLIF(?, ''), meta_operator_id),
 			    has_upload_receipt = 1,
 			    uploaded = 1,
 			    upload_status = ?,
@@ -717,7 +779,11 @@ func (s *Store) UpsertUploadedEpisode(req UploadedEpisodeIngestRequest) error {
 			    pg_synced = 0,
 			    last_seen_at = ?
 			WHERE episode_id = ?
-		`, strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),
+		`, newRel, newBucket,
+			idRes.TaskDir, idRes.TaskCode, idRes.SiteCode, idRes.DirOperatorSuffix,
+			idRes.OperatorCode, idRes.OperatorSource,
+			strings.TrimSpace(req.QCRecordRaw), strings.TrimSpace(req.MetaJSONRaw),
+			parsedMeta.TaskID, parsedMeta.TaskName, parsedMeta.EnvironmentID, parsedMeta.SceneName, parsedMeta.OperatorID,
 			req.UploadStatus, req.UploadID, req.UploadPrefix, req.UploadCompletedAt, now, seq, now, req.EpisodeID); err != nil {
 			return err
 		}

@@ -532,3 +532,168 @@ func TestPerEpisodePGSyncFlagRaceProtectionAndFilter(t *testing.T) {
 		t.Fatalf("不存在的 ID 不应出现在批量查询结果中: %+v", states)
 	}
 }
+
+func TestTaskDirRenameUpdatesTaskCodeAndOperator(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "rename_sync.db"))
+	if err != nil {
+		t.Fatalf("Open 失败: %v", err)
+	}
+	defer store.Close()
+
+	// 1. 首次通过上传目录挂载写入旧目录名（PRT-100 / op01）
+	const ep1 = "20261228_103508_567_rename_dir_suffix"
+	if err := store.SyncUploadLibraryBatch([]UploadLibrarySyncItem{
+		{
+			EpisodeID:        ep1,
+			RelativePath:     "rosbagdata/data_original/PRT-100_site_001_op01/" + ep1,
+			SourceBucket:     "data_original",
+			TaskDir:          "PRT-100_site_001_op01",
+			GlobalDurationNS: 30_000_000_000,
+			QCStatus:         "pending",
+		},
+	}); err != nil {
+		t.Fatalf("初始 SyncUploadLibraryBatch 失败: %v", err)
+	}
+	d1, err := store.GetEpisodeDetail(ep1)
+	if err != nil || d1.TaskCode != "PRT-100" || d1.OperatorCode != "op01" || d1.OperatorSource != "dir_suffix" {
+		t.Fatalf("初始写入任务号/人员异常: err=%v detail=%+v", err, d1)
+	}
+	bundlesBefore, _ := store.LoadUnsyncedEpisodes(0, 10)
+	if len(bundlesBefore) != 1 {
+		t.Fatalf("期望 1 条待同步记录，实际 %d", len(bundlesBefore))
+	}
+	if err := store.MarkEpisodesPGSynced([]EpisodeSyncAck{{EpisodeID: ep1, SyncSeq: bundlesBefore[0].SyncSeq}}); err != nil {
+		t.Fatalf("MarkEpisodesPGSynced 失败: %v", err)
+	}
+
+	// 2. 改名任务目录为 PRT-307_site_114_op17 后刷新目录 -> 必须更新任务号、站点、操作人员并重置 pg_synced=0 推进 sync_seq
+	if err := store.SyncUploadLibraryBatch([]UploadLibrarySyncItem{
+		{
+			EpisodeID:        ep1,
+			RelativePath:     "rosbagdata/data_original/PRT-307_site_114_op17/" + ep1,
+			SourceBucket:     "data_original",
+			TaskDir:          "PRT-307_site_114_op17",
+			GlobalDurationNS: 30_000_000_000,
+			QCStatus:         "pending",
+		},
+	}); err != nil {
+		t.Fatalf("改名后 SyncUploadLibraryBatch 失败: %v", err)
+	}
+	d1, err = store.GetEpisodeDetail(ep1)
+	if err != nil {
+		t.Fatalf("查询改名后详情失败: %v", err)
+	}
+	if d1.TaskDir != "PRT-307_site_114_op17" || d1.TaskCode != "PRT-307" || d1.SiteCode != "site_114" || d1.DirOperatorSuffix != "op17" {
+		t.Fatalf("改名后任务目录/编号/站点/后缀未更新: %+v", d1)
+	}
+	if d1.OperatorCode != "op17" || d1.OperatorSource != "dir_suffix" || d1.PGSynced {
+		t.Fatalf("改名后操作人员或云端待同步标记异常: %+v", d1)
+	}
+	var oldLogOp, newLogOp string
+	if err := store.db.QueryRow(`SELECT old_operator_code, new_operator_code FROM episode_status_logs WHERE episode_id = ? ORDER BY id DESC LIMIT 1`, ep1).Scan(&oldLogOp, &newLogOp); err != nil {
+		t.Fatalf("查询人员变更审计日志失败: %v", err)
+	}
+	if oldLogOp != "op01" || newLogOp != "op17" {
+		t.Fatalf("人员变更审计日志异常: old=%q new=%q", oldLogOp, newLogOp)
+	}
+
+	// 3. 模拟历史遗留场景：relative_path 已是新路径，但 task_dir/task_code/operator_code 仍停留在旧值，再次刷新应自动修正
+	if _, err := store.db.Exec(`
+		UPDATE episodes
+		SET task_dir = 'PRT-100_site_001_op01', task_code = 'PRT-100', site_code = 'site_001',
+		    dir_operator_suffix = 'op01', operator_code = 'op01', pg_synced = 1
+		WHERE episode_id = ?
+	`, ep1); err != nil {
+		t.Fatalf("构造历史遗留状态失败: %v", err)
+	}
+	if err := store.SyncUploadLibraryBatch([]UploadLibrarySyncItem{
+		{
+			EpisodeID:        ep1,
+			RelativePath:     "rosbagdata/data_original/PRT-307_site_114_op17/" + ep1,
+			SourceBucket:     "data_original",
+			TaskDir:          "PRT-307_site_114_op17",
+			GlobalDurationNS: 30_000_000_000,
+			QCStatus:         "pending",
+		},
+	}); err != nil {
+		t.Fatalf("同路径补刷 SyncUploadLibraryBatch 失败: %v", err)
+	}
+	d1, _ = store.GetEpisodeDetail(ep1)
+	if d1.TaskCode != "PRT-307" || d1.OperatorCode != "op17" || d1.PGSynced {
+		t.Fatalf("历史遗留记录同路径补刷未能自动修正: %+v", d1)
+	}
+
+	// 4. 手动质检与实际上传完成路径同样应同步最新目录名下的任务编号与非排班人员
+	if err := store.SyncManualReviewState(ManualReviewSyncRequest{
+		EpisodeID:    ep1,
+		RelativePath: "rosbagdata/data_original/PRT-408_site_115_op18/" + ep1,
+		SourceBucket: "data_original",
+		TaskDir:      "PRT-408_site_115_op18",
+		QCStatus:     qcmeta.QCStatusPass,
+	}); err != nil {
+		t.Fatalf("SyncManualReviewState(改名) 失败: %v", err)
+	}
+	d1, _ = store.GetEpisodeDetail(ep1)
+	if d1.TaskDir != "PRT-408_site_115_op18" || d1.TaskCode != "PRT-408" || d1.OperatorCode != "op18" {
+		t.Fatalf("SyncManualReviewState 未同步任务编号与操作人员: %+v", d1)
+	}
+	if err := store.UpsertUploadedEpisode(UploadedEpisodeIngestRequest{
+		EpisodeID:      ep1,
+		RelativePath:   "rosbagdata/data_original/PRT-509_site_116_op19/" + ep1,
+		SourceBucket:   "data_original",
+		TaskDir:        "PRT-509_site_116_op19",
+		UploadStatus:   "complete",
+		UploadID:       "up-rename-1",
+		UploadPrefix:   "sup/PRT-509/" + ep1 + "/",
+		UploadFinalFile: ep1 + ".FIN.mcap",
+	}); err != nil {
+		t.Fatalf("UpsertUploadedEpisode(改名) 失败: %v", err)
+	}
+	d1, _ = store.GetEpisodeDetail(ep1)
+	if d1.TaskDir != "PRT-509_site_116_op19" || d1.TaskCode != "PRT-509" || d1.OperatorCode != "op19" || !d1.Uploaded {
+		t.Fatalf("UpsertUploadedEpisode 未同步任务编号与操作人员: %+v", d1)
+	}
+
+	// 5. 排班优先防退化：已通过排班规则（disk_schedule）归属的记录，改名后更新任务编号但保留排班人员
+	const epSched = "20261228_110000_000_rename_schedule"
+	if _, err := store.SaveScanBatch(SaveBatchRequest{
+		ScanRelativePath: "rosbagdata",
+		Episodes: []EpisodeIngestRecord{
+			{
+				EpisodeID:         epSched,
+				RelativePath:      "rosbagdata/data_original/PRT-100_site_001_op01/" + epSched,
+				SourceBucket:      "data_original",
+				TaskDir:           "PRT-100_site_001_op01",
+				TaskCode:          "PRT-100",
+				SiteCode:          "site_001",
+				DirOperatorSuffix: "op01",
+				OperatorCode:      "sched_op88",
+				OperatorSource:    "disk_schedule",
+				ScanStatus:        "ok",
+				PrimaryTopic:      "/cam/left",
+				PrimaryDurationNS: 40_000_000_000,
+				QC:                qcmeta.EpisodeQCInfo{QCStatus: qcmeta.QCStatusPending},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveScanBatch(排班记录) 失败: %v", err)
+	}
+	if err := store.SyncUploadLibraryBatch([]UploadLibrarySyncItem{
+		{
+			EpisodeID:    epSched,
+			RelativePath: "rosbagdata/data_original/PRT-307_site_114_op17/" + epSched,
+			SourceBucket: "data_original",
+			TaskDir:      "PRT-307_site_114_op17",
+			QCStatus:     "pending",
+		},
+	}); err != nil {
+		t.Fatalf("排班记录 SyncUploadLibraryBatch 失败: %v", err)
+	}
+	dSched, _ := store.GetEpisodeDetail(epSched)
+	if dSched.TaskDir != "PRT-307_site_114_op17" || dSched.TaskCode != "PRT-307" || dSched.SiteCode != "site_114" || dSched.DirOperatorSuffix != "op17" {
+		t.Fatalf("排班记录改名后任务编号与目录后缀应更新: %+v", dSched)
+	}
+	if dSched.OperatorCode != "sched_op88" || dSched.OperatorSource != "disk_schedule" {
+		t.Fatalf("排班记录人员归属不得被目录后缀覆盖: %+v", dSched)
+	}
+}
