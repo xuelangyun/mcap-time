@@ -234,6 +234,10 @@
   color: var(--text);
 }
 
+.upload-roots-bar[hidden] {
+  display: none;
+}
+
 .upload-roots-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1140,6 +1144,10 @@
 }
 
 /* 任务目录命名规范告警条与质检影响说明弹窗 */
+.upload-naming-issues[hidden] {
+  display: none;
+}
+
 .upload-naming-issues {
   display: flex;
   flex-direction: column;

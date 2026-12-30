@@ -1,5 +1,9 @@
 /* 批量手动质检工作台 */
 
+.qc-btn-badge[hidden] {
+  display: none;
+}
+
 .qc-btn-badge {
   display: inline-flex;
   align-items: center;
@@ -822,6 +826,10 @@ dialog.qc-dialog::backdrop {
   flex: 0 0 auto;
   padding: 0.16rem 0.42rem;
   font-size: 0.72rem;
+}
+
+.qc-task-search-results[hidden] {
+  display: none;
 }
 
 .qc-task-search-results {

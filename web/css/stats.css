@@ -152,6 +152,10 @@
   background: var(--primary-soft);
 }
 
+.pagination-bar[hidden] {
+  display: none;
+}
+
 .pagination-bar {
   display: flex;
   align-items: center;
@@ -245,6 +249,10 @@
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
+}
+
+.stats-cloud-live-strip[hidden] {
+  display: none;
 }
 
 .stats-cloud-live-strip {

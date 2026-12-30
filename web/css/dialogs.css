@@ -191,6 +191,10 @@ dialog[open] .dialog-shell {
   color: var(--primary);
 }
 
+.dir-eject-btn[hidden] {
+  display: none;
+}
+
 .dir-eject-btn {
   flex: 0 0 auto;
   display: inline-flex;
