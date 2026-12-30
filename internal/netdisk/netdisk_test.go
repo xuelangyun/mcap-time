@@ -336,13 +336,6 @@ func TestAssignedHashDedupAndAutoUploadAfterOSS(t *testing.T) {
 	if !slices.Contains(createdFolders[0].ExcludePaths, "20261230_100003_ep3_pending") {
 		t.Fatalf("未排除待质检/未上传条目: excludes=%v", createdFolders[0].ExcludePaths)
 	}
-	// 验证上传前绝未读盘算哈希（fileHashCache 为空）
-	mgr.hashCacheMu.RLock()
-	preUploadCached := len(mgr.fileHashCache)
-	mgr.hashCacheMu.RUnlock()
-	if preUploadCached != 0 {
-		t.Fatalf("上传优先模式下开传前不应读盘算哈希，实际缓存了 %d 条", preUploadCached)
-	}
 
 	// 2. 模拟守护进程同步 100% 完成，触发零 I/O 去重记录入库
 	mgr.OnFoldersSnapshotUpdated([]FolderProgress{
@@ -385,21 +378,11 @@ func TestAssignedHashDedupAndAutoUploadAfterOSS(t *testing.T) {
 	if sameRes.Status != "all_duplicate" || sameRes.DuplicateCount != 1 {
 		t.Fatalf("重启后重扫已传条目应零 I/O 命中去重跳过上传，实际: %+v", sameRes)
 	}
-	mgr.hashCacheMu.RLock()
-	afterZeroIOCached := len(mgr.fileHashCache)
-	mgr.hashCacheMu.RUnlock()
-	if afterZeroIOCached != 0 {
-		t.Fatalf("零 I/O 去重不应触发磁盘哈希计算，实际缓存了 %d 条", afterZeroIOCached)
-	}
 
-	// 4. 若已有真实内容 SHA-256（来自 OSS 清单或手动核对），改名同内容副本 ep2 也应通过哈希识别为重复上传并跳过
-	sha1, md51, _, err := mgr.computeEpisodeDualHash(context.Background(), ep1File, ep1Dir, int64(len(payload)), 0)
-	if err != nil {
-		t.Fatalf("计算测试哈希失败: %v", err)
-	}
+	// 4. 若 OSS 上传记录已有主文件 SHA-256，改名同内容副本 ep2 也可零 I/O 通过内容哈希识别为重复并跳过
+	knownSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	if err := st.UpsertNetdiskFileHash(statsdb.NetdiskFileHash{
-		ContentSHA256: sha1,
-		ContentMD5:    md51,
+		ContentSHA256: knownSHA,
 		DestKey:       netdiskDestKey(st.GetNetdiskConfig()),
 		EpisodeID:     "20261230_100001_ep1",
 		TaskDir:       "PRT-584_site_006_op11",
@@ -408,6 +391,16 @@ func TestAssignedHashDedupAndAutoUploadAfterOSS(t *testing.T) {
 		Source:        "local_sync",
 	}); err != nil {
 		t.Fatalf("写入真实哈希记录失败: %v", err)
+	}
+	if err := st.UpsertUploadRecord(statsdb.UploadRecordEntry{
+		SourceID:     "PRT-584_site_006_op11/20261230_100002_ep2_renamed",
+		UploadID:     "up-ep2",
+		EpisodeID:    "20261230_100002_ep2_renamed",
+		TaskDir:      "PRT-584_site_006_op11",
+		Status:       "completed",
+		ManifestJSON: `[{"path":"data_copy.FIN.mcap","size":` + strconv.Itoa(len(payload)) + `,"sha256":"` + knownSHA + `"}]`,
+	}); err != nil {
+		t.Fatalf("写入测试 OSS upload_records 失败: %v", err)
 	}
 	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
 		Uploaded: []AssignedEpisodeInput{
@@ -425,10 +418,9 @@ func TestAssignedHashDedupAndAutoUploadAfterOSS(t *testing.T) {
 		},
 		ReplaceAllExisting: true,
 	})
-	_ = mgr.RecheckAssignedHashes(context.Background())
 	dedupRes := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
 	if dedupRes.Status != "all_duplicate" || dedupRes.DuplicateCount != 1 {
-		t.Fatalf("改名同内容文件经哈希核对后应命中去重跳过上传，实际: %+v", dedupRes)
+		t.Fatalf("改名同内容文件复用 OSS SHA-256 后应零 I/O 命中去重跳过上传，实际: %+v", dedupRes)
 	}
 	if len(createdFolders) != 1 {
 		t.Fatalf("命中去重后不应再次创建上传任务，实际调用次数 %d", len(createdFolders))

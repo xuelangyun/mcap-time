@@ -106,14 +106,69 @@ MCAP Time 已启动: http://127.0.0.1:53182
 2. **选目录核对与手动触发上传**：选择采集根目录（或 `data_original`）后仅扫描两级结构、校验唯一 `FIN.mcap` 与 `.qc_upload.json` 指纹并在后台只读核对云端状态，**不会自动开始上传**；核对无误后点击「开始上传全部合格数据」或单行「上传」触发传输。
 3. **高效传输、SQLite 全量留存与统计联动**：传输前计算全量 SHA-256 清单与 `HeadObject` 秒跳检验；`< 16 MiB` 直传，`>= 16 MiB` 按 4~64 MiB 自适应分片并发（1~12 路）并支持 `.ucp` 断点续传（磁盘仅留 `checkpoints/`，设置、账号、STS 凭据、每次上传的全量 `meta`/`qc_record`/`manifest`/`receipt` JSON 与两阶段恢复审计均存入 SQLite）；遇 `RESUME_METADATA_MISMATCH` 或云端记录缺失时自动先备份原文件再修复；完成后原子写入 `.qc_upload.json` 并直接将本次实际上传完成条目计入人员时长统计。详见 [独立数据上传引擎](docs/upload.md) 与 [SQLite v3 数据库](docs/database.md)。
 
+## 网盘上传 SDK（`file-sync`）放置说明
+
+`mcap-time` 发行包与自我更新**仅包含主程序本身，不包含网盘 SDK（`file-sync`）**；未放置 SDK 时扫描、统计与 OSS 上传均不受影响。如需启用「网盘上传」自动托管，请将对应平台的 `file-sync` 可执行文件放入以下任一位置（程序启动时按优先级自动探测，基准目录为**程序所在目录**及当前工作目录）：
+
+### Windows（amd64）
+
+最简单的方式是直接放在 `mcap-time.exe` 同目录，或保留 `file-sync-bundle` 目录结构：
+
+```text
+<mcap-time.exe 所在目录>/
+├── mcap-time.exe
+└── file-sync-windows-amd64.exe        # 推荐：与主程序同目录
+```
+
+按探测优先级依次支持：
+1. `windows/file-sync-windows-amd64.exe`
+2. `file-sync-windows-amd64.exe`
+3. `file-sync-bundle/windows/file-sync-windows-amd64.exe`
+4. `mcap-time-upload/file-sync-bundle/windows/file-sync-windows-amd64.exe`
+5. `../file-sync-bundle/windows/file-sync-windows-amd64.exe`
+
+### Linux（amd64 / arm64）
+
+放置后需赋予可执行权限（`chmod +x`）：
+
+```text
+<mcap-time 所在目录>/
+├── mcap-time
+└── file-sync-linux-amd64              # 推荐：与主程序同目录（ARM64 为 file-sync-linux-arm64）
+```
+
+```bash
+chmod +x file-sync-linux-amd64
+```
+
+按探测优先级依次支持（ARM64 对应 `file-sync-linux-arm64`）：
+1. `linux/file-sync-linux-amd64`
+2. `file-sync-linux-amd64`
+3. `file-sync-bundle/linux/file-sync-linux-amd64`
+4. `mcap-time-upload/file-sync-bundle/linux/file-sync-linux-amd64`
+5. `../file-sync-bundle/linux/file-sync-linux-amd64`
+
+### 自定义路径或连接外部守护进程
+
+- **指定绝对路径**：启动时传入 `-netdisk-daemon-bin`，优先级高于自动探测，例如：
+  ```bash
+  ./mcap-time -netdisk-daemon-bin "/opt/file-sync/file-sync-linux-amd64"
+  ```
+- **复用已运行的外部守护进程**：若本机已有手动启动的 `file-sync`（Windows 默认端口 `23998`，Linux 默认 `63998`），`mcap-time` 会直接连接复用，无需重复放置。
+
+详见 [网盘上传模块](docs/netdisk-upload.md)。
+
 ## 命令行参数
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `-addr` | `127.0.0.1:0` | HTTP 监听地址。端口 `0` 表示由操作系统分配空闲端口。 |
 | `-root` | 空 | 启动后自动加载的默认目录。 |
-| `-workers` | `1` | MCAP 扫描并发协程数；默认顺序扫描。 |
+| `-workers` | CPU 核心数（4~8） | MCAP 扫描并发协程数；设为 `1` 可切回顺序扫描。 |
 | `-db` | 程序同目录 `mcap-time.db` | SQLite 统计数据库文件路径（`go run` 运行时落在当前目录）。 |
+| `-pg-dsn` | 内置 PG 配置 | PostgreSQL 云端集中库连接串；设为 `off` 或 `disabled` 可关闭云端同步。 |
+| `-netdisk-daemon-bin` | 空（自动探测） | 指定网盘 `file-sync` 守护进程二进制路径。 |
+| `-update-proxy` | 空（内置镜像列表） | GitHub 自我更新优先使用的加速地址前缀。 |
 
 示例：
 

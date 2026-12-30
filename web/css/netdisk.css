@@ -276,19 +276,6 @@
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-.nd-speed-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.22rem 0.6rem;
-  border-radius: 8px;
-  background: var(--primary-soft);
-  border: 1px solid #c9dbff;
-  color: var(--primary);
-  font-size: 0.78rem;
-  font-weight: 700;
-}
-
 .nd-settings-trigger {
   display: inline-flex;
   align-items: center;

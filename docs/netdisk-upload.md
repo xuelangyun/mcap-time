@@ -13,9 +13,8 @@
         │      → 自动分配到「网盘上传」队列，并登记同任务目录下未上传条目为 ExcludePaths
         │
         ├─▶ 2. 零磁盘 I/O 快速缓存去重（绝不阻塞上传，不重复读盘算哈希）
-        │      → 优先零 I/O 复用 upload_records.manifest_json 中已算好的 SHA-256 与内存缓存
-        │      → 校验本地 SQLite netdisk_file_hashes（已知重复项直接跳过，未知项立即放行上传）
-        │      → 若需强制全盘校验/核对云端 NeedHash=1 MD5，可按需手动点击「手动哈希核对」
+        │      → 优先零 I/O 复用 upload_records.manifest_json 中已算好的 SHA-256
+        │      → 校验本地 SQLite netdisk_file_hashes（已知重复项直接跳过，未知项立即放行由 file-sync 原生秒传）
         │
         └─▶ 3. 当前批次 OSS 上传队列全部结束（active == 0 && finalizing == 0 && queue == 0）
                → 若网盘未启动/未登录且开启自动托管，自动拉起 file-sync 并登录已保存活跃账号
@@ -68,9 +67,8 @@ HTTP 路由层（internal/server/netdisk_api.go）
    - 「网盘上传」主视图不保留本地源目录浏览、云端目的目录多选及手动创建任务表单；主视图仅聚焦「自动队列与监控」与「历史记录」。
    - 所有网盘账号、默认上传目标路径（含弹框内嵌多空间云端目录选择器）、哈希去重开关、上传线路与守护进程控制统一收口在 `<dialog id="netdiskSettingsDialog">`（3 段微型导航，无独立设置 Tab）。
 
-2. **上传优先 + 零重复哈希去重**
-   - **绝不在扫描或开传前阻塞读盘算哈希**：`SyncAssignedEpisodes` 与 `StartAutoUploadAssigned` 仅执行零 I/O 缓存检查（内存 `fileHashCache` + OSS `upload_records` 已有 SHA-256 + 本地 `netdisk_file_hashes`），立即将待传目录交给 `file-sync` 守护进程上传，避免与 `file-sync` 自身 MD5 秒传流程重复读盘争抢 I/O。
-   - **内存强缓存防重算**：按 `(filePath, fileSize, mtimeMs)` 缓存单文件哈希，手动点击「手动哈希核对」时同一未变更文件绝不重复计算。
+2. **上传优先 + 零 I/O 去重**
+   - **绝不读盘算哈希阻塞上传**：`SyncAssignedEpisodes` 与 `StartAutoUploadAssigned` 仅执行零 I/O 缓存检查（OSS `upload_records` 已有 SHA-256 + 本地 `netdisk_file_hashes`），立即将待传目录交给 `file-sync` 守护进程上传，由 `file-sync` 原生 MD5 秒传兜底，避免重复读盘争抢 I/O。
    - **同任务目录精确排除**：未上传 OSS 的条目（待质检/不合格/失败）与已命中去重的重复条目均会被自动加入该任务目录的 `ExcludePaths`；已存在同步规则的目录通过 `AddExcludePaths` / `DelExcludePaths` 增量更新排除项后调用 `StartFolder` 补传。
 
 3. **1G 内网 + 2G 公网自动带宽分流（PostgreSQL 分布式槽位）**
@@ -83,15 +81,31 @@ HTTP 路由层（internal/server/netdisk_api.go）
 
 ---
 
-## 4. 核心 HTTP 与 SSE 接口
+## 4. 网盘 SDK（`file-sync`）放置方式
+
+发行版压缩包与客户端自更新**不包含 `file-sync` 二进制**。需手动将对应平台的 `file-sync` 放置到程序可探测的目录中（`DetectBinary()` 会依次检查 **`mcap-time` 可执行文件所在目录** 和 **当前工作目录**）：
+
+| 平台 | 推荐最简放置路径 | 完整自动探测顺序（从高到低） |
+| :--- | :--- | :--- |
+| **Windows (amd64)** | 与 `mcap-time.exe` 同目录放置 `file-sync-windows-amd64.exe` | 1. `windows/file-sync-windows-amd64.exe`<br>2. `file-sync-windows-amd64.exe`<br>3. `file-sync-bundle/windows/file-sync-windows-amd64.exe`<br>4. `mcap-time-upload/file-sync-bundle/windows/file-sync-windows-amd64.exe`<br>5. `mcap-time-upload/file-sync-web/dist/file-sync-web-win-amd64/windows/file-sync-windows-amd64.exe`<br>6. `../file-sync-bundle/windows/file-sync-windows-amd64.exe` |
+| **Linux (amd64)** | 与 `mcap-time` 同目录放置 `file-sync-linux-amd64`（需 `chmod +x`） | 1. `linux/file-sync-linux-amd64`<br>2. `file-sync-linux-amd64`<br>3. `file-sync-bundle/linux/file-sync-linux-amd64`<br>4. `mcap-time-upload/file-sync-bundle/linux/file-sync-linux-amd64`<br>5. `../file-sync-bundle/linux/file-sync-linux-amd64` |
+| **Linux (arm64)** | 与 `mcap-time` 同目录放置 `file-sync-linux-arm64`（需 `chmod +x`） | 同上，文件名替换为 `file-sync-linux-arm64` |
+
+- **命令行显式指定**：启动时传入 `-netdisk-daemon-bin <二进制路径>`（优先级高于自动探测）。
+- **外部已运行进程**：若本机已有手动启动的 `file-sync` 监听在配置端口（Windows 默认 `23998`，Linux 默认 `63998`），程序直接连接复用，无需再次放置。
+- **升级替换 SDK**：先在界面点击「安全退出」（或「网盘设置 → 安全退出 SDK」），替换本地 `file-sync` 文件后再启动 `mcap-time` 即可无缝续传。
+
+---
+
+## 5. 核心 HTTP 与 SSE 接口
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
 | `GET /api/netdisk/config` | 获取网盘全局配置（含自动接力、默认路径、哈希去重、Hosts 映射） |
 | `POST /api/netdisk/config/daemon` | 保存守护进程、线路、自动接力与哈希去重配置 |
 | `POST /api/netdisk/config/auto-upload` | 快捷切换「传完自动传网盘」开关与自动接力参数 |
-| `POST /api/netdisk/assigned/start` | 对当前自动分配队列执行哈希去重并立即上传至设定路径 |
-| `POST /api/netdisk/assigned/recheck` | 对当前自动分配队列全量重算 SHA-256/MD5 并核对本地 + 云端重复项 |
+| `POST /api/netdisk/assigned/start` | 对当前自动分配队列执行零 I/O 缓存去重并立即上传至设定路径 |
+| `POST /api/netdisk/assigned/{pause\|resume}` | 一键暂停或恢复网盘同步目录上传 |
 | `GET /api/netdisk/snapshot`、`GET /api/netdisk/events` | 实时快照与 SSE 推送（含 `assignedSummary`、`assignedItems` 与目录进度） |
 | `GET /api/upload/events` (`event: netdisk_handoff`) | OSS 整批完成后推送网盘自动接力结果，驱动前端自动切页或兜底提示 |
 | `GET/POST/DELETE /api/netdisk/accounts`、`POST /api/netdisk/accounts/activate` | 多账号加密保存、删除与一键切号 |
@@ -104,7 +118,7 @@ HTTP 路由层（internal/server/netdisk_api.go）
 
 ---
 
-## 5. 后续可改进方向（Roadmap）
+## 6. 后续可改进方向（Roadmap）
 
 - [ ] **目录异常详情弹框**：在同步目录卡片出现 `FailTaskCount > 0` 时，直接点击查看 `/api/netdisk/folders/exceptions` 返回的文件级错误明细。
 - [ ] **哈希库管理视图**：在设置弹框高级区支持按任务或时间检索/清理 `netdisk_file_hashes`（例如云端人工删除某文件后允许强制重新上传）。

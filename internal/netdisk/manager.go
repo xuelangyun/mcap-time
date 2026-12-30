@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mcap-time/internal/statsdb"
@@ -160,10 +159,6 @@ type Manager struct {
 	assignedMu       sync.RWMutex
 	assigned         map[string]*AssignedEpisodeItem // 自动分配到网盘的已上传数据（key: task/uuid）
 	unuploadedByTask map[string][]string             // 各任务目录下尚未上传 OSS 的排除子目录名
-	hashScanning     atomic.Bool
-	hashGate         chan struct{}
-	hashCacheMu      sync.RWMutex
-	fileHashCache    map[string]cachedFileHash // 内存文件哈希缓存（key: path|size|mtimeMs），防止同一文件重复计算哈希
 
 	leaseMu          sync.RWMutex
 	leaseCoord       IntranetLeaseCoordinator // 可选 PostgreSQL 内网独占互斥锁协调器
@@ -218,8 +213,6 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		uploadProxy:      uploadProxy,
 		assigned:         make(map[string]*AssignedEpisodeItem),
 		unuploadedByTask: make(map[string][]string),
-		hashGate:         make(chan struct{}, 1),
-		fileHashCache:    make(map[string]cachedFileHash),
 	}
 
 	m.hub = NewHub(daemonCli, daemonMgr, m.hubMetaSnapshot)

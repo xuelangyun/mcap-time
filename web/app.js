@@ -875,13 +875,6 @@ async function ensureNetdiskController() {
           getScanPaths: () => state.paths.slice(),
           onConfigSynced: (cfg) => {
             uploadController?.syncNetdiskAutoUploadUI?.(cfg);
-          },
-          onRequestShutdown: () => {
-            if (el.exitBtn && !el.exitBtn.hidden) {
-              el.exitBtn.click();
-            } else {
-              void requestSafeShutdown();
-            }
           }
         });
         await netdiskController.init();

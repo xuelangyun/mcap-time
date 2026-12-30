@@ -561,12 +561,10 @@
               <button type="button" class="nd-segment-btn" data-nd-route="public">公网 2G</button>
               <button type="button" class="nd-segment-btn" data-nd-route="hosts">内网 1G</button>
             </div>
-            <span class="nd-speed-chip mono tabular" title="当前网盘实时总上传速率">↑ <span id="ndTopUpSpeed">0 B/s</span></span>
             <button type="button" id="ndOpenSettingsBtn" class="btn btn-primary btn-sm nd-settings-trigger">
               <span id="ndSettingsDot" class="nd-settings-dot" aria-hidden="true"></span>
               <span>网盘设置</span>
             </button>
-            <button type="button" id="ndSafeExitSdkBtn" class="btn btn-ghost btn-sm" title="安全退出 file-sync 守护进程与本机服务并关闭当前页面">安全退出</button>
           </div>
         </div>
 
@@ -575,12 +573,11 @@
 
         <div class="nd-subview-bar">
           <div class="nd-segment" role="tablist" aria-label="网盘工作视图">
-            <button type="button" class="nd-segment-btn is-active" role="tab" aria-selected="true" data-nd-subview-btn="progress">自动队列与监控 <span id="ndSubProgressBadge" class="tab-count-badge tabular" hidden>0</span></button>
+            <button type="button" class="nd-segment-btn is-active" role="tab" aria-selected="true" data-nd-subview-btn="progress">自动队列与监控</button>
             <button type="button" class="nd-segment-btn" role="tab" aria-selected="false" data-nd-subview-btn="records">历史记录</button>
           </div>
           <div class="nd-auto-summary-actions">
             <button type="button" id="ndAutoDestQuickBtn" class="btn btn-ghost btn-sm mono" title="点击打开网盘设置配置目标上传路径">目标路径：尚未设置</button>
-            <button type="button" id="ndRecheckHashBtn" class="btn btn-secondary btn-sm" title="按需手动计算未缓存文件的 SHA-256 / MD5 并核对本地与云端重复项（上传时默认不阻塞算哈希）">手动哈希核对</button>
             <button type="button" id="ndPauseResumeBtn" class="btn btn-secondary btn-sm" hidden title="暂停或恢复当前网盘上传">暂停上传</button>
             <button type="button" id="ndStartAssignedBtn" class="btn btn-primary btn-sm" title="零等待直接交给 file-sync 开始上传（优先复用已有哈希缓存去重，由 SDK 自动秒传）">立即上传待传项</button>
           </div>
@@ -596,7 +593,7 @@
               <progress id="ndTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="网盘传输总进度"></progress>
               <div class="upload-progress-sub">
                 <span id="ndQueueDetail">活跃目录 0 / 0 · 待传文件 0</span>
-                <span class="mono" id="ndRouteDetail">线路: 公网 DNS · 零阻塞上传优先</span>
+                <span class="mono" id="ndRouteDetail">线路: 自动分流待命</span>
               </div>
             </div>
           </div>

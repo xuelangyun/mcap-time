@@ -51,8 +51,7 @@ export function createNetdiskController({
   state,
   el,
   formatBytes,
-  onConfigSynced,
-  onRequestShutdown
+  onConfigSynced
 }) {
   let evtSource = null;
   let latestSnapshot = null;
@@ -189,7 +188,6 @@ export function createNetdiskController({
 
     const cfgMode = snap.uploadRouteMode || config?.uploadRouteMode || "auto";
     renderRouteSwitch(cfgMode, snap.intranetLease);
-    el.ndTopUpSpeed.textContent = `${formatBytes(snap.summary?.totalUploadSpeed || 0)}/s`;
 
     const assignedSum = snap.assignedSummary || {};
     const activeCount = (snap.summary?.transferringCount || 0) + (assignedSum.pending || 0) + (assignedSum.uploading || 0);
@@ -197,10 +195,6 @@ export function createNetdiskController({
     if (el.netdiskActiveBadge) {
       el.netdiskActiveBadge.textContent = String(activeCount);
       el.netdiskActiveBadge.hidden = activeCount <= 0;
-    }
-    if (el.ndSubProgressBadge) {
-      el.ndSubProgressBadge.textContent = String(activeCount);
-      el.ndSubProgressBadge.hidden = activeCount <= 0;
     }
 
     renderStatusRow(snap);
@@ -232,7 +226,7 @@ export function createNetdiskController({
     let labelText = "等待任务";
     if (isTransferring) {
       boxState = "is-active";
-      labelText = etaSec > 0 ? `正在上传网盘 · 剩余 ${formatDurationSec(etaSec)}` : "正在上传网盘";
+      labelText = "正在上传网盘";
     } else if (isPaused) {
       boxState = "is-paused";
       labelText = "已暂停（保留续传断点）";
@@ -280,8 +274,7 @@ export function createNetdiskController({
           routeText = "自动分流待命（1G 内网空闲 · 其余走 2G 公网）";
         }
       }
-      const destText = snap.autoDestLabel || "未设目标路径";
-      el.ndRouteDetail.textContent = `线路: ${routeText} · ${destText}`;
+      el.ndRouteDetail.textContent = `线路: ${routeText}`;
       el.ndRouteDetail.title = lease.message || el.ndRouteDetail.textContent;
     }
 
@@ -525,39 +518,6 @@ export function createNetdiskController({
         showNotice(res.message || "上传线路已切换");
       } catch (err) {
         showError(err.message || "切换上传线路失败");
-      }
-    });
-
-    el.ndSafeExitSdkBtn?.addEventListener("click", () => {
-      if (typeof onRequestShutdown === "function") {
-        onRequestShutdown();
-        return;
-      }
-      if (!window.confirm("确认安全退出网盘守护进程并关闭本机服务与当前页面？")) return;
-      void fetch("/api/shutdown", { method: "POST", cache: "no-store" })
-        .then(() => {
-          try {
-            window.opener = null;
-            window.open("", "_self");
-            window.close();
-          } catch (_) {}
-        })
-        .catch((err) => showError(err.message || "安全退出失败"));
-    });
-
-    // 重新计算并核对本地 + 云端哈希去重
-    el.ndRecheckHashBtn?.addEventListener("click", async () => {
-      el.ndRecheckHashBtn.disabled = true;
-      showError("");
-      showNotice("正在计算 SHA-256 / MD5 哈希并核对网盘重复项…");
-      try {
-        const res = await apiJSON("/api/netdisk/assigned/recheck", { method: "POST" });
-        const s = res.summary || {};
-        showNotice(`哈希去重核对完成：共 ${s.total || 0} 条，待传 ${s.pending || 0} 条，重复跳过 ${s.duplicate || 0} 条`);
-      } catch (err) {
-        showError(err.message || "哈希核对失败");
-      } finally {
-        el.ndRecheckHashBtn.disabled = false;
       }
     });
 

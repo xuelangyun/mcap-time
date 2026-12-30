@@ -107,19 +107,6 @@ func registerNetdiskRoutes(mux *http.ServeMux, mgr *netdisk.Manager) {
 		})
 	})
 
-	mux.HandleFunc("POST /api/netdisk/assigned/recheck", func(w http.ResponseWriter, r *http.Request) {
-		if !requireMgr(w) {
-			return
-		}
-		checkCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
-		defer cancel()
-		sum := mgr.RecheckAssignedHashes(checkCtx)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"summary": sum,
-		})
-	})
-
 	mux.HandleFunc("POST /api/netdisk/assigned/pause", func(w http.ResponseWriter, r *http.Request) {
 		if !requireMgr(w) {
 			return
