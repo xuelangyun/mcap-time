@@ -468,10 +468,10 @@ func (m *Manager) pushHeartbeatAndLiveProgress(ctx context.Context, pool *pgxpoo
 		batch.Queue(`
 			UPDATE mcap_episodes
 			SET live_status = CASE WHEN uploaded = 1 THEN 'completed' ELSE $2 END,
-			    upload_progress = CASE WHEN uploaded = 1 THEN 1 ELSE $3 END,
-			    transferred_bytes = CASE WHEN $4 > 0 THEN $4 ELSE transferred_bytes END,
-			    upload_total_bytes = CASE WHEN $5 > 0 THEN $5 ELSE upload_total_bytes END,
-			    upload_speed_bps = CASE WHEN uploaded = 1 THEN 0 ELSE $6 END,
+			    upload_progress = CASE WHEN uploaded = 1 THEN 1::double precision ELSE $3::double precision END,
+			    transferred_bytes = CASE WHEN $4::bigint > 0 THEN $4::bigint ELSE transferred_bytes END,
+			    upload_total_bytes = CASE WHEN $5::bigint > 0 THEN $5::bigint ELSE upload_total_bytes END,
+			    upload_speed_bps = CASE WHEN uploaded = 1 THEN 0::double precision ELSE $6::double precision END,
 			    current_upload_file = CASE WHEN uploaded = 1 THEN '' ELSE $7 END,
 			    failure_stage = CASE WHEN failure_stage = 'upload' OR uploaded = 1 THEN '' ELSE failure_stage END,
 			    failure_reason = CASE WHEN failure_stage = 'upload' OR uploaded = 1 THEN '' ELSE failure_reason END,

@@ -353,3 +353,94 @@ func TestLiveGlobalSpeedWindowAndFiltering(t *testing.T) {
 			sumStale.KPI.UploadingCount, sumStale.KPI.OfflineCount, sumStale.KPI.GlobalSpeedBPS)
 	}
 }
+
+func TestLiveHeartbeatLargeByteCounts(t *testing.T) {
+	if os.Getenv("MCAP_PG_VERIFY_LIVE") != "1" {
+		t.Skip("设置 MCAP_PG_VERIFY_LIVE=1 时执行线上 PG 大于 2GiB 在途进度上报校验")
+	}
+
+	const (
+		testClientID         = "__test_client_large_bytes_20261230__"
+		testEpID             = "__test_ep_large_bytes_20261230__"
+		wantTransferredBytes = int64(3_109_944_080)
+		wantTotalBytes       = int64(5_109_944_080)
+	)
+	ctx := context.Background()
+	dsn := ResolveDSN("")
+
+	pool, err := NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("连接线上 PG 失败: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM mcap_episodes WHERE episode_id = $1`, testEpID)
+		_, _ = pool.Exec(ctx, `DELETE FROM mcap_client_nodes WHERE client_id = $1`, testClientID)
+		pool.Close()
+	}()
+	if err := EnsureSchema(ctx, pool); err != nil {
+		t.Fatalf("EnsureSchema 失败: %v", err)
+	}
+	_, _ = pool.Exec(ctx, `DELETE FROM mcap_episodes WHERE episode_id = $1`, testEpID)
+	_, _ = pool.Exec(ctx, `DELETE FROM mcap_client_nodes WHERE client_id = $1`, testClientID)
+
+	_, err = pool.Exec(ctx, `
+		INSERT INTO mcap_episodes (
+			episode_id, task_dir, task_code, operate_date, operator_code,
+			qc_status, uploaded, live_status,
+			live_updated_at, first_seen_at, last_seen_at
+		) VALUES (
+			$1, 'PRT-LARGE', 'PRT-LARGE', '2026-12-30', 'op_large',
+			'pass', 0, 'queued',
+			NOW(), NOW(), NOW()
+		)
+	`, testEpID)
+	if err != nil {
+		t.Fatalf("写入测试 episode 失败: %v", err)
+	}
+
+	mgr := &Manager{
+		identity: ClientNodeIdentity{
+			ClientID:   testClientID,
+			Hostname:   "test-large-host",
+			LocalIP:    "127.0.0.1",
+			OSName:     "windows",
+			AppVersion: "test-large",
+		},
+	}
+	report := LiveTransferReport{
+		Account:       CloudAccountBrief{UserID: "u-large", Username: "large_tester"},
+		ActiveUploads: 1,
+		TotalSpeedBPS: 45_678_901.5,
+		Items: []LiveTransferItem{
+			{
+				EpisodeID:           testEpID,
+				Status:              "uploading",
+				Progress:            0.6086,
+				TransferredBytes:    wantTransferredBytes,
+				TotalBytes:          wantTotalBytes,
+				SpeedBytesPerSecond: 45_678_901.5,
+				CurrentFile:         "large.FIN.mcap",
+			},
+		},
+	}
+	if err := mgr.pushHeartbeatAndLiveProgress(ctx, pool, report); err != nil {
+		t.Fatalf("pushHeartbeatAndLiveProgress(>2GiB) 失败: %v", err)
+	}
+
+	var gotTransferred, gotTotal int64
+	var gotProgress, gotSpeed float64
+	if err := pool.QueryRow(ctx, `
+		SELECT transferred_bytes, upload_total_bytes, upload_progress, upload_speed_bps
+		FROM mcap_episodes
+		WHERE episode_id = $1
+	`, testEpID).Scan(&gotTransferred, &gotTotal, &gotProgress, &gotSpeed); err != nil {
+		t.Fatalf("回查测试 episode 失败: %v", err)
+	}
+	if gotTransferred != wantTransferredBytes || gotTotal != wantTotalBytes {
+		t.Fatalf("字节数回查不匹配: got=(%d, %d) want=(%d, %d)",
+			gotTransferred, gotTotal, wantTransferredBytes, wantTotalBytes)
+	}
+	if gotProgress <= 0.6 || gotSpeed <= 45_000_000 {
+		t.Fatalf("进度/速度回查异常: progress=%v speed=%v", gotProgress, gotSpeed)
+	}
+}
