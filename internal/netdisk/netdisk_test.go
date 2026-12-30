@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -677,6 +680,87 @@ func TestIntranetLeaseExclusivityAndPublicFallback(t *testing.T) {
 	effB, stB = nodeB.IntranetLeaseSnapshot()
 	if effB != "public" || stB.HeldBySelf || !stB.FallbackPublic || stB.PGOnline || nodeB.uploadProxy.Mode() != "public" {
 		t.Fatalf("租约宽限期耗尽且 PG 离线时必须回落公网 public，实际 eff=%s proxy=%s st=%+v", effB, nodeB.uploadProxy.Mode(), stB)
+	}
+}
+
+func TestDaemonManagerStartSingleflightAndPortReuse(t *testing.T) {
+	// 1. 模拟本机端口已有在线 file-sync（响应 /api/ping），Start 应直接复用且不尝试拉起二进制
+	pingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ping" {
+			_ = json.NewEncoder(w).Encode(BaseResponse{Code: 0, Data: json.RawMessage(`"running"`)})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer pingSrv.Close()
+	u, err := url.Parse(pingSrv.URL)
+	if err != nil {
+		t.Fatalf("解析测试服务地址失败: %v", err)
+	}
+	pingPort, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("解析测试端口失败: %v", err)
+	}
+
+	reuseMgr := NewDaemonManager("non-existent-file-sync-binary", t.TempDir(), pingPort, IOOptions{})
+	if err := reuseMgr.Start(pingPort, ""); err != nil {
+		t.Fatalf("本机端口已有在线 file-sync 时 Start 应直接复用返回 nil，实际: %v", err)
+	}
+
+	// 2. 端口被非 file-sync 程序占用（返回非 JSON 文本）：Start 应明确报错而不是重复拉起
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not file-sync"))
+	}))
+	defer otherSrv.Close()
+	otherU, _ := url.Parse(otherSrv.URL)
+	otherPort, _ := strconv.Atoi(otherU.Port())
+
+	occMgr := NewDaemonManager("non-existent-file-sync-binary", t.TempDir(), otherPort, IOOptions{})
+	if err := occMgr.Start(otherPort, ""); err == nil || !strings.Contains(err.Error(), "已被其他程序占用") {
+		t.Fatalf("端口被其他程序占用时应返回明确报错，实际: %v", err)
+	}
+
+	// 3. 并发调用 Start：验证单飞防重入，8 个并发协程合流执行仅触发 1 次端口探测且共享返回结果
+	var probeCalls int64
+	gate := make(chan struct{})
+	sfMgr := NewDaemonManager("non-existent-file-sync-binary", t.TempDir(), 23998, IOOptions{})
+	sfMgr.probePortFunc = func(port int, authToken string) daemonPortProbeState {
+		atomic.AddInt64(&probeCalls, 1)
+		<-gate
+		return daemonPortFileSyncOnline
+	}
+
+	const workers = 8
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- sfMgr.Start(23998, "")
+		}()
+	}
+	time.Sleep(40 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+
+	if got := atomic.LoadInt64(&probeCalls); got != 1 {
+		t.Fatalf("并发 Start 应合流为单飞执行，期望探测 1 次，实际 %d 次", got)
+	}
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("单飞合流后的并发 Start 均应返回 nil，实际: %v", e)
+		}
+	}
+
+	// 4. 停止期间拒绝并发启动
+	sfMgr.mu.Lock()
+	sfMgr.stopping = true
+	sfMgr.mu.Unlock()
+	if err := sfMgr.Start(23998, ""); err == nil || !strings.Contains(err.Error(), "正在停止中") {
+		t.Fatalf("停止期间调用 Start 应被拦截，实际: %v", err)
 	}
 }
 

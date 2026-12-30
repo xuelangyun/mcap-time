@@ -269,7 +269,7 @@ export function createNetdiskSettingsController({
     q("#ndHostsMappings").value = formatHostsText(cfg.hostsMappings);
     q("#ndHostsBrowseEnabled").checked = Boolean(cfg.hostsMappingEnabled);
     q("#ndUpSpeedLimitMB").value = String(Number(cfg.uploadSpeedLimitMb || 0));
-    q("#ndUpConcLimit").value = String(cfg.uploadConcLimit || 4);
+    q("#ndUpConcLimit").value = String(cfg.uploadConcLimit || 2);
     q("#ndDefaultScheduler").value = cfg.defaultScheduler || "@scheduler 00:00-23:59 60m";
 
     if (q("#ndAutoAfterOss")) q("#ndAutoAfterOss").checked = Boolean(cfg.autoUploadAfterOss);
@@ -388,7 +388,7 @@ export function createNetdiskSettingsController({
       lowDiskWrite: q("#ndLowDiskWrite").checked,
       sdkTotalWorkers: Number(q("#ndSdkWorkers").value || 4),
       sdkSqliteCacheKb: Math.max(4, Number(q("#ndSdkCacheMB").value || 32)) * 1024,
-      uploadConcLimit: Number(q("#ndUpConcLimit").value || 4),
+      uploadConcLimit: Number(q("#ndUpConcLimit").value || 2),
       hostsMappingEnabled: q("#ndHostsBrowseEnabled").checked,
       uploadRouteMode: currentUploadRoute,
       hostsMappings: parseHostsText(q("#ndHostsMappings").value),
@@ -694,7 +694,7 @@ export function createNetdiskSettingsController({
           body: JSON.stringify(collectDaemonPayload())
         });
         const speedMB = Math.max(0, Number(q("#ndUpSpeedLimitMB").value || 0));
-        const upConc = Math.max(1, Math.min(16, Number(q("#ndUpConcLimit").value || 4)));
+        const upConc = Math.max(1, Math.min(16, Number(q("#ndUpConcLimit").value || 2)));
         await apiJSON("/api/netdisk/settings/speed-limit", {
           method: "POST",
           body: JSON.stringify({ UploadLimit: Math.round(speedMB * 1024 * 1024), DownloadLimit: 0 })

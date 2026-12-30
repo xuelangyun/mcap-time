@@ -742,7 +742,7 @@ func (m *Manager) InitAuth(ctx context.Context, req AuthInitRequest) (*BaseRespo
 	if uuid == "" {
 		uuid = cfg.ClientUUID
 	}
-	upConc := max(cfg.UploadConcLimit, 4)
+	upConc := max(cfg.UploadConcLimit, 1)
 	downConc := 2
 	if cfg.UploadOnlyMode {
 		downConc = 1
@@ -868,7 +868,7 @@ func (m *Manager) ActivateAccount(ctx context.Context, accountID string) (*BaseR
 	}
 
 	cfg := m.store.GetNetdiskConfig()
-	upConc := max(cfg.UploadConcLimit, 4)
+	upConc := max(cfg.UploadConcLimit, 1)
 	downConc := 2
 	if cfg.UploadOnlyMode {
 		downConc = 1
@@ -967,7 +967,7 @@ func (m *Manager) AutoLoginAndResume(ctx context.Context) {
 		if (acc.AuthMode == "pwd" && acc.Password == "") || (acc.AuthMode == "aksk" && acc.SecretKey == "") {
 			return
 		}
-		upConc := max(cfg.UploadConcLimit, 4)
+		upConc := max(cfg.UploadConcLimit, 1)
 		downConc := 2
 		if cfg.UploadOnlyMode {
 			downConc = 1
@@ -1679,7 +1679,7 @@ func (m *Manager) ensureDaemonReadyForHandoff(ctx context.Context, cfg statsdb.N
 			return false, false, fmt.Sprintf("网盘账号「%s」未保存加密凭据，请前往「网盘设置」重新登录", acc.Name)
 		}
 
-		upConc := max(cfg.UploadConcLimit, 4)
+		upConc := max(cfg.UploadConcLimit, 1)
 		downConc := 2
 		if cfg.UploadOnlyMode {
 			downConc = 1

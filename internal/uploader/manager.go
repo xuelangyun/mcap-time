@@ -635,6 +635,24 @@ func (m *Manager) SetOnBatchCompleted(fn func(BatchCompletedInfo)) {
 	m.mu.Unlock()
 }
 
+// HasActiveBatch 返回当前是否仍有在途、收尾、排队或待结算批次的 OSS 上传任务
+func (m *Manager) HasActiveBatch() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active) > 0 || len(m.finalizing) > 0 || len(m.queue) > 0 || len(m.batchCompleted) > 0
+}
+
+// LibrarySnapshot 返回当前上传目录库快照（供外部按需组装增量排除名单）
+func (m *Manager) LibrarySnapshot() LibrarySnapshot {
+	if m == nil || m.library == nil {
+		return LibrarySnapshot{}
+	}
+	return m.library.Snapshot()
+}
+
 // SetOnLibrarySynced 注册上传目录扫描/刷新/对账/完成后同步已上传条目的回调（如自动分配到网盘队列）
 func (m *Manager) SetOnLibrarySynced(fn func(LibrarySnapshot)) {
 	m.mu.Lock()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+)
+
+type daemonPortProbeState int
+
+const (
+	daemonPortFree daemonPortProbeState = iota
+	daemonPortFileSyncOnline
+	daemonPortOccupiedByOther
 )
 
 // DaemonManager 负责自动查找、启动、监控、日志采集与优雅停止 file-sync 守护进程
@@ -27,8 +36,15 @@ type DaemonManager struct {
 	cmd          *exec.Cmd
 	pid          int
 	running      bool
+	stopping     bool
 	lastError    string
 	stdoutBuf    []string
+
+	startMu   sync.Mutex
+	startDone chan struct{}
+	startErr  error
+
+	probePortFunc func(port int, authToken string) daemonPortProbeState // 测试可注入端口探测逻辑
 }
 
 // NewDaemonManager 初始化守护进程托管器；binPath 留空时自动在程序目录与 mcap-time-upload 目录探测
@@ -115,16 +131,104 @@ func DetectBinary() string {
 	return ""
 }
 
-// Start 在指定端口拉起受托管的 file-sync 守护进程
-func (m *DaemonManager) Start(port int, authToken string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func defaultProbeDaemonPort(port int, authToken string) daemonPortProbeState {
+	if port <= 0 {
+		return daemonPortFree
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	conn, err := net.DialTimeout("tcp", addr, 350*time.Millisecond)
+	if err != nil {
+		return daemonPortFree
+	}
+	_ = conn.Close()
 
+	cli := NewDaemonClient("127.0.0.1", port, authToken)
+	pingCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	reachable, _, _, _ := cli.Ping(pingCtx)
+	cancel()
+	if reachable {
+		return daemonPortFileSyncOnline
+	}
+	return daemonPortOccupiedByOther
+}
+
+func (m *DaemonManager) probePort(port int, authToken string) daemonPortProbeState {
+	if m.probePortFunc != nil {
+		return m.probePortFunc(port, authToken)
+	}
+	return defaultProbeDaemonPort(port, authToken)
+}
+
+// Start 在指定端口拉起受托管的 file-sync 守护进程。
+// 内置单飞防重入保护（并发调用合流等待同一次启动）与本机端口在线复用检测（已在线直接复用，端口被非 file-sync 占用则明确报错）。
+func (m *DaemonManager) Start(port int, authToken string) error {
+	m.startMu.Lock()
+	if m.startDone != nil {
+		done := m.startDone
+		m.startMu.Unlock()
+		<-done
+		m.startMu.Lock()
+		err := m.startErr
+		m.startMu.Unlock()
+		return err
+	}
+	done := make(chan struct{})
+	m.startDone = done
+	m.startErr = nil
+	m.startMu.Unlock()
+
+	err := m.startSingleflight(port, authToken)
+
+	m.startMu.Lock()
+	m.startErr = err
+	m.startDone = nil
+	close(done)
+	m.startMu.Unlock()
+	return err
+}
+
+func (m *DaemonManager) startSingleflight(port int, authToken string) error {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return fmt.Errorf("守护进程正在停止中，暂不启动")
+	}
 	if m.running && m.cmd != nil && m.cmd.Process != nil {
+		m.mu.Unlock()
 		return nil
 	}
 	if port > 0 {
 		m.port = port
+	}
+	targetPort := m.port
+	m.mu.Unlock()
+
+	// 在线复用检测（不持锁执行网络探测，避免阻塞状态读取）：
+	// 若本机端口已有 file-sync 在线，直接复用不再二次拉起；若被其他程序占用则立即返回明确报错。
+	switch m.probePort(targetPort, authToken) {
+	case daemonPortFileSyncOnline:
+		m.mu.Lock()
+		m.lastError = ""
+		m.appendLogLocked(fmt.Sprintf("[manager] 检测到本机端口 %d 已有 file-sync 守护进程在线，直接复用（跳过重复拉起）", targetPort))
+		m.mu.Unlock()
+		return nil
+	case daemonPortOccupiedByOther:
+		m.mu.Lock()
+		m.lastError = fmt.Sprintf("端口 %d 已被其他程序占用，无法启动 file-sync 守护进程，请在「网盘设置」中更换监听端口", targetPort)
+		m.appendLogLocked("[manager] " + m.lastError)
+		errMsg := m.lastError
+		m.mu.Unlock()
+		return fmt.Errorf("%s", errMsg)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.stopping {
+		return fmt.Errorf("守护进程正在停止中，暂不启动")
+	}
+	if m.running && m.cmd != nil && m.cmd.Process != nil {
+		return nil
 	}
 	if m.binaryPath == "" {
 		m.binaryPath = DetectBinary()
@@ -230,9 +334,30 @@ func (m *DaemonManager) Start(port int, authToken string) error {
 	return nil
 }
 
-// StopGraceful 优雅停止托管或外部运行的 file-sync 守护进程，超时 25 秒后才对托管进程执行强杀
+// StopGraceful 优雅停止托管或外部运行的 file-sync 守护进程，超时后才对托管进程执行强杀
 func (m *DaemonManager) StopGraceful(ctx context.Context, client *DaemonClient) StopResult {
 	start := time.Now()
+
+	m.mu.Lock()
+	m.stopping = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.stopping = false
+		m.mu.Unlock()
+	}()
+
+	// 若有并发 Start 正在进行，等待其收敛后再读取 cmd/running，避免遗漏刚拉起的子进程
+	m.startMu.Lock()
+	inFlightStart := m.startDone
+	m.startMu.Unlock()
+	if inFlightStart != nil {
+		select {
+		case <-inFlightStart:
+		case <-ctx.Done():
+		}
+	}
+
 	m.mu.RLock()
 	running := m.running
 	cmd := m.cmd

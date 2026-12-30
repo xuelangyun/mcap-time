@@ -44,7 +44,7 @@ type NetdiskConfig struct {
 	UploadOnlyMode      bool                 `json:"uploadOnlyMode"`      // 纯上传低 I/O 模式（关闭云端拉取轮询与下载队列查询）
 	SDKTotalWorkers     int                  `json:"sdkTotalWorkers"`     // SDK 并发上传/校验工作线程数（1~16，默认 4）
 	SDKSQLiteCacheKB    int                  `json:"sdkSqliteCacheKb"`    // SDK 内置 SQLite 内存缓存大小（KB，默认 32768）
-	UploadConcLimit     int                  `json:"uploadConcLimit"`     // 单次批量上传并发任务数上限（1~16，默认 4）
+	UploadConcLimit     int                  `json:"uploadConcLimit"`     // 单次批量上传并发任务数上限（1~16，默认 2）
 	UploadSpeedLimitMB  float64              `json:"uploadSpeedLimitMb"`  // 上次设置的上传限速（MB/s，0 表示不限速）
 	HostsMappingEnabled bool                 `json:"hostsMappingEnabled"` // 云端目录直连浏览是否启用内网 Hosts 映射覆盖
 	UploadRouteMode     string               `json:"uploadRouteMode"`     // 上传守护进程路由模式：public（公网 DNS）| hosts（内网 Hosts）
@@ -205,7 +205,7 @@ func defaultNetdiskConfig() NetdiskConfig {
 		UploadOnlyMode:   true,
 		SDKTotalWorkers:  4,
 		SDKSQLiteCacheKB: 32768,
-		UploadConcLimit:  4,
+		UploadConcLimit:  2,
 		UploadRouteMode:  "auto",
 		HostsMappings:    DefaultNetdiskHostMappings(),
 		AccountType:             "account",
@@ -315,7 +315,7 @@ func (s *Store) GetNetdiskConfig() NetdiskConfig {
 		cfg.SDKSQLiteCacheKB = 32768
 	}
 	if cfg.UploadConcLimit <= 0 {
-		cfg.UploadConcLimit = 4
+		cfg.UploadConcLimit = 2
 	}
 	if cfg.HostsMappings == nil {
 		cfg.HostsMappings = DefaultNetdiskHostMappings()

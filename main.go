@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"mcap-time/internal/cloudpg"
@@ -75,7 +76,109 @@ func main() {
 	}()
 
 	uploadStateDir := filepath.Join(filepath.Dir(dbPath), "mcap-time-upload")
-	uploadMgr, err := uploader.NewManager(uploader.ManagerOptions{
+	var netdiskMgr *netdisk.Manager
+	var uploadMgr *uploader.Manager
+	var incrementalHandoffMu sync.Mutex
+	var incrementalHandoffTimer *time.Timer
+	var incrementalHandoffDirs map[string]netdisk.OSSBatchTaskDir
+	var incrementalHandoffCount int
+	scheduleIncrementalNetdiskHandoff := func(info uploader.ActualUploadCompletedInfo) {
+		if netdiskMgr == nil || uploadMgr == nil || uploadMgr.HasActiveBatch() {
+			return
+		}
+		cfg := store.GetNetdiskConfig()
+		if !cfg.AutoUploadAfterOSS {
+			return
+		}
+		dir := strings.TrimSpace(info.Directory)
+		if dir == "" {
+			return
+		}
+		taskPath := filepath.Clean(filepath.Dir(dir))
+		taskName := strings.TrimSpace(info.TaskDir)
+		if taskName == "" {
+			taskName = filepath.Base(taskPath)
+		}
+		taskKey := strings.ToLower(filepath.ToSlash(taskPath))
+
+		var excludeSubdirs []string
+		snap := uploadMgr.LibrarySnapshot()
+		if len(snap.Episodes) > 0 {
+			exSet := make(map[string]struct{})
+			for _, ep := range snap.Episodes {
+				epDir := strings.TrimSpace(ep.Directory)
+				if epDir == "" || ep.Uploaded {
+					continue
+				}
+				if strings.ToLower(filepath.ToSlash(filepath.Clean(filepath.Dir(epDir)))) == taskKey {
+					sub := filepath.Base(filepath.Clean(epDir))
+					if sub != "" && sub != "." && sub != ".." {
+						exSet[sub] = struct{}{}
+					}
+				}
+			}
+			for sub := range exSet {
+				excludeSubdirs = append(excludeSubdirs, sub)
+			}
+		}
+
+		incrementalHandoffMu.Lock()
+		if incrementalHandoffDirs == nil {
+			incrementalHandoffDirs = make(map[string]netdisk.OSSBatchTaskDir)
+		}
+		td := incrementalHandoffDirs[taskKey]
+		td.TaskDirPath = taskPath
+		td.TaskDirName = taskName
+		td.UploadedCount++
+		td.ExcludeSubdirs = excludeSubdirs
+		incrementalHandoffDirs[taskKey] = td
+		incrementalHandoffCount++
+
+		if incrementalHandoffTimer != nil {
+			incrementalHandoffTimer.Stop()
+		}
+		incrementalHandoffTimer = time.AfterFunc(2*time.Second, func() {
+			incrementalHandoffMu.Lock()
+			if uploadMgr != nil && uploadMgr.HasActiveBatch() {
+				incrementalHandoffTimer.Reset(2 * time.Second)
+				incrementalHandoffMu.Unlock()
+				return
+			}
+			dirsMap := incrementalHandoffDirs
+			cnt := incrementalHandoffCount
+			incrementalHandoffDirs = nil
+			incrementalHandoffCount = 0
+			incrementalHandoffTimer = nil
+			incrementalHandoffMu.Unlock()
+
+			if cnt == 0 || len(dirsMap) == 0 || netdiskMgr == nil || uploadMgr == nil {
+				return
+			}
+			taskDirs := make([]netdisk.OSSBatchTaskDir, 0, len(dirsMap))
+			for _, v := range dirsMap {
+				taskDirs = append(taskDirs, v)
+			}
+			handoffCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			res := netdiskMgr.TriggerAfterOSSBatch(handoffCtx, netdisk.OSSBatchCompletedInput{
+				CompletedEpisodes: cnt,
+				FailedEpisodes:    0,
+				TaskDirs:          taskDirs,
+			})
+			if res.Status == "skipped_disabled" || res.Status == "skipped_empty" {
+				return
+			}
+			if res.Status == "started" || res.Status == "all_duplicate" {
+				uploadMgr.AppendLog("☁ 单条上传完成增量接力：" + res.Message)
+			} else {
+				uploadMgr.AppendLog("⚠ 单条上传完成增量接力：" + res.Message)
+			}
+			uploadMgr.BroadcastCustomEvent("netdisk_handoff", res)
+		})
+		incrementalHandoffMu.Unlock()
+	}
+
+	uploadMgr, err = uploader.NewManager(uploader.ManagerOptions{
 		Store:              store,
 		StateDir:           uploadStateDir,
 		SyncLibraryToStats: true,
@@ -142,6 +245,7 @@ func main() {
 			}); uErr != nil {
 				log.Printf("本次上传完成计入人员时长统计失败（%s）: %v", info.EpisodeID, uErr)
 			}
+			scheduleIncrementalNetdiskHandoff(info)
 		},
 	})
 	if err != nil {
@@ -149,7 +253,7 @@ func main() {
 	}
 	defer uploadMgr.Close()
 
-	netdiskMgr, err := netdisk.NewManager(netdisk.ManagerOptions{
+	netdiskMgr, err = netdisk.NewManager(netdisk.ManagerOptions{
 		Store:     store,
 		StateDir:  uploadStateDir,
 		DaemonBin: *netdiskDaemonBin,
@@ -234,7 +338,7 @@ func main() {
 					ExcludeSubdirs: td.ExcludeSubdirs,
 				})
 			}
-			handoffCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			handoffCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
 			res := netdiskMgr.TriggerAfterOSSBatch(handoffCtx, netdisk.OSSBatchCompletedInput{
 				CompletedEpisodes: info.CompletedEpisodes,
