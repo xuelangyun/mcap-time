@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mcap-time/internal/cloudpg"
+	"mcap-time/internal/netdisk"
 	"mcap-time/internal/schedule"
 	"mcap-time/internal/selfupdate"
 	"mcap-time/internal/server"
@@ -59,6 +60,7 @@ func main() {
 	dbFlag := flag.String("db", "", "SQLite 统计数据库路径（默认程序同目录 mcap-time.db）")
 	pgDSNFlag := flag.String("pg-dsn", "", "PostgreSQL 云端集中统计连接串（默认使用内置 10.20.100.10:5432 配置；设为 off 或 disabled 可完全关闭云端同步）")
 	updateProxy := flag.String("update-proxy", os.Getenv("MCAP_TIME_UPDATE_PROXY"), "GitHub 自我更新优先使用的加速地址前缀（留空使用内置加速列表）")
+	netdiskDaemonBin := flag.String("netdisk-daemon-bin", "", "网盘上传 file-sync 守护进程二进制路径（留空自动在程序目录与 mcap-time-upload 下探测）")
 	flag.Parse()
 
 	dbPath := resolveDefaultDBPath(*dbFlag)
@@ -147,6 +149,110 @@ func main() {
 	}
 	defer uploadMgr.Close()
 
+	netdiskMgr, err := netdisk.NewManager(netdisk.ManagerOptions{
+		Store:     store,
+		StateDir:  uploadStateDir,
+		DaemonBin: *netdiskDaemonBin,
+		AutoStart: true,
+	})
+	if err != nil {
+		log.Printf("初始化网盘上传模块失败（已降级禁用）: %v", err)
+	}
+	defer func() {
+		if netdiskMgr != nil {
+			netdiskMgr.Close()
+		}
+	}()
+
+	// 「数据上传」扫描/刷新/对账识别到已上传数据时，自动分配到网盘上传队列并异步计算哈希去重；
+	// OSS 整批上传队列全部结束后，自动将已上传数据上传到网盘设置的目标路径（自动跳过哈希重复项）。
+	if netdiskMgr != nil {
+		uploadMgr.SetOnLibrarySynced(func(snap uploader.LibrarySnapshot) {
+			uploaded := make([]netdisk.AssignedEpisodeInput, 0)
+			unuploadedMap := make(map[string]map[string]struct{})
+			taskDirPathByKey := make(map[string]string)
+
+			for _, ep := range snap.Episodes {
+				dir := strings.TrimSpace(ep.Directory)
+				if dir == "" {
+					continue
+				}
+				taskPath := filepath.Clean(filepath.Dir(dir))
+				taskKey := strings.ToLower(filepath.ToSlash(taskPath))
+				taskDirPathByKey[taskKey] = taskPath
+
+				if ep.Uploaded {
+					uploaded = append(uploaded, netdisk.AssignedEpisodeInput{
+						ID:          ep.ID,
+						EpisodeID:   ep.UUID,
+						TaskDir:     ep.Task,
+						TaskDirPath: taskPath,
+						Directory:   dir,
+						FileName:    ep.FileName,
+						FilePath:    ep.File,
+						FileSize:    ep.Size,
+						MtimeMs:     ep.MtimeMs,
+						Source:      "scan",
+					})
+				} else {
+					sub := filepath.Base(filepath.Clean(dir))
+					if sub != "" && sub != "." && sub != ".." {
+						if unuploadedMap[taskKey] == nil {
+							unuploadedMap[taskKey] = make(map[string]struct{})
+						}
+						unuploadedMap[taskKey][sub] = struct{}{}
+					}
+				}
+			}
+
+			excludes := make([]netdisk.TaskExcludeGroup, 0, len(unuploadedMap))
+			for k, set := range unuploadedMap {
+				subs := make([]string, 0, len(set))
+				for sub := range set {
+					subs = append(subs, sub)
+				}
+				excludes = append(excludes, netdisk.TaskExcludeGroup{
+					TaskDirPath:    taskDirPathByKey[k],
+					ExcludeSubdirs: subs,
+				})
+			}
+
+			netdiskMgr.SyncAssignedEpisodes(netdisk.AssignedSyncRequest{
+				Uploaded:           uploaded,
+				UnuploadedByTask:   excludes,
+				ReplaceAllExisting: true,
+			})
+		})
+
+		uploadMgr.SetOnBatchCompleted(func(info uploader.BatchCompletedInfo) {
+			taskDirs := make([]netdisk.OSSBatchTaskDir, 0, len(info.TaskDirs))
+			for _, td := range info.TaskDirs {
+				taskDirs = append(taskDirs, netdisk.OSSBatchTaskDir{
+					TaskDirPath:    td.TaskDirPath,
+					TaskDirName:    td.TaskDirName,
+					UploadedCount:  td.UploadedCount,
+					ExcludeSubdirs: td.ExcludeSubdirs,
+				})
+			}
+			handoffCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			res := netdiskMgr.TriggerAfterOSSBatch(handoffCtx, netdisk.OSSBatchCompletedInput{
+				CompletedEpisodes: info.CompletedEpisodes,
+				FailedEpisodes:    info.FailedEpisodes,
+				TaskDirs:          taskDirs,
+			})
+			if res.Status == "skipped_disabled" || res.Status == "skipped_empty" {
+				return
+			}
+			if res.Status == "started" || res.Status == "all_duplicate" {
+				uploadMgr.AppendLog("☁ " + res.Message)
+			} else {
+				uploadMgr.AppendLog("⚠ " + res.Message)
+			}
+			uploadMgr.BroadcastCustomEvent("netdisk_handoff", res)
+		})
+	}
+
 	var cloudPG *cloudpg.Manager
 	if pgDSN := cloudpg.ResolveDSN(*pgDSNFlag); pgDSN == "" {
 		log.Print("云端 PostgreSQL 同步已关闭（-pg-dsn / MCAP_PG_DSN 设为 off/disabled）")
@@ -193,7 +299,13 @@ func main() {
 		CurrentVersion: appVersion,
 		DefaultProxy:   *updateProxy,
 		IsBusy: func() (bool, string) {
-			return uploadMgr.BusyStatus()
+			if busy, reason := uploadMgr.BusyStatus(); busy {
+				return true, reason
+			}
+			if netdiskMgr != nil {
+				return netdiskMgr.BusyStatus()
+			}
+			return false, ""
 		},
 		OnRestart: func() {
 			select {
@@ -210,6 +322,7 @@ func main() {
 		CloudPG:        cloudPG,
 		DBPath:         dbPath,
 		Uploader:       uploadMgr,
+		Netdisk:        netdiskMgr,
 		Updater:        updateMgr,
 		RequestShutdown: func() {
 			select {
@@ -257,8 +370,11 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		log.Printf("收到系统退出信号 %v，正在安全关闭 HTTP 服务...", sig)
-		// 先取消上传管理器上下文，立即断开 SSE 长连接并中止在途磁盘扫描，避免阻塞 srv.Shutdown
+		// 先取消上传与网盘管理器上下文，立即断开 SSE 长连接并中止在途磁盘扫描，避免阻塞 srv.Shutdown
 		uploadMgr.Cancel()
+		if netdiskMgr != nil {
+			netdiskMgr.Close()
+		}
 		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -268,8 +384,11 @@ func main() {
 		}
 	case <-shutdownRequested:
 		log.Print("收到界面安全退出请求，正在等待当前请求完成...")
-		// 先取消上传管理器上下文，立即释放 SSE 长连接与后台扫描，确保安全退出秒级返回
+		// 先取消上传与网盘管理器上下文，立即释放 SSE 长连接与后台扫描，确保安全退出秒级返回
 		uploadMgr.Cancel()
+		if netdiskMgr != nil {
+			netdiskMgr.Close()
+		}
 		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -281,6 +400,9 @@ func main() {
 	case <-restartRequested:
 		log.Print("自我更新已完成，正在关闭旧服务并启动新版本...")
 		uploadMgr.Cancel()
+		if netdiskMgr != nil {
+			netdiskMgr.Close()
+		}
 		cloudPG.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

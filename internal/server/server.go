@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"mcap-time/internal/cloudpg"
 	"mcap-time/internal/fsbrowse"
+	"mcap-time/internal/netdisk"
 	"mcap-time/internal/scanner"
 	"mcap-time/internal/schedule"
 	"mcap-time/internal/selfupdate"
@@ -33,8 +35,9 @@ type Config struct {
 	WebFS           fs.FS             // 嵌入的静态资源文件系统
 	Store           *statsdb.Store    // SQLite 统计存储（可为 nil）
 	CloudPG         *cloudpg.Manager  // 云端 PostgreSQL 集中同步与查询管理器（可为 nil）
-	DBPath          string            // 数据库文件路径展示文本
+	DBPath          string              // 数据库文件路径展示文本
 	Uploader        *uploader.Manager   // 独立数据上传管理器（可为 nil）
+	Netdisk         *netdisk.Manager    // 独立网盘上传管理器（可为 nil）
 	Updater         *selfupdate.Manager // 独立程序自我更新管理器（可为 nil）
 	RequestShutdown func()              // 收到本机安全退出请求时触发
 }
@@ -50,6 +53,8 @@ type configResponse struct {
 	DBPath             string `json:"dbPath"`             // 数据库文件路径
 	TotalSavedEpisodes int    `json:"totalSavedEpisodes"` // 数据库已记录总条数
 	UploadActiveCount  int    `json:"uploadActiveCount"`  // 当前活跃上传任务数
+	NetdiskEnabled     bool   `json:"netdiskEnabled"`     // 是否启用网盘上传模块
+	NetdiskActiveCount int    `json:"netdiskActiveCount"` // 当前活跃网盘上传任务数
 }
 
 // scanRequest 描述 /api/scan 请求结构体
@@ -202,6 +207,10 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		if cfg.Uploader != nil {
 			uploadActive = cfg.Uploader.ActiveCount()
 		}
+		netdiskActive := 0
+		if cfg.Netdisk != nil {
+			netdiskActive = cfg.Netdisk.ActiveTransferCount()
+		}
 		writeJSON(w, http.StatusOK, configResponse{
 			DefaultRoot:        cfg.DefaultRoot,
 			OS:                 runtime.GOOS,
@@ -212,6 +221,8 @@ func NewHandler(cfg Config) (http.Handler, error) {
 			DBPath:             cfg.DBPath,
 			TotalSavedEpisodes: savedCount,
 			UploadActiveCount:  uploadActive,
+			NetdiskEnabled:     cfg.Netdisk != nil,
+			NetdiskActiveCount: netdiskActive,
 		})
 	})
 
@@ -226,7 +237,14 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		}
 
 		globalQCMedia.CancelPrefetch()
-		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "已收到安全退出请求"})
+		if cfg.Netdisk != nil {
+			// 先同步安全退出 file-sync 守护进程，确保返回响应供前端关闭页面前守护进程已退出
+			exitCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			_ = cfg.Netdisk.SafeExitWithOptions(exitCtx, netdisk.SafeExitOptions{LogoutSDK: true, DiscardLocalEdit: true})
+			cancel()
+			cfg.Netdisk.Cancel()
+		}
+		writeJSON(w, http.StatusOK, okResponse{OK: true, Message: "守护进程与本机服务已安全退出"})
 		cfg.RequestShutdown()
 	})
 
@@ -630,6 +648,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	registerStatsRoutes(mux, cfg.Store)
 	registerCloudStatsRoutes(mux, cfg.CloudPG)
 	registerUploadRoutes(mux, cfg.Uploader)
+	registerNetdiskRoutes(mux, cfg.Netdisk)
 	registerUpdateRoutes(mux, cfg.Updater)
 
 	fileServer := http.FileServer(http.FS(subWeb))

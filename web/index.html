@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/css/scan.css">
   <link rel="stylesheet" href="/css/stats.css">
   <link rel="stylesheet" href="/css/upload.css">
+  <link rel="stylesheet" href="/css/netdisk.css">
   <link rel="stylesheet" href="/css/qc.css">
 </head>
 <body>
@@ -26,6 +27,10 @@
         <button type="button" id="tabUploadBtn" role="tab" aria-selected="false" class="main-tab-btn">
           数据上传
           <span id="uploadActiveBadge" class="tab-count-badge tabular" title="当前队列与活跃上传数" hidden>0</span>
+        </button>
+        <button type="button" id="tabNetdiskBtn" role="tab" aria-selected="false" class="main-tab-btn">
+          网盘上传
+          <span id="netdiskActiveBadge" class="tab-count-badge tabular" title="当前活跃网盘上传任务数" hidden>0</span>
         </button>
       </div>
       <div class="header-actions">
@@ -382,6 +387,11 @@
             </div>
           </div>
           <div class="upload-cloud-actions">
+            <label class="upload-auto-nd-toggle" title="当前这批 OSS 队列全部上传完成后，自动将已完成上传的任务子目录单向备份至网盘">
+              <input type="checkbox" id="uploadAutoNetdiskToggle">
+              <span>传完自动传网盘</span>
+            </label>
+            <button type="button" id="uploadAutoNetdiskDestBtn" class="btn btn-ghost btn-sm upload-auto-nd-dest mono" title="点击打开网盘设置配置自动接力与默认云端目标目录">网盘目标: 未设置</button>
             <button type="button" id="uploadTaskLookupBtn" class="btn btn-secondary btn-sm" title="按任务编号、名称或场景查询云端任务标准（对齐 exe 采集信息）">任务编号查询</button>
             <button type="button" id="uploadRefreshCloudBtn" class="btn btn-secondary btn-sm">刷新云端</button>
             <button type="button" id="uploadViewOssBtn" class="btn btn-secondary btn-sm" hidden>查看 OSS 配置</button>
@@ -536,7 +546,557 @@
         </details>
       </section>
     </div>
+
+    <div id="netdiskPanel" role="tabpanel" aria-labelledby="tabNetdiskBtn" class="tab-panel netdisk-panel" hidden>
+      <section class="toolbar-card netdisk-topbar-card" aria-label="网盘上传状态与控制">
+        <div class="netdisk-topbar-row">
+          <div class="netdisk-status-cluster">
+            <span class="netdisk-status-pill" id="ndDaemonPill"><span class="nd-dot"></span><span>检测中…</span></span>
+            <span class="netdisk-status-pill" id="ndAuthPill"><span class="nd-dot"></span><span>网盘未连接</span></span>
+            <span class="netdisk-account-meta" id="ndAccountMeta">点击右侧「网盘设置」登录账号或启动守护进程</span>
+          </div>
+          <div class="netdisk-topbar-actions">
+            <div class="nd-segment" id="ndRouteSwitch" role="group" aria-label="上传线路热切换" title="内置本地路由代理热切换，无需重启守护进程或修改系统 hosts">
+              <button type="button" class="nd-segment-btn is-active" data-nd-route="public">公网 DNS</button>
+              <button type="button" class="nd-segment-btn" data-nd-route="hosts">内网 Hosts</button>
+            </div>
+            <span class="nd-speed-chip mono tabular" title="当前网盘实时总上传速率">↑ <span id="ndTopUpSpeed">0 B/s</span></span>
+            <button type="button" id="ndOpenSettingsBtn" class="btn btn-primary btn-sm nd-settings-trigger">
+              <span id="ndSettingsDot" class="nd-settings-dot" aria-hidden="true"></span>
+              <span>网盘设置</span>
+            </button>
+            <button type="button" id="ndSafeExitSdkBtn" class="btn btn-ghost btn-sm" title="安全退出 file-sync 守护进程与本机服务并关闭当前页面">安全退出</button>
+          </div>
+        </div>
+
+        <p class="error-banner" id="ndErrorBanner" role="alert" hidden></p>
+        <p class="status-notice" id="ndNoticeBanner" aria-live="polite" hidden></p>
+
+        <div class="nd-subview-bar">
+          <div class="nd-segment" role="tablist" aria-label="网盘工作视图">
+            <button type="button" class="nd-segment-btn is-active" role="tab" aria-selected="true" data-nd-subview-btn="progress">自动队列与监控 <span id="ndSubProgressBadge" class="tab-count-badge tabular" hidden>0</span></button>
+            <button type="button" class="nd-segment-btn" role="tab" aria-selected="false" data-nd-subview-btn="records">历史记录</button>
+          </div>
+          <div class="nd-auto-summary-actions">
+            <button type="button" id="ndAutoDestQuickBtn" class="btn btn-ghost btn-sm mono" title="点击打开网盘设置配置目标上传路径">目标路径：尚未设置</button>
+            <button type="button" id="ndRecheckHashBtn" class="btn btn-secondary btn-sm" title="按需手动计算未缓存文件的 SHA-256 / MD5 并核对本地与云端重复项（上传时默认不阻塞算哈希）">手动哈希核对</button>
+            <button type="button" id="ndPauseResumeBtn" class="btn btn-secondary btn-sm" hidden title="暂停或恢复当前网盘上传">暂停上传</button>
+            <button type="button" id="ndStartAssignedBtn" class="btn btn-primary btn-sm" title="零等待直接交给 file-sync 开始上传（优先复用已有哈希缓存去重，由 SDK 自动秒传）">立即上传待传项</button>
+          </div>
+        </div>
+
+        <div class="upload-status-row">
+          <div class="upload-progress-box is-idle" id="ndProgressBox">
+            <div class="upload-progress-panel">
+              <div class="upload-progress-head">
+                <span id="ndProgressLabel" class="nd-progress-label">等待任务</span>
+                <span class="tabular mono nd-progress-stats" id="ndProgressStats">0.0% · 0 B / 0 B</span>
+              </div>
+              <progress id="ndTotalProgress" class="upload-progress-bar" max="1" value="0" aria-label="网盘传输总进度"></progress>
+              <div class="upload-progress-sub">
+                <span id="ndQueueDetail">活跃目录 0 / 0 · 待传文件 0</span>
+                <span class="mono" id="ndRouteDetail">线路: 公网 DNS · 零阻塞上传优先</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="stats-kpi-grid upload-kpi-strip" role="region" aria-label="网盘上传进度与去重统计">
+            <div class="kpi-card is-primary">
+              <span class="kpi-label">自动分配</span>
+              <strong class="kpi-value tabular mono" id="ndKpiAssignedTotal">0 条</strong>
+              <span class="kpi-sub tabular" id="ndKpiAssignedSub">总计 0 B</span>
+            </div>
+            <div class="kpi-card is-ok">
+              <span class="kpi-label">已传网盘</span>
+              <strong class="kpi-value tabular mono" id="ndKpiUploadedCount">0 条</strong>
+              <span class="kpi-sub tabular" id="ndKpiUploadedSub">已传 0 B</span>
+            </div>
+            <div class="kpi-card is-warn">
+              <span class="kpi-label">待传网盘</span>
+              <strong class="kpi-value tabular mono" id="ndKpiPendingCount">0 条</strong>
+              <span class="kpi-sub tabular" id="ndKpiPendingSub">上传中 0 · 异常 0</span>
+            </div>
+            <div class="kpi-card is-speed">
+              <span class="kpi-label">实时速率</span>
+              <strong class="kpi-value tabular mono" id="ndKpiUpSpeed">0.00 MB/s</strong>
+              <span class="kpi-sub tabular" id="ndKpiUpRemain">0.0 Mbps · 剩余 -</span>
+            </div>
+            <div class="kpi-card is-cloud">
+              <span class="kpi-label">去重跳过</span>
+              <strong class="kpi-value tabular mono" id="ndKpiDedupCount">0 条</strong>
+              <span class="kpi-sub tabular" id="ndKpiDedupSub">节省 0 B · 哈希库 0</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 子视图 1：自动分配队列与实时上传列表（参考「数据上传」列表字段展示进度与速度） -->
+      <div id="ndViewProgress" class="netdisk-panel">
+        <section class="stats-section-card upload-list-card" aria-label="已自动分配到网盘的数据列表">
+          <div class="detail-toolbar upload-list-toolbar">
+            <div class="upload-list-head">
+              <h2 class="results-section-heading" id="ndAssignedHeading">自动分配队列（来自「数据上传」已上传条目）</h2>
+              <div class="detail-filters">
+                <input type="search" id="ndAssignedKeywordInput" class="upload-search-input" placeholder="筛选任务目录 / UUID / 文件名 / 状态" aria-label="关键字筛选网盘队列">
+              </div>
+            </div>
+            <div class="filter-buttons upload-filter-chips" id="ndAssignedFilterChips" role="group" aria-label="自动分配队列状态筛选">
+              <button type="button" class="chip-btn is-active" data-nd-af="all">全部 (<span id="ndAfAll">0</span>)</button>
+              <button type="button" class="chip-btn" data-nd-af="pending">待上传 (<span id="ndAfPending">0</span>)</button>
+              <button type="button" class="chip-btn" data-nd-af="uploading">上传中 (<span id="ndAfUploading">0</span>)</button>
+              <button type="button" class="chip-btn" data-nd-af="uploaded">已上传 (<span id="ndAfUploaded">0</span>)</button>
+              <button type="button" class="chip-btn" data-nd-af="duplicate">重复跳过 (<span id="ndAfDup">0</span>)</button>
+              <button type="button" class="chip-btn" data-nd-af="error">异常 (<span id="ndAfErr">0</span>)</button>
+            </div>
+          </div>
+          <div class="table-wrapper">
+            <table class="result-table upload-data-table nd-assigned-table">
+              <thead>
+                <tr>
+                  <th style="width:46%;">数据目录</th>
+                  <th style="width:12%;" class="upload-col-num">大小</th>
+                  <th style="width:42%;">上传状态</th>
+                </tr>
+              </thead>
+              <tbody id="ndAssignedBody">
+                <tr><td colspan="3" style="text-align:center;color:var(--text-muted);padding:0.9rem;">在「数据上传」扫描目录后，已上传 OSS 的条目将自动分配至此；OSS 上传结束后自动开始上传至网盘设定路径。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- 子视图 2：历史记录 -->
+      <div id="ndViewRecords" class="netdisk-panel" hidden>
+        <section class="stats-section-card" aria-label="网盘上传历史记录">
+          <div class="detail-toolbar">
+            <div class="nd-account-btns">
+              <h2 class="results-section-heading">网盘上传历史（SQLite）</h2>
+              <span class="db-path-note tabular" id="ndRecTotalLabel">共 0 条记录</span>
+            </div>
+            <div class="nd-account-btns">
+              <select id="ndRecFilterType" class="nd-picker-search" style="flex:0 0 auto;width:auto;">
+                <option value="all">全部类型</option>
+                <option value="sync_up">本地→云端备份</option>
+                <option value="upload">单次批量上传</option>
+                <option value="sync_both">双向同步</option>
+              </select>
+              <select id="ndRecFilterStatus" class="nd-picker-search" style="flex:0 0 auto;width:auto;">
+                <option value="all">全部状态</option>
+                <option value="scanning">扫描中</option>
+                <option value="transferring">传输中</option>
+                <option value="listening">监听中</option>
+                <option value="completed">已完成</option>
+                <option value="stopped">已暂停</option>
+                <option value="failed">失败</option>
+              </select>
+              <input type="search" id="ndRecFilterKeyword" class="nd-picker-search" style="width:165px;" placeholder="搜索路径/消息…">
+              <button type="button" id="ndRecRefreshBtn" class="btn btn-secondary btn-sm">刷新</button>
+              <button type="button" id="ndRecExportBtn" class="btn btn-secondary btn-sm">导出 CSV</button>
+              <button type="button" id="ndRecClearAllBtn" class="btn btn-ghost btn-sm">清空</button>
+            </div>
+          </div>
+          <div class="table-wrapper">
+            <table class="result-table">
+              <thead>
+                <tr>
+                  <th style="width:52px;">ID</th>
+                  <th style="width:105px;">类型</th>
+                  <th>源路径 → 云端目的路径</th>
+                  <th style="width:130px;">状态 / 进度</th>
+                  <th style="width:138px;">更新时间</th>
+                  <th style="width:68px;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ndRecordsBody">
+                <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:0.9rem;">点击「刷新」查看网盘上传历史</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
   </main>
+
+  <!-- 紧凑美化网盘设置弹框（无需独立 Tab，单弹框收口账号、线路传输与守护进程） -->
+  <dialog id="netdiskSettingsDialog" class="netdisk-settings-dialog" closedby="any" aria-labelledby="netdiskSettingsTitle">
+    <div class="dialog-shell">
+      <div class="nd-dlg-header">
+        <div class="nd-dlg-title-group">
+          <h2 id="netdiskSettingsTitle">网盘上传设置</h2>
+          <span class="netdisk-status-pill" id="ndDlgConnBadge"><span class="nd-dot"></span><span>检测中…</span></span>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel">关闭</button>
+        </form>
+      </div>
+
+      <div class="nd-dlg-nav-strip">
+        <div class="nd-segment" role="tablist" aria-label="网盘设置分组">
+          <button type="button" class="nd-segment-btn is-active" role="tab" aria-selected="true" data-nd-pane-btn="account">网盘账号</button>
+          <button type="button" class="nd-segment-btn" role="tab" aria-selected="false" data-nd-pane-btn="transfer">线路与传输</button>
+          <button type="button" class="nd-segment-btn" role="tab" aria-selected="false" data-nd-pane-btn="daemon">守护进程与高级</button>
+        </div>
+        <span class="nd-account-sub">AES-256-GCM 加密存于 SQLite</span>
+      </div>
+
+      <div class="nd-dlg-body">
+        <!-- 分组 1：网盘账号与一键切换 -->
+        <div class="nd-dlg-pane" data-nd-pane="account">
+          <form id="ndAuthForm" class="nd-card-section">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">账号登录与初始化</h3>
+              <div class="nd-segment" role="group" aria-label="认证模式">
+                <button type="button" class="nd-segment-btn is-active" data-nd-auth-mode="pwd">账号密码</button>
+                <button type="button" class="nd-segment-btn" data-nd-auth-mode="aksk">AK / SK</button>
+              </div>
+            </div>
+
+            <div class="nd-form-grid-2">
+              <label class="nd-field">
+                <span>服务端地址 Endpoint（须带 /v8）*</span>
+                <input type="url" id="ndEndpoint" placeholder="https://disk.simiyun.cn/v8" required>
+              </label>
+              <label class="nd-field">
+                <span>账号备注名</span>
+                <input type="text" id="ndAccountName" placeholder="例如：生产网盘 / 备份账号">
+              </label>
+            </div>
+
+            <div id="ndAuthPwdFields" class="nd-form-grid-2">
+              <label class="nd-field">
+                <span>用户名 / 邮箱 / 手机号 *</span>
+                <input type="text" id="ndUsername" autocomplete="username" placeholder="输入网盘账号">
+              </label>
+              <label class="nd-field">
+                <span>登录密码 *</span>
+                <div class="nd-secret-wrap">
+                  <input type="password" id="ndPassword" autocomplete="current-password" placeholder="输入登录密码">
+                  <button type="button" class="nd-toggle-secret" data-nd-toggle-secret="ndPassword">显示</button>
+                </div>
+              </label>
+              <label class="nd-field">
+                <span>多租户企业码 (TenantCode)</span>
+                <input type="text" id="ndTenantCode" placeholder="强制企业码环境必填">
+              </label>
+              <div class="nd-form-grid-3" style="gap:0.4rem;">
+                <label class="nd-field">
+                  <span>类型</span>
+                  <select id="ndAccountType">
+                    <option value="account">account</option>
+                    <option value="email">email</option>
+                    <option value="phone">phone</option>
+                  </select>
+                </label>
+                <label class="nd-field">
+                  <span>区号</span>
+                  <input type="text" id="ndCountryCode" value="+86">
+                </label>
+                <label class="nd-field">
+                  <span>TenantId</span>
+                  <input type="number" id="ndTenantId" value="0">
+                </label>
+              </div>
+            </div>
+
+            <div id="ndAuthAkFields" class="nd-form-grid-2" hidden>
+              <label class="nd-field">
+                <span>AccessKey *</span>
+                <input type="text" id="ndAccessKey" placeholder="会话 AccessKey">
+              </label>
+              <label class="nd-field">
+                <span>SecretKey *</span>
+                <div class="nd-secret-wrap">
+                  <input type="password" id="ndSecretKey" placeholder="会话 SecretKey">
+                  <button type="button" class="nd-toggle-secret" data-nd-toggle-secret="ndSecretKey">显示</button>
+                </div>
+              </label>
+            </div>
+
+            <details class="nd-adv-details">
+              <summary>代理与设备标识（可选，默认直连忽略系统代理）</summary>
+              <div class="nd-form-grid-2" style="margin-top:0.45rem;">
+                <label class="nd-field">
+                  <span>HTTP 代理</span>
+                  <input type="text" id="ndProxyHttp" placeholder="http://127.0.0.1:7890">
+                </label>
+                <label class="nd-field">
+                  <span>HTTPS 代理</span>
+                  <input type="text" id="ndProxyHttps" placeholder="http://127.0.0.1:7890">
+                </label>
+                <label class="nd-field">
+                  <span>NoProxy</span>
+                  <input type="text" id="ndNoProxy" value="127.0.0.1,localhost">
+                </label>
+                <label class="nd-field">
+                  <span>设备标识 ClientUUID</span>
+                  <input type="text" id="ndClientUUID" class="mono" readonly>
+                </label>
+              </div>
+            </details>
+
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndSaveAccount" checked>
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">加密保存到本地 SQLite 账号库</span>
+                <span class="nd-switch-sub">支持多账号一键切换；后续留空密码不会覆盖原加密凭据</span>
+              </span>
+            </label>
+
+            <div class="nd-inline-test-bar">
+              <div class="nd-account-btns">
+                <button type="button" id="ndTestConnBtn" class="btn btn-secondary btn-sm">测试连接</button>
+                <span id="ndTestResult" class="nd-test-result" aria-live="polite"></span>
+              </div>
+              <div class="nd-account-btns">
+                <button type="button" id="ndLogoutBtn" class="btn btn-ghost btn-sm">注销会话</button>
+                <button type="submit" id="ndLoginSubmitBtn" class="btn btn-primary btn-sm">登录并初始化</button>
+              </div>
+            </div>
+          </form>
+
+          <section class="nd-card-section" aria-label="已保存网盘账号">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">已保存账号（一键切换）</h3>
+            </div>
+            <div id="ndSavedAccountList" class="nd-saved-accounts"></div>
+          </section>
+        </div>
+
+        <!-- 分组 2：线路热切换、限速与并发 -->
+        <div class="nd-dlg-pane" data-nd-pane="transfer" hidden>
+          <section class="nd-card-section" aria-label="OSS 完成后自动接力上传网盘">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">OSS 完成后自动接力上传网盘</h3>
+              <span class="nd-account-sub">仅上传本次 OSS 已完成的任务子目录</span>
+            </div>
+
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndAutoAfterOss">
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">OSS 上传完成后自动上传网盘</span>
+                <span class="nd-switch-sub">整批 OSS 队列全部结束时触发，自动排除同任务目录下待质检/未传条目，单向备份至下方默认目录</span>
+              </span>
+            </label>
+
+            <div class="nd-form-grid-2">
+              <label class="nd-switch-row">
+                <input type="checkbox" id="ndAutoAllowFailures" checked>
+                <span class="nd-switch-main">
+                  <span class="nd-switch-title">存在失败项时仍接力</span>
+                  <span class="nd-switch-sub">仅对已完成目录触发；关闭则本批有失败时跳过</span>
+                </span>
+              </label>
+              <label class="nd-switch-row">
+                <input type="checkbox" id="ndAutoSwitchToNetdisk" checked>
+                <span class="nd-switch-main">
+                  <span class="nd-switch-title">自动切到网盘监控页</span>
+                  <span class="nd-switch-sub">开传后自动切至「网盘上传 → 实时进度监控」</span>
+                </span>
+              </label>
+            </div>
+
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndAutoStartAndLogin" checked>
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">未运行或未登录时自动拉起守护进程并登录已保存账号</span>
+                <span class="nd-switch-sub">关闭后仅在顶部提示，不自动启动守护进程或发起网盘登录</span>
+              </span>
+            </label>
+
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndHashDedupEnabled" checked>
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">启用缓存哈希去重（零阻塞上传优先）</span>
+                <span class="nd-switch-sub">开传前仅零 I/O 复用已有 SHA-256/去重库跳过已知重复项，其余直接交给 file-sync 上传与秒传</span>
+              </span>
+            </label>
+
+            <div class="nd-auto-dest-bar">
+              <div class="nd-auto-dest-info">
+                <span class="nd-auto-dest-label">默认云端目标目录</span>
+                <span id="ndAutoDestPreview" class="nd-auto-dest-value mono">尚未选定（点击右侧选择个人或部门空间目录）</span>
+              </div>
+              <div class="nd-account-btns">
+                <button type="button" id="ndAutoDestPickBtn" class="btn btn-secondary btn-sm">选择云端目录</button>
+                <button type="button" id="ndAutoDestClearBtn" class="btn btn-ghost btn-sm">清空</button>
+              </div>
+            </div>
+
+            <div id="ndAutoDestPickerBox" class="nd-inline-cloud-picker" hidden>
+              <div class="nd-inline-cloud-head">
+                <div class="nd-segment" id="ndAutoDestSpaces" role="group" aria-label="默认目标网盘空间">
+                  <button type="button" class="nd-segment-btn is-active" data-nd-auto-space="all">个人</button>
+                  <button type="button" class="nd-segment-btn" data-nd-auto-space="org">部门</button>
+                  <button type="button" class="nd-segment-btn" data-nd-auto-space="group">群组</button>
+                  <button type="button" class="nd-segment-btn" data-nd-auto-space="shared">共享</button>
+                </div>
+                <div class="nd-account-btns">
+                  <button type="button" id="ndAutoDestMkdirBtn" class="btn btn-ghost btn-sm">新建目录</button>
+                  <button type="button" id="ndAutoDestRefreshBtn" class="btn btn-ghost btn-sm">刷新</button>
+                  <button type="button" id="ndAutoDestUseCurrentBtn" class="btn btn-primary btn-sm">选定当前目录</button>
+                </div>
+              </div>
+              <div id="ndAutoDestCrumbs" class="nd-breadcrumbs mono"></div>
+              <div id="ndAutoDestList" class="nd-inline-cloud-list"></div>
+            </div>
+          </section>
+
+          <section class="nd-card-section">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">上传线路与内网 Hosts 映射</h3>
+              <div class="nd-segment" role="group" aria-label="上传路由模式">
+                <button type="button" class="nd-segment-btn is-active" data-nd-dlg-route="public">公网 DNS</button>
+                <button type="button" class="nd-segment-btn" data-nd-dlg-route="hosts">内网 Hosts</button>
+              </div>
+            </div>
+            <label class="nd-field">
+              <span style="display:flex;justify-content:space-between;align-items:center;">
+                <span>内网 Hosts 映射（每行 IP 域名，公网模式自动绕过系统 hosts）</span>
+                <button type="button" id="ndResetHostsBtn" class="btn btn-ghost btn-sm" style="padding:0.1rem 0.4rem;">恢复默认</button>
+              </span>
+              <textarea id="ndHostsMappings" rows="2" class="mono" placeholder="10.200.100.61  disk.simiyun.cn"></textarea>
+            </label>
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndHostsBrowseEnabled">
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">云端目录浏览同时启用内网 Hosts 覆盖</span>
+                <span class="nd-switch-sub">默认关闭以走系统 DNS；仅当内网直连浏览更快时开启</span>
+              </span>
+            </label>
+          </section>
+
+          <section class="nd-card-section">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">传输限速、并发与默认周期</h3>
+            </div>
+            <div class="nd-form-grid-3">
+              <label class="nd-field">
+                <span>上传限速 (MB/s，0 不限)</span>
+                <input type="number" id="ndUpSpeedLimitMB" min="0" step="0.5" value="0">
+              </label>
+              <label class="nd-field">
+                <span>单次上传并发上限 (1–16)</span>
+                <input type="number" id="ndUpConcLimit" min="1" max="16" value="4">
+              </label>
+              <label class="nd-field">
+                <span>默认定时周期</span>
+                <input type="text" id="ndDefaultScheduler" class="mono" value="@scheduler 00:00-23:59 60m">
+              </label>
+            </div>
+            <div class="nd-inline-test-bar" style="justify-content:flex-end;">
+              <button type="button" id="ndSaveTransferBtn" class="btn btn-primary btn-sm">保存并立即应用</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- 分组 3：守护进程托管与低 I/O 调优 -->
+        <div class="nd-dlg-pane" data-nd-pane="daemon" hidden>
+          <section class="nd-card-section">
+            <div class="nd-card-section-head">
+              <h3 class="nd-card-section-title">file-sync 守护进程托管</h3>
+              <span id="ndDaemonProcMeta" class="nd-account-sub mono">检测中…</span>
+            </div>
+
+            <div class="nd-form-grid-3">
+              <label class="nd-field">
+                <span>监听主机</span>
+                <input type="text" id="ndDaemonHost" value="127.0.0.1">
+              </label>
+              <label class="nd-field">
+                <span>端口（Win 推荐 23998）</span>
+                <input type="number" id="ndDaemonPort" min="1" max="65535" value="23998">
+              </label>
+              <label class="nd-field">
+                <span>访问令牌（可选）</span>
+                <input type="password" id="ndAuthToken" placeholder="留空表示未启用">
+              </label>
+            </div>
+
+            <div class="nd-form-grid-2">
+              <label class="nd-field">
+                <span>SDK 工作线程（机械盘建议 2–4）</span>
+                <input type="number" id="ndSdkWorkers" min="1" max="16" value="4">
+              </label>
+              <label class="nd-field">
+                <span>SDK 内置 SQLite 缓存 (MB)</span>
+                <input type="number" id="ndSdkCacheMB" min="4" max="256" value="32">
+              </label>
+            </div>
+
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndAutoManage" checked>
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">自动托管本地 file-sync 守护进程</span>
+                <span class="nd-switch-sub">启动 MCAP Time 时自动探测并拉起同平台 file-sync 二进制</span>
+              </span>
+            </label>
+            <label class="nd-switch-row">
+              <input type="checkbox" id="ndAutoLogin" checked>
+              <span class="nd-switch-main">
+                <span class="nd-switch-title">启动自动登录并续传上次安全退出的任务</span>
+              </span>
+            </label>
+            <div class="nd-form-grid-2">
+              <label class="nd-switch-row">
+                <input type="checkbox" id="ndUploadOnlyMode" checked>
+                <span class="nd-switch-main">
+                  <span class="nd-switch-title">纯上传低 I/O 模式</span>
+                  <span class="nd-switch-sub">关闭拉取轮询与下载队列查询</span>
+                </span>
+              </label>
+              <label class="nd-switch-row">
+                <input type="checkbox" id="ndLowDiskWrite" checked>
+                <span class="nd-switch-main">
+                  <span class="nd-switch-title">低本地盘写入模式</span>
+                  <span class="nd-switch-sub">日志仅驻留内存不落盘</span>
+                </span>
+              </label>
+            </div>
+
+            <div class="nd-inline-test-bar">
+              <div class="nd-account-btns">
+                <button type="button" id="ndDaemonStartBtn" class="btn btn-secondary btn-sm">启动</button>
+                <button type="button" id="ndDaemonRestartBtn" class="btn btn-secondary btn-sm">重启</button>
+                <button type="button" id="ndDaemonCleanLogsBtn" class="btn btn-ghost btn-sm">清理旧日志</button>
+                <button type="button" id="ndDaemonSafeExitBtn" class="btn btn-ghost btn-sm">安全退出 SDK</button>
+              </div>
+              <button type="button" id="ndSaveDaemonBtn" class="btn btn-primary btn-sm">保存配置</button>
+            </div>
+          </section>
+
+          <details class="nd-adv-details">
+            <summary>自定义云端直连 SDK 凭据（可选）与守护进程日志</summary>
+            <div class="nd-form-grid-2" style="margin-top:0.5rem;">
+              <label class="nd-field">
+                <span>SDK ClientID</span>
+                <input type="text" id="ndSdkClientId" placeholder="留空使用内置桌面端签名">
+              </label>
+              <label class="nd-field">
+                <span>SDK ClientSecret</span>
+                <input type="password" id="ndSdkClientSecret" placeholder="留空保持已保存密钥不变">
+              </label>
+            </div>
+            <div class="nd-inline-test-bar" style="margin-top:0.4rem;">
+              <span id="ndSdkSecretStatus" class="nd-account-sub"></span>
+              <div class="nd-account-btns">
+                <button type="button" id="ndSaveSdkClientBtn" class="btn btn-secondary btn-sm">保存 SDK 凭据</button>
+                <button type="button" id="ndRefreshDaemonLogsBtn" class="btn btn-secondary btn-sm">刷新守护进程日志</button>
+              </div>
+            </div>
+            <pre id="ndDaemonLogsPre" class="nd-daemon-log-pre mono">点击「刷新守护进程日志」查看最近 150 行输出</pre>
+          </details>
+        </div>
+      </div>
+
+      <div class="nd-dlg-footer">
+        <span id="ndDlgStatus" class="nd-footer-status" aria-live="polite"></span>
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary btn-sm" value="cancel">完成</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="uploadSettingsDialog" class="upload-settings-dialog" closedby="any" aria-labelledby="uploadSettingsTitle">
     <div class="dialog-shell">

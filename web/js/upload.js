@@ -19,7 +19,7 @@ const UPLOAD_STATUS_LABELS = {
 /**
  * 创建独立「数据上传」页签控制器（按需延迟加载）。
  */
-export function createUploadController({ state, el, loadDirectory, formatHMS, formatBytes, QC_LABELS, playFileLeftEye }) {
+export function createUploadController({ state, el, loadDirectory, formatHMS, formatBytes, QC_LABELS, playFileLeftEye, openNetdiskSettings, onNetdiskHandoff }) {
   let bound = false;
   let registerMode = false;
   let liveState = null;
@@ -1111,6 +1111,30 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
       }
     });
 
+    el.uploadAutoNetdiskToggle?.addEventListener("change", async () => {
+      const enabled = Boolean(el.uploadAutoNetdiskToggle.checked);
+      el.uploadAutoNetdiskToggle.disabled = true;
+      try {
+        const res = await apiJSON("/api/netdisk/config/auto-upload", "POST", { autoUploadAfterOss: enabled });
+        syncNetdiskAutoUploadUI(res.config);
+        if (enabled && !res.config?.autoDestPath && !(res.config?.autoDestFileId > 0)) {
+          showNotice("已开启「传完自动传网盘」，请点击右侧按钮选定默认云端目标目录");
+          openNetdiskSettings?.("transfer");
+        } else {
+          showNotice(enabled ? "已开启：本批 OSS 上传完成后将自动接力上传网盘" : "已关闭 OSS 完成后自动上传网盘");
+        }
+      } catch (err) {
+        el.uploadAutoNetdiskToggle.checked = !enabled;
+        showError(err.message || "更新自动传网盘开关失败");
+      } finally {
+        el.uploadAutoNetdiskToggle.disabled = false;
+      }
+    });
+
+    el.uploadAutoNetdiskDestBtn?.addEventListener("click", () => {
+      openNetdiskSettings?.("transfer");
+    });
+
     logPanel.bind();
 
     document.addEventListener("visibilitychange", () => {
@@ -1143,10 +1167,86 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     el.uploadAuthToggleBtn.textContent = registerMode ? "已有账号，返回登录" : "注册新账号";
   }
 
+  function formatNetdiskSpaceTag(space) {
+    if (space === "org") return "部门";
+    if (space === "group") return "群组";
+    if (space === "shared") return "共享";
+    return "个人";
+  }
+
+  function syncNetdiskAutoUploadUI(cfg) {
+    if (!cfg) return;
+    const enabled = Boolean(cfg.autoUploadAfterOss);
+    if (el.uploadAutoNetdiskToggle) {
+      el.uploadAutoNetdiskToggle.checked = enabled;
+      el.uploadAutoNetdiskToggle.closest(".upload-auto-nd-toggle")?.classList.toggle("is-enabled", enabled);
+    }
+    if (el.uploadAutoNetdiskDestBtn) {
+      const hasDest = Boolean(cfg.autoDestPath) || Number(cfg.autoDestFileId || 0) > 0;
+      if (hasDest) {
+        const label = `[${formatNetdiskSpaceTag(cfg.autoDestSpace)}] ${cfg.autoDestPath || `#${cfg.autoDestFileId}`}`;
+        el.uploadAutoNetdiskDestBtn.textContent = `网盘目标: ${label}`;
+        el.uploadAutoNetdiskDestBtn.title = `默认云端目标目录：${label}${cfg.autoDestFileId > 0 ? ` (#${cfg.autoDestFileId})` : ""}（点击修改）`;
+        el.uploadAutoNetdiskDestBtn.classList.add("is-configured");
+      } else {
+        el.uploadAutoNetdiskDestBtn.textContent = "网盘目标: 未设置";
+        el.uploadAutoNetdiskDestBtn.title = "点击打开网盘设置配置自动接力与默认云端目标目录";
+        el.uploadAutoNetdiskDestBtn.classList.remove("is-configured");
+      }
+    }
+  }
+
+  async function refreshNetdiskAutoUploadConfig() {
+    try {
+      const res = await apiJSON("/api/netdisk/config");
+      if (res?.config) {
+        syncNetdiskAutoUploadUI(res.config);
+      }
+    } catch (_) {
+      // 网盘模块未启用时静默忽略
+    }
+  }
+
+  function handleNetdiskHandoffEvent(payload) {
+    if (!payload || !payload.status) return;
+    if (payload.status === "started" || payload.status === "all_duplicate") {
+      showNotice(payload.message || "OSS 本批上传已完成，已自动同步网盘状态");
+      if (payload.status === "started" && payload.autoSwitch) {
+        onNetdiskHandoff?.(payload);
+      }
+      return;
+    }
+    if (el.uploadWarnBanner) {
+      el.uploadWarnBanner.replaceChildren();
+      const wrap = document.createElement("div");
+      wrap.style.display = "flex";
+      wrap.style.alignItems = "center";
+      wrap.style.justifyContent = "space-between";
+      wrap.style.gap = "0.6rem";
+      wrap.style.flexWrap = "wrap";
+      const txt = document.createElement("span");
+      txt.textContent = payload.message || "网盘自动接力未触发，请检查网盘设置";
+      wrap.appendChild(txt);
+      if (payload.needOpenSettings && typeof openNetdiskSettings === "function") {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-secondary btn-sm";
+        btn.textContent = "打开网盘设置";
+        btn.addEventListener("click", () => {
+          openNetdiskSettings(payload.status === "need_login" ? "account" : "transfer");
+        });
+        wrap.appendChild(btn);
+      }
+      el.uploadWarnBanner.appendChild(wrap);
+      el.uploadWarnBanner.hidden = false;
+    }
+  }
+
   async function init() {
     bindEvents();
     const snap = await apiJSON("/api/upload/state");
     applySnapshot(snap);
+    void refreshNetdiskAutoUploadConfig();
     if (snap?.batchQcActive && !el.uploadQcDialog?.open) {
       apiJSON("/api/upload/qc/session", "POST", { active: false })
         .then((nextSnap) => {
@@ -1234,6 +1334,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     onJSON("progress", applyProgress);
     onJSON("patch", applyPatch);
     onJSON("log", (payload) => logPanel.applyEvent(payload));
+    onJSON("netdisk_handoff", handleNetdiskHandoffEvent);
     eventSource.onerror = () => {
       closeEvents();
       if (!reconnectTimer) {
@@ -2701,6 +2802,7 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
     openRoot,
     openRoots,
     closeEvents,
+    syncNetdiskAutoUploadUI,
     closeQcDialog: () => qcController.close()
   };
 }

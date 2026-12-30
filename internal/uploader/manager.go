@@ -32,6 +32,8 @@ type ManagerOptions struct {
 	UseOSSPathStyle         bool                                          // 测试用：启用 OSS PathStyle
 	OnUploaded              func(episodeID string, receipt UploadReceipt)             // 单条上传状态确认回调（更新已入库状态）
 	OnActualUploadCompleted func(info ActualUploadCompletedInfo)                      // 仅本工具实际上传完成并触发 /complete 时回调（计入人员统计）
+	OnBatchCompleted        func(info BatchCompletedInfo)                             // 当一批 OSS 上传队列全部结束（无在途、无等待）时回调
+	OnLibrarySynced         func(snap LibrarySnapshot)                                // 当上传目录扫描/刷新/对账/单条上传完成更新条目集合时回调（供网盘自动分配队列同步）
 	OnManualReviewed        func(info ManualReviewedInfo)                             // 手动质检（合格/不合格/撤销）完成时回调（实时同步人员统计表）
 	SyncLibraryToStats      bool                                                      // 挂载/刷新上传目录时是否同步将条目批量落库到 episodes（生产入口 main.go 开启）
 	EjectDiskFunc           func(ctx context.Context, rootPath string) (string, error) // 测试用：覆盖操作系统级磁盘卸载行为
@@ -107,6 +109,10 @@ type Manager struct {
 	cancelled             map[string]bool
 	ejectingRoots         map[string]int
 	batchDoneBytes        int64
+	batchCompleted        map[string]EpisodeRow // 本批次实际上传完成的条目（用于整批完成时提取任务子目录）
+	batchFailed           map[string]struct{}   // 本批次终态失败（不再自动重试）的条目集合
+	onBatchCompleted      func(BatchCompletedInfo)
+	onLibrarySynced       func(LibrarySnapshot)
 	paused                bool
 	pauseDraining         bool
 	batchQCActive         bool
@@ -218,10 +224,14 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		queue:          make(map[string]EpisodeRow),
 		active:         make(map[string]*activeTaskHandle),
 		finalizing:     make(map[string]*activeTaskHandle),
-		cancelled:      make(map[string]bool),
-		ejectingRoots:  make(map[string]int),
-		netWaitNotices: make(map[string]string),
-		cloudRefreshCh: make(chan struct{}, 1),
+		cancelled:        make(map[string]bool),
+		ejectingRoots:    make(map[string]int),
+		batchCompleted:   make(map[string]EpisodeRow),
+		batchFailed:      make(map[string]struct{}),
+		onBatchCompleted: opts.OnBatchCompleted,
+		onLibrarySynced:  opts.OnLibrarySynced,
+		netWaitNotices:   make(map[string]string),
+		cloudRefreshCh:   make(chan struct{}, 1),
 	}
 	m.fileLimiter = NewDynamicLimiter(fileConcurrencyForPackages(settings.Concurrency))
 	m.logBuf = newLogBuffer(sseMaxLogHistory)
@@ -606,6 +616,47 @@ func (m *Manager) appendLog(msg string) {
 	m.sse.NotifyLog()
 }
 
+// AppendLog 向数据上传实时日志面板写入一行日志（供外部模块如网盘自动接力复用）
+func (m *Manager) AppendLog(msg string) {
+	m.appendLog(msg)
+}
+
+// BroadcastCustomEvent 通过 /api/upload/events 向在线前端广播自定义 SSE 事件
+func (m *Manager) BroadcastCustomEvent(eventName string, payload any) {
+	if m.sse != nil {
+		m.sse.BroadcastCustomEvent(eventName, payload)
+	}
+}
+
+// SetOnBatchCompleted 注册整批 OSS 上传队列结束时的异步回调（如自动接力网盘上传）
+func (m *Manager) SetOnBatchCompleted(fn func(BatchCompletedInfo)) {
+	m.mu.Lock()
+	m.onBatchCompleted = fn
+	m.mu.Unlock()
+}
+
+// SetOnLibrarySynced 注册上传目录扫描/刷新/对账/完成后同步已上传条目的回调（如自动分配到网盘队列）
+func (m *Manager) SetOnLibrarySynced(fn func(LibrarySnapshot)) {
+	m.mu.Lock()
+	m.onLibrarySynced = fn
+	m.mu.Unlock()
+	if fn != nil {
+		snap := m.library.Snapshot()
+		if len(snap.Episodes) > 0 {
+			m.notifyLibrarySynced(snap)
+		}
+	}
+}
+
+func (m *Manager) notifyLibrarySynced(snap LibrarySnapshot) {
+	m.mu.Lock()
+	cb := m.onLibrarySynced
+	m.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
 // ClearLogs 清空内存中的实时上传日志
 func (m *Manager) ClearLogs() {
 	m.logBuf.Clear()
@@ -957,6 +1008,7 @@ func (m *Manager) RemoveRoot(ctx context.Context, rootPath string) (LiveStateSna
 		return m.State(), nil
 	}
 	saveUploadDirectoriesWithStore(m.store, m.stateDir, m.library.Roots())
+	m.notifyLibrarySynced(snap)
 	m.appendLog(fmt.Sprintf("已移除上传目录：%s（剩余 %d 个目录，%d 条数据）", trimmed, len(snap.Directories), len(snap.Episodes)))
 	m.sse.Notify()
 	return m.State(), nil
@@ -1648,6 +1700,8 @@ func (m *Manager) enqueueRow(row EpisodeRow) (bool, error) {
 	startingFreshBatch := len(m.active) == 0 && len(m.finalizing) == 0 && len(m.queue) == 0
 	if startingFreshBatch {
 		m.batchDoneBytes = 0
+		clear(m.batchCompleted)
+		clear(m.batchFailed)
 	}
 	m.queue[row.ID] = row
 	m.queueEpoch++
@@ -1738,6 +1792,7 @@ func (m *Manager) SetBatchQCMode(active bool) LiveStateSnapshot {
 		m.wake()
 	} else {
 		m.wake()
+		m.maybeDispatchBatchCompleted()
 	}
 	m.sse.Notify()
 	return m.State()
@@ -2068,6 +2123,7 @@ func (m *Manager) wake() {
 						m.sse.Notify()
 					}
 					m.wake()
+					m.maybeDispatchBatchCompleted()
 					m.sse.NotifyTaskPatch(ep.ID)
 				}()
 				handoff = m.processEpisode(tctx, ep, h)
@@ -2635,6 +2691,7 @@ func (m *Manager) Reconcile(ctx context.Context, opts ReconcileOptions) (Reconci
 	if opts.Enqueue {
 		m.wake()
 	}
+	m.notifyLibrarySynced(m.library.Snapshot())
 	m.sse.Notify()
 	return result, nil
 }
@@ -3267,6 +3324,9 @@ func (m *Manager) handleEpisodeFailure(row EpisodeRow, err error) {
 	if nextStatus == "error" {
 		manualOnly, delay := m.recordTaskErrorState(row.ID, err)
 		if manualOnly {
+			m.mu.Lock()
+			m.batchFailed[row.ID] = struct{}{}
+			m.mu.Unlock()
 			m.appendLog(fmt.Sprintf("✘ %s 失败（需修正后手动重试）：%v", row.ID, err))
 		} else {
 			m.mu.Lock()
@@ -3393,6 +3453,7 @@ func (m *Manager) startFinalizingJob(job *episodeFinalizeJob, prevHandle *active
 				m.sse.Notify()
 			}
 			m.wake()
+			m.maybeDispatchBatchCompleted()
 			m.sse.NotifyTaskPatch(job.row.ID)
 		}()
 
@@ -3450,13 +3511,16 @@ func (m *Manager) finalizeUploadedEpisode(ctx context.Context, job *episodeFinal
 		m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, nil, "error", err.Error(), job.totalBytes, job.startedAt, completedAt)
 		return err
 	}
+	m.mu.Lock()
 	if job.totalBytes > 0 {
-		m.mu.Lock()
 		m.batchDoneBytes += job.totalBytes
-		m.mu.Unlock()
 	}
+	m.batchCompleted[job.row.ID] = job.row
+	delete(m.batchFailed, job.row.ID)
+	m.mu.Unlock()
 	m.persistUploadRecord(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, "completed", "", job.totalBytes, job.startedAt, completedAt)
 	m.notifyActualUploadCompleted(job.row, job.authResp, job.diskManifest, job.metaBundle, receipt, completedAt)
+	m.notifyLibrarySynced(m.library.Snapshot())
 	if m.sse != nil {
 		m.sse.NotifyEpisodePatch(job.row.ID)
 	}
@@ -3533,6 +3597,10 @@ func (m *Manager) uploadEpisode(ctx context.Context, row EpisodeRow, metaBundle 
 		return nil, err
 	}
 	if authRes.completed {
+		m.mu.Lock()
+		m.batchCompleted[row.ID] = row
+		delete(m.batchFailed, row.ID)
+		m.mu.Unlock()
 		m.appendLog(fmt.Sprintf("ℹ 校验/授权耗时：%s（CreateManifest %s，AuthorizeUpload %s，云端已完成）", row.ID, formatElapsed(hashDur), formatElapsed(authDur)))
 		return nil, nil
 	}
@@ -4552,6 +4620,119 @@ func (m *Manager) notifyActualUploadCompleted(
 	})
 }
 
+// maybeDispatchBatchCompleted 在整批 OSS 队列完全空闲（无在途、无收尾、无排队）时汇总本批已完成的任务子目录并触发回调
+func (m *Manager) maybeDispatchBatchCompleted() {
+	m.mu.Lock()
+	if m.ctx.Err() != nil || m.paused || m.pauseDraining || m.batchQCActive {
+		m.mu.Unlock()
+		return
+	}
+	if len(m.active) > 0 || len(m.finalizing) > 0 || len(m.queue) > 0 {
+		m.mu.Unlock()
+		return
+	}
+	cb := m.onBatchCompleted
+	if cb == nil || len(m.batchCompleted) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	completed := make([]EpisodeRow, 0, len(m.batchCompleted))
+	completedIDs := make(map[string]struct{}, len(m.batchCompleted))
+	for id, row := range m.batchCompleted {
+		completed = append(completed, row)
+		completedIDs[id] = struct{}{}
+	}
+	failedCount := len(m.batchFailed)
+	clear(m.batchCompleted)
+	clear(m.batchFailed)
+	m.mu.Unlock()
+
+	m.bgWG.Go(func() {
+		info := m.buildBatchCompletedInfo(completed, completedIDs, failedCount)
+		cb(info)
+	})
+}
+
+func (m *Manager) buildBatchCompletedInfo(completed []EpisodeRow, completedIDs map[string]struct{}, failedCount int) BatchCompletedInfo {
+	type taskDirAgg struct {
+		path          string
+		name          string
+		uploadedCount int
+		excludeSet    map[string]struct{}
+	}
+	byKey := make(map[string]*taskDirAgg)
+	for _, row := range completed {
+		dir := strings.TrimSpace(row.Directory)
+		if dir == "" {
+			continue
+		}
+		taskDirPath := filepath.Clean(filepath.Dir(dir))
+		key := pathCompareKey(taskDirPath)
+		agg, ok := byKey[key]
+		if !ok {
+			name := strings.TrimSpace(row.Task)
+			if name == "" {
+				name = filepath.Base(taskDirPath)
+			}
+			agg = &taskDirAgg{
+				path:       taskDirPath,
+				name:       name,
+				excludeSet: make(map[string]struct{}),
+			}
+			byKey[key] = agg
+		}
+		agg.uploadedCount++
+	}
+
+	// 扫描当前库中同任务目录下的其余条目：凡尚未完成 OSS 上传的（待质检/不合格/失败），统一加入排除清单，防止网盘提前传走
+	libSnap := m.library.Snapshot()
+	for _, ep := range libSnap.Episodes {
+		epDir := strings.TrimSpace(ep.Directory)
+		if epDir == "" {
+			continue
+		}
+		taskKey := pathCompareKey(filepath.Clean(filepath.Dir(epDir)))
+		agg, ok := byKey[taskKey]
+		if !ok {
+			continue
+		}
+		if ep.Uploaded {
+			continue
+		}
+		if _, doneInBatch := completedIDs[ep.ID]; doneInBatch {
+			continue
+		}
+		subName := filepath.Base(filepath.Clean(epDir))
+		if subName != "" && subName != "." && subName != ".." {
+			agg.excludeSet[subName] = struct{}{}
+		}
+	}
+
+	taskDirs := make([]BatchCompletedTaskDir, 0, len(byKey))
+	for _, agg := range byKey {
+		excludes := make([]string, 0, len(agg.excludeSet))
+		for name := range agg.excludeSet {
+			excludes = append(excludes, name)
+		}
+		sort.Strings(excludes)
+		taskDirs = append(taskDirs, BatchCompletedTaskDir{
+			TaskDirPath:    agg.path,
+			TaskDirName:    agg.name,
+			UploadedCount:  agg.uploadedCount,
+			ExcludeSubdirs: excludes,
+		})
+	}
+	sort.Slice(taskDirs, func(i, j int) bool {
+		return taskDirs[i].TaskDirPath < taskDirs[j].TaskDirPath
+	})
+
+	return BatchCompletedInfo{
+		CompletedEpisodes: len(completed),
+		FailedEpisodes:    failedCount,
+		TaskDirs:          taskDirs,
+	}
+}
+
 // notifyManualReviewed 在手动质检（pass / fail / pending）落盘成功后触发统计同步回调
 func (m *Manager) notifyManualReviewed(
 	row EpisodeRow,
@@ -4724,10 +4905,10 @@ func (m *Manager) syncLibraryToStatsStore(snap LibrarySnapshot) {
 			ValidationError:  row.Error,
 		})
 	}
-	if len(items) == 0 {
-		return
+	if len(items) > 0 {
+		_ = m.store.SyncUploadLibraryBatch(items)
 	}
-	_ = m.store.SyncUploadLibraryBatch(items)
+	m.notifyLibrarySynced(snap)
 }
 
 // syncManualReviewToStore 将手动质检状态与 review_sync 错误实时写入本地 SQLite

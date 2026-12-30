@@ -37,6 +37,16 @@ Schema v3 在 v2 基础上将原本塞在 `upload_accounts` 里的多条目大 J
 | `upload_records` | `id` (自增) + 唯一索引 `(source_id, upload_id)` | 上传任务全量审计与 JSON 表：记录任务元信息、`status`（`authorized`/`uploading`/`completed`/`error`）、`resumed`、`file_count`、`total_bytes`、`duration_seconds`、`elapsed_ms`、增量同步序号 `sync_seq`（配索引 `idx_upload_records_sync_seq`），以及完整的 `meta_json`、`qc_record_json`、`manifest_json`、`receipt_json` |
 | `upload_metadata_backups` | `id` (自增) | 元数据防损两阶段日志与云端恢复备份表：替代原 `metadata-recovery/` 散落 JSON 文件，按 `directory_hash + backup_kind`（`pending_save`/`before_qc`/`cloud_meta_recovery`/`cloud_quality_recovery`）追踪 `before_*`/`after_*` 文本与审计 JSON |
 
+### 1.3 网盘上传域（5 张，无损扩展，详见 [netdisk-upload.md](netdisk-upload.md)）
+
+| 表名 | 主键 | 核心用途 |
+| --- | --- | --- |
+| `netdisk_settings` | `key` | 键值表：保存网盘全局配置 JSON（含自动接力开关、默认云端路径与哈希去重开关）、AES-256-GCM 凭据主密钥（`enc_key`）、可选自定义 SDK 凭据与安全退出续传点（`resume_state`） |
+| `netdisk_accounts` | `id` (UUID) | 多网盘账号表：支持密码登录与 AK/SK 两种模式，密码与 SecretKey 密文存储且留空更新保留原密文，支持一键切换活跃账号 |
+| `netdisk_bookmarks` | `id` | 常用云端目标目录书签表（含 `remote_space` 与 `remote_file_id`，默认预置 `/backup` 书签） |
+| `netdisk_task_records` | `id` (自增) | 网盘同步目录与上传历史任务记录及进度快照，支持筛选与 CSV 导出 |
+| `netdisk_file_hashes` | `(content_sha256, dest_key)` | **网盘已上传文件哈希去重表**：记录主 `*FIN.mcap` 的全量 SHA-256 与 MD5（对齐 SiMiYun 云端 `NeedHash`），支持跨重命名/跨目录/跨批次识别并跳过重复上传 |
+
 ---
 
 ## 2. 与 MCAP-Inspector（exe）持久化逻辑对照表

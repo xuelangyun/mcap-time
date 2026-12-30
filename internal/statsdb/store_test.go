@@ -253,8 +253,8 @@ func TestSchemaCommentsAndMultiBatchAppend(t *testing.T) {
 			t.Fatalf("表 %s 缺少 SQL 中文注释", name)
 		}
 	}
-	if tableCount != 15 {
-		t.Fatalf("期望 15 张业务表，实际 %d", tableCount)
+	if tableCount != 20 {
+		t.Fatalf("期望 20 张业务表（15 张核心/上传表 + 5 张网盘上传表），实际 %d", tableCount)
 	}
 
 	// 第一批入库
@@ -339,8 +339,8 @@ func TestLegacyDatabaseAutoBackupAndRebuild(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
 		t.Fatalf("统计表数量失败: %v", err)
 	}
-	if tableCount != 15 {
-		t.Fatalf("重建后期望 15 张表，实际 %d", tableCount)
+	if tableCount != 20 {
+		t.Fatalf("重建后期望 20 张表，实际 %d", tableCount)
 	}
 
 	entries, err := os.ReadDir(dir)

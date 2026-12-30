@@ -183,6 +183,23 @@ func (h *SSEHub) NotifyLog() {
 	}
 }
 
+// BroadcastCustomEvent 向全部在线 SSE 订阅客户端广播自定义事件（如网盘自动接力状态 netdisk_handoff）
+func (h *SSEHub) BroadcastCustomEvent(eventName string, payload any) {
+	if h == nil || eventName == "" {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	frame := encodeSSEFrame(eventName, raw)
+	h.mu.Lock()
+	for cli := range h.clients {
+		h.sendFrameLocked(cli, frame)
+	}
+	h.mu.Unlock()
+}
+
 func (h *SSEHub) startLoop(ctx context.Context) {
 	h.once.Do(func() {
 		go h.run(ctx)

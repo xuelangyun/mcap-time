@@ -368,15 +368,102 @@ CREATE TABLE IF NOT EXISTS upload_directories (
   root_path TEXT NOT NULL UNIQUE,             -- 规范化后的采集根目录绝对路径
   added_at TEXT NOT NULL                      -- 添加时间（RFC3339）
 );
+
+-- 网盘上传键值配置表：存储网盘全局配置 JSON、AES 加密主密钥、SDK 凭据与安全退出续传点
+CREATE TABLE IF NOT EXISTS netdisk_settings (
+  key TEXT PRIMARY KEY,                       -- 配置键（netdisk_config/enc_key/sdk_client_id/sdk_client_secret_enc/resume_state）
+  value TEXT NOT NULL DEFAULT '',             -- 配置值或密文载荷
+  updated_at INTEGER NOT NULL                 -- 最近更新时间戳（Unix 秒）
+);
+
+-- 网盘保存账号表：支持多网盘账号管理，密码与 SecretKey 使用 AES-256-GCM 加密落盘
+CREATE TABLE IF NOT EXISTS netdisk_accounts (
+  id TEXT PRIMARY KEY,                        -- 账号唯一标识（UUID）
+  name TEXT NOT NULL,                         -- 账号展示备注名
+  endpoint TEXT NOT NULL,                     -- 网盘服务端地址（必须包含 /v8 前缀）
+  auth_mode TEXT NOT NULL DEFAULT 'pwd',      -- 认证模式（pwd=账号密码/aksk=AccessKey+SecretKey）
+  username TEXT NOT NULL DEFAULT '',          -- 登录用户名/邮箱/手机号
+  password_enc TEXT NOT NULL DEFAULT '',      -- AES-256-GCM 加密后的登录密码
+  tenant_code TEXT NOT NULL DEFAULT '',       -- 多租户企业码（TenantCode）
+  tenant_id INTEGER NOT NULL DEFAULT 0,       -- 可选数字租户 ID（TenantId）
+  account_type TEXT NOT NULL DEFAULT 'account', -- 账号类型（account/email/phone）
+  country_code TEXT NOT NULL DEFAULT '+86',   -- 手机号国家区号（默认 +86）
+  access_key TEXT NOT NULL DEFAULT '',        -- AK/SK 模式下的 AccessKey
+  secret_key_enc TEXT NOT NULL DEFAULT '',    -- AES-256-GCM 加密后的 SecretKey
+  client_uuid TEXT NOT NULL DEFAULT '',       -- 设备唯一标识（ClientUUID）
+  proxy_http TEXT NOT NULL DEFAULT '',        -- 上游 HTTP 代理地址（可选）
+  proxy_https TEXT NOT NULL DEFAULT '',       -- 上游 HTTPS 代理地址（可选）
+  no_proxy TEXT NOT NULL DEFAULT '127.0.0.1,localhost', -- 不走代理的域名/地址列表
+  is_active INTEGER NOT NULL DEFAULT 0,       -- 是否为当前活跃账号（0/1）
+  last_used_at INTEGER NOT NULL DEFAULT 0,    -- 最近使用时间（Unix 秒）
+  created_at INTEGER NOT NULL                 -- 创建时间（Unix 秒）
+);
+
+-- 网盘常用云端目录书签表：保存高频上传目标云端目录与 FileId
+CREATE TABLE IF NOT EXISTS netdisk_bookmarks (
+  id TEXT PRIMARY KEY,                        -- 书签唯一标识
+  name TEXT NOT NULL,                         -- 书签显示名称
+  remote_path TEXT NOT NULL DEFAULT '',       -- 云端目录路径（如 /backup）
+  remote_file_id INTEGER NOT NULL DEFAULT -1, -- 云端目录 FileId（-1 表示按路径解析）
+  remote_space TEXT NOT NULL DEFAULT 'all',   -- 所属空间（all/org/group/shared）
+  is_library INTEGER NOT NULL DEFAULT 0,      -- 是否为资料库目录（0/1）
+  note TEXT NOT NULL DEFAULT '',              -- 书签备注说明
+  created_at INTEGER NOT NULL                 -- 创建时间（Unix 秒）
+);
+
+-- 网盘上传与同步历史任务表：持久化每次网盘目录同步或单次批量上传记录及进度快照
+CREATE TABLE IF NOT EXISTS netdisk_task_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,       -- 任务记录自增主键
+  task_type TEXT NOT NULL,                    -- 任务类型（sync_up/sync_both/sync_down/upload）
+  source_path TEXT NOT NULL,                  -- 本地源目录或源文件路径
+  dest_path TEXT NOT NULL,                    -- 云端目标路径（含空间与目录 ID 标签）
+  remote_file_id INTEGER NOT NULL DEFAULT -1, -- 云端目标目录 FileId
+  status TEXT NOT NULL DEFAULT 'created',     -- 任务状态（created/scanning/transferring/listening/completed/failed/stopped/deleted）
+  progress INTEGER NOT NULL DEFAULT 0,        -- 持久化进度百分比（0..100）
+  total_files INTEGER NOT NULL DEFAULT 0,     -- 总文件数
+  finished_files INTEGER NOT NULL DEFAULT 0,  -- 已完成文件数
+  total_bytes INTEGER NOT NULL DEFAULT 0,     -- 总字节数
+  finished_bytes INTEGER NOT NULL DEFAULT 0,  -- 已完成字节数
+  last_speed INTEGER NOT NULL DEFAULT 0,      -- 最近一次记录速度（B/s）
+  message TEXT NOT NULL DEFAULT '',           -- 状态描述或错误提示
+  created_at INTEGER NOT NULL,                -- 创建时间（Unix 秒）
+  updated_at INTEGER NOT NULL,                -- 最近更新时间（Unix 秒）
+  finished_at INTEGER NOT NULL DEFAULT 0      -- 完成时间（Unix 秒，未完成为 0）
+);
+
+CREATE INDEX IF NOT EXISTS idx_netdisk_task_records_updated ON netdisk_task_records(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_netdisk_task_records_source ON netdisk_task_records(source_path, task_type);
+
+-- 网盘已上传文件哈希去重表：记录已上传到网盘的主文件 SHA-256 与 MD5，用于跨重命名/跨批次识别重复上传
+CREATE TABLE IF NOT EXISTS netdisk_file_hashes (
+  content_sha256 TEXT NOT NULL,               -- 主数据文件（*FIN.mcap）全量 SHA-256（小写十六进制，本地内容去重主键）
+  content_md5 TEXT NOT NULL DEFAULT '',       -- 主数据文件全量 MD5（小写十六进制，与 SiMiYun v8 云端 NeedHash 对齐）
+  dest_key TEXT NOT NULL DEFAULT '',          -- 目标网盘归属键（endpoint|space|dest_path_or_id）
+  episode_id TEXT NOT NULL DEFAULT '',        -- 数据目录唯一标识（UUID 文件夹名）
+  task_dir TEXT NOT NULL DEFAULT '',          -- 所属任务目录名
+  file_name TEXT NOT NULL DEFAULT '',         -- 主 FIN.mcap 文件名
+  file_size INTEGER NOT NULL DEFAULT 0,       -- 主 FIN.mcap 字节数
+  file_mtime_ms REAL NOT NULL DEFAULT 0,      -- 主 FIN.mcap 修改时间（毫秒）
+  remote_path TEXT NOT NULL DEFAULT '',       -- 网盘云端目标路径
+  remote_file_id INTEGER NOT NULL DEFAULT 0,  -- 网盘文件或目录 FileId
+  source TEXT NOT NULL DEFAULT 'local_sync',  -- 登记来源（local_sync=本机网盘上传完成 / cloud_hash=云端 NeedHash 命中）
+  uploaded_at INTEGER NOT NULL,               -- 登记时间戳（Unix 秒）
+  PRIMARY KEY (content_sha256, dest_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_netdisk_file_hashes_md5 ON netdisk_file_hashes(content_md5, dest_key);
+CREATE INDEX IF NOT EXISTS idx_netdisk_file_hashes_episode ON netdisk_file_hashes(episode_id);
 `
 
 // Store 封装 SQLite 数据库连接及人员时长统计持久化操作
 type Store struct {
-	db          *sql.DB      // SQLite 数据库连接
-	dbPath      string       // 数据库文件路径
-	syncSeq     atomic.Int64 // 本地单调递增变更序号（用于云端 PostgreSQL 增量同步水位）
-	hookMu      sync.RWMutex // 保护同步脏通知回调的读写锁
-	onSyncDirty func()       // 本地写入变更后触发的异步同步唤醒回调
+	db            *sql.DB      // SQLite 数据库连接
+	dbPath        string       // 数据库文件路径
+	syncSeq       atomic.Int64 // 本地单调递增变更序号（用于云端 PostgreSQL 增量同步水位）
+	hookMu        sync.RWMutex // 保护同步脏通知回调的读写锁
+	onSyncDirty   func()       // 本地写入变更后触发的异步同步唤醒回调
+	netdiskMu     sync.RWMutex // 保护网盘配置与凭据表并发读写
+	netdiskEncKey []byte       // 网盘账号密文存储使用的 32 字节 AES-256-GCM 密钥
 }
 
 // SetOnSyncDirty 注册本地统计/上传数据变更后的异步唤醒回调（供云端 PostgreSQL 同步器使用）
@@ -785,6 +872,10 @@ func Open(dbPath string) (*Store, error) {
 	if err := store.initSyncSeq(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("初始化本地增量同步序号失败: %w", err)
+	}
+	if err := store.ensureNetdiskDefaults(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("初始化网盘上传默认配置失败: %w", err)
 	}
 	return store, nil
 }

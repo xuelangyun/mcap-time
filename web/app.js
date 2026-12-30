@@ -10,6 +10,8 @@ let statsController = null;
 let statsControllerPromise = null;
 let uploadController = null;
 let uploadControllerPromise = null;
+let netdiskController = null;
+let netdiskControllerPromise = null;
 let detailRenderPending = false;
 
 const videoController = createVideoController({ el, showError });
@@ -56,6 +58,7 @@ const updaterController = createUpdaterController({
     }
     uploadController?.closeQcDialog?.();
     uploadController?.closeEvents?.();
+    netdiskController?.closeEvents?.();
   }
 });
 
@@ -67,6 +70,7 @@ async function init() {
   setupDialogLightDismissFallback(el.scheduleDialog);
   setupDialogLightDismissFallback(el.uploadSettingsDialog);
   setupDialogLightDismissFallback(el.uploadOssConfigDialog);
+  setupDialogLightDismissFallback(el.netdiskSettingsDialog);
   setupDialogLightDismissFallback(el.updateDialog);
   void updaterController.init();
 
@@ -85,6 +89,13 @@ async function init() {
     }
     if (typeof cfg.uploadActiveCount === "number") {
       state.uploadActiveCount = cfg.uploadActiveCount;
+    }
+    if (typeof cfg.netdiskActiveCount === "number") {
+      state.netdiskActiveCount = cfg.netdiskActiveCount;
+      if (el.netdiskActiveBadge) {
+        el.netdiskActiveBadge.textContent = String(cfg.netdiskActiveCount);
+        el.netdiskActiveBadge.hidden = cfg.netdiskActiveCount <= 0;
+      }
     }
     if (cfg.dbPath) {
       el.dbPathNote.textContent = `SQLite: ${cfg.dbPath}`;
@@ -113,9 +124,10 @@ function bindEvents() {
       return;
     }
     const cfg = await fetch("/api/config", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
-    const activeUploads = cfg?.uploadActiveCount ?? state.uploadActiveCount ?? 0;
+    const activeUploads = (cfg?.uploadActiveCount ?? state.uploadActiveCount ?? 0)
+      + (cfg?.netdiskActiveCount ?? state.netdiskActiveCount ?? 0);
     if (activeUploads > 0) {
-      el.shutdownUploadWarn.textContent = `当前仍有 ${activeUploads} 条数据正在上传，退出将安全暂停传输并保留断点，下次可自动续传。`;
+      el.shutdownUploadWarn.textContent = `当前仍有 ${activeUploads} 项上传/网盘任务正在进行，安全退出将暂停传输并保存断点，下次启动可自动续传。`;
       el.shutdownUploadWarn.hidden = false;
     } else {
       el.shutdownUploadWarn.hidden = true;
@@ -616,11 +628,11 @@ async function requestSafeShutdown() {
 
   state.shutdownInProgress = true;
   el.shutdownConfirmBtn.disabled = true;
-  el.shutdownConfirmBtn.textContent = "正在安全退出…";
+  el.shutdownConfirmBtn.textContent = "正在退出守护进程与服务…";
   el.shutdownError.hidden = true;
   el.shutdownError.textContent = "";
 
-  // 先释放正在播放的视频请求并断开上传页 SSE 长连接，避免退出时阻塞服务关闭。
+  // 先释放正在播放的视频请求并断开上传页与网盘页 SSE 长连接，避免退出时阻塞服务关闭。
   if (el.videoDialog.open) {
     el.videoDialog.close();
   } else {
@@ -628,6 +640,7 @@ async function requestSafeShutdown() {
   }
   uploadController?.closeQcDialog?.();
   uploadController?.closeEvents?.();
+  netdiskController?.closeEvents?.();
 
   try {
     const resp = await fetch("/api/shutdown", {
@@ -828,7 +841,16 @@ async function ensureUploadController() {
           formatHMS,
           formatBytes,
           QC_LABELS,
-          playFileLeftEye: videoController.playFileLeftEye
+          playFileLeftEye: videoController.playFileLeftEye,
+          openNetdiskSettings: async (pane = "transfer") => {
+            const nd = await ensureNetdiskController();
+            await nd.openSettings(pane);
+          },
+          onNetdiskHandoff: async (payload) => {
+            await switchTab("netdisk");
+            const nd = await ensureNetdiskController();
+            nd.switchSubView(payload?.targetView || "progress", payload?.message || "");
+          }
         });
         await uploadController.init();
         return uploadController;
@@ -841,11 +863,44 @@ async function ensureUploadController() {
   return uploadControllerPromise;
 }
 
+// 首次进入网盘上传页签时才下载并初始化网盘模块。
+async function ensureNetdiskController() {
+  if (!netdiskControllerPromise) {
+    netdiskControllerPromise = import("./js/netdisk.js")
+      .then(async ({ createNetdiskController }) => {
+        netdiskController = createNetdiskController({
+          state,
+          el,
+          formatBytes,
+          getScanPaths: () => state.paths.slice(),
+          onConfigSynced: (cfg) => {
+            uploadController?.syncNetdiskAutoUploadUI?.(cfg);
+          },
+          onRequestShutdown: () => {
+            if (el.exitBtn && !el.exitBtn.hidden) {
+              el.exitBtn.click();
+            } else {
+              void requestSafeShutdown();
+            }
+          }
+        });
+        await netdiskController.init();
+        return netdiskController;
+      })
+      .catch((err) => {
+        netdiskControllerPromise = null;
+        throw err;
+      });
+  }
+  return netdiskControllerPromise;
+}
+
 function bindTabEvents() {
-  const tabBtns = [el.tabScanBtn, el.tabStatsBtn, el.tabUploadBtn];
+  const tabBtns = [el.tabScanBtn, el.tabStatsBtn, el.tabUploadBtn, el.tabNetdiskBtn].filter(Boolean);
   el.tabScanBtn.addEventListener("click", () => switchTab("scan"));
   el.tabStatsBtn.addEventListener("click", () => switchTab("stats"));
   el.tabUploadBtn.addEventListener("click", () => switchTab("upload"));
+  el.tabNetdiskBtn?.addEventListener("click", () => switchTab("netdisk"));
   tabBtns.forEach((tabBtn, index) => {
     tabBtn.addEventListener("keydown", (evt) => {
       if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
@@ -863,9 +918,11 @@ async function switchTab(tab) {
   el.tabScanBtn.setAttribute("aria-selected", String(tab === "scan"));
   el.tabStatsBtn.setAttribute("aria-selected", String(tab === "stats"));
   el.tabUploadBtn.setAttribute("aria-selected", String(tab === "upload"));
+  el.tabNetdiskBtn?.setAttribute("aria-selected", String(tab === "netdisk"));
   el.scanPanel.hidden = tab !== "scan";
   el.statsPanel.hidden = tab !== "stats";
   el.uploadPanel.hidden = tab !== "upload";
+  if (el.netdiskPanel) el.netdiskPanel.hidden = tab !== "netdisk";
   if (tab === "stats") {
     try {
       const stats = await ensureStatsController();
@@ -882,6 +939,15 @@ async function switchTab(tab) {
       } catch (err) {
         el.uploadErrorBanner.textContent = err.message || "加载上传模块失败";
         el.uploadErrorBanner.hidden = false;
+      }
+    } else if (tab === "netdisk") {
+      try {
+        await ensureNetdiskController();
+      } catch (err) {
+        if (el.ndErrorBanner) {
+          el.ndErrorBanner.textContent = err.message || "加载网盘上传模块失败";
+          el.ndErrorBanner.hidden = false;
+        }
       }
     }
   }

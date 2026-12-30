@@ -1,0 +1,533 @@
+package netdisk
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"testing"
+
+	"mcap-time/internal/statsdb"
+)
+
+func openTestStore(t *testing.T) *statsdb.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	st, err := statsdb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestNetdiskStorePersistenceAndSecretEncryption(t *testing.T) {
+	st := openTestStore(t)
+
+	cfg := st.GetNetdiskConfig()
+	if cfg.DaemonPort != statsdb.DefaultNetdiskDaemonPort() {
+		t.Fatalf("默认端口不匹配: got %d", cfg.DaemonPort)
+	}
+	if cfg.UploadRouteMode != "public" {
+		t.Fatalf("默认路由模式应为 public, got %q", cfg.UploadRouteMode)
+	}
+	if len(cfg.Bookmarks) == 0 {
+		t.Fatalf("应自动初始化默认 /backup 书签")
+	}
+
+	saved, err := st.SaveNetdiskAccount(statsdb.NetdiskAccount{
+		Name:       "测试网盘",
+		Endpoint:   "https://disk.simiyun.cn/v8",
+		AuthMode:   "pwd",
+		Username:   "tester",
+		Password:   "super-secret-123",
+		TenantCode: "T001",
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("保存网盘账号失败: %v", err)
+	}
+	if saved.Password != "" || !saved.HasPassword {
+		t.Fatalf("返回结果应脱敏且标记 HasPassword=true")
+	}
+
+	// 留空密码更新账号不应覆盖原密文
+	updated, err := st.SaveNetdiskAccount(statsdb.NetdiskAccount{
+		ID:         saved.ID,
+		Name:       "测试网盘-改名",
+		Endpoint:   "https://disk.simiyun.cn/v8",
+		AuthMode:   "pwd",
+		Username:   "tester",
+		Password:   "",
+		TenantCode: "T001",
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("留空密码更新账号失败: %v", err)
+	}
+	if !updated.HasPassword {
+		t.Fatalf("留空密码更新后 HasPassword 应保持 true")
+	}
+
+	dec, err := st.GetNetdiskAccountWithSecrets(saved.ID)
+	if err != nil {
+		t.Fatalf("解密账号失败: %v", err)
+	}
+	if dec.Password != "super-secret-123" || dec.Name != "测试网盘-改名" {
+		t.Fatalf("解密后的密码或名称不符合预期: name=%q pwd=%q", dec.Name, dec.Password)
+	}
+
+	// 验证安全退出续传点存取
+	if err := st.SaveNetdiskResumeState(statsdb.NetdiskResumeState{
+		ActiveFolders: []string{`E:\data_original`},
+		ResumeUpload:  true,
+		CleanExit:     true,
+	}); err != nil {
+		t.Fatalf("保存续传点失败: %v", err)
+	}
+	rs, err := st.LoadNetdiskResumeState()
+	if err != nil || rs == nil || !rs.ResumeUpload || len(rs.ActiveFolders) != 1 {
+		t.Fatalf("读取续传点异常: %+v err=%v", rs, err)
+	}
+	if err := st.ClearNetdiskResumeState(); err != nil {
+		t.Fatalf("清理续传点失败: %v", err)
+	}
+	if rs2, _ := st.LoadNetdiskResumeState(); rs2 != nil {
+		t.Fatalf("清理后续传点应为空")
+	}
+}
+
+func TestFlexStringAndCloudPathNormalization(t *testing.T) {
+	var task TransferTask
+	raw := `{"TaskId":12,"Direction":1,"RemoteFileId":9988,"TaskState":"running","Progress":42.5}`
+	if err := json.Unmarshal([]byte(raw), &task); err != nil {
+		t.Fatalf("解析 FlexString 失败: %v", err)
+	}
+	if task.Direction != "1" || task.RemoteFileID != "9988" || task.TaskState != "running" {
+		t.Fatalf("FlexString 解析值异常: %+v", task)
+	}
+
+	if got := CleanCloudPath("/全部文件/项目A/子目录/"); got != "/项目A/子目录" {
+		t.Fatalf("CleanCloudPath 结果异常: got %q", got)
+	}
+	if got := FormatCloudRecordPath("org", "/星途旗航/叠衣服", 1024); got != "[部门空间] /星途旗航/叠衣服 (#1024)" {
+		t.Fatalf("FormatCloudRecordPath 结果异常: got %q", got)
+	}
+}
+
+func TestRouteProxyHotSwitchAndManagerBatchFlow(t *testing.T) {
+	st := openTestStore(t)
+
+	// 模拟本机 file-sync 守护进程 HTTP 接口
+	var proxyCalled bool
+	var createdFolder CreateFolderInput
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/networkProxy":
+			proxyCalled = true
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		case "/api/folder/create":
+			_ = json.NewDecoder(r.Body).Decode(&createdFolder)
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"LocalRootPath":"D:\\demo","FolderStatus":"created"}}`))
+		case "/api/folder/start":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"LocalRootPath":"D:\\demo","FolderStatus":"scanning"}}`))
+		case "/api/folder/list":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":[]}`))
+		case "/api/file/list":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"TransferDetail":{},"TaskList":[]}}`))
+		case "/api/edit-local/logout":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"Ready":true,"Outstanding":[]}}`))
+		case "/api/file-session/listRunningSessions":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":[]}`))
+		case "/api/logout", "/api/stop":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		}
+	}))
+	defer mockDaemon.Close()
+
+	u, err := url.Parse(mockDaemon.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+	_, err = st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = u.Hostname()
+		c.DaemonPort = port
+		c.AutoManage = false
+		c.AutoLogin = false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:     st,
+		StateDir:  t.TempDir(),
+		AutoStart: false,
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer mgr.Cancel()
+
+	cfg, applied, _, err := mgr.SwitchUploadRoute(context.Background(), "hosts", statsdb.DefaultNetdiskHostMappings())
+	if err != nil {
+		t.Fatalf("切换内网 Hosts 路由失败: %v", err)
+	}
+	if cfg.UploadRouteMode != "hosts" || !applied || !proxyCalled {
+		t.Fatalf("路由热切换未生效: mode=%s applied=%v proxyCalled=%v", cfg.UploadRouteMode, applied, proxyCalled)
+	}
+
+	results, okCnt := mgr.BatchCreateFolders(context.Background(), []BatchFolderItem{
+		{
+			SyncMode:         1,
+			LocalRootPath:    `D:\demo`,
+			RemoteRootPath:   "/backup/demo",
+			RemoteRootPathID: -1,
+			AutoBackup:       true,
+			AutoCreatePath:   true,
+			AutoStart:        true,
+		},
+	})
+	if okCnt != 1 || len(results) != 1 || !results[0].OK {
+		t.Fatalf("批量创建目录任务失败: ok=%d results=%+v", okCnt, results)
+	}
+	if createdFolder.SyncMode != 1 || createdFolder.RemoteRootPath != "/backup/demo" {
+		t.Fatalf("发往守护进程的 CreateFolderInput 不匹配: %+v", createdFolder)
+	}
+
+	recs, total, err := st.ListNetdiskTaskRecords(statsdb.NetdiskTaskRecordFilter{Limit: 10})
+	if err != nil || total != 1 || len(recs) != 1 || recs[0].TaskType != "sync_up" {
+		t.Fatalf("历史任务记录落库异常: total=%d recs=%+v err=%v", total, recs, err)
+	}
+}
+
+func TestAssignedHashDedupAndAutoUploadAfterOSS(t *testing.T) {
+	st := openTestStore(t)
+
+	// 构造真实临时任务目录与两条数据（ep1 与 ep2 内容完全相同模拟重复上传，ep3 为未传 OSS 条目）
+	root := t.TempDir()
+	taskDir := filepath.Join(root, "PRT-584_site_006_op11")
+	ep1Dir := filepath.Join(taskDir, "20261230_100001_ep1")
+	ep2Dir := filepath.Join(taskDir, "20261230_100002_ep2_renamed")
+	ep3Dir := filepath.Join(taskDir, "20261230_100003_ep3_pending")
+	for _, d := range []string{ep1Dir, ep2Dir, ep3Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := []byte("mcap-identical-video-payload-for-hash-dedup")
+	ep1File := filepath.Join(ep1Dir, "data.FIN.mcap")
+	ep2File := filepath.Join(ep2Dir, "data_copy.FIN.mcap")
+	if err := os.WriteFile(ep1File, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep2File, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var createdFolders []CreateFolderInput
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/folder/list":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":[]}`))
+		case "/api/folder/create":
+			var in CreateFolderInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			createdFolders = append(createdFolders, in)
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"LocalRootPath":"` + filepath.ToSlash(in.LocalRootPath) + `","FolderStatus":"created"}}`))
+		case "/api/folder/start":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"FolderStatus":"scanning"}}`))
+		case "/api/file/list":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"TransferDetail":{},"TaskList":[]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		}
+	}))
+	defer mockDaemon.Close()
+
+	u, _ := url.Parse(mockDaemon.URL)
+	port, _ := strconv.Atoi(u.Port())
+	_, err := st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = u.Hostname()
+		c.DaemonPort = port
+		c.AutoManage = false
+		c.AutoLogin = false
+		c.AutoUploadAfterOSS = true
+		c.AutoUploadAllowFailures = false
+		c.HashDedupEnabled = true
+		c.AutoDestSpace = "all"
+		c.AutoDestPath = "/archive"
+		c.AutoDestFileID = -1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:        st,
+		StateDir:     t.TempDir(),
+		AutoStart:    false,
+		DisableProxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Cancel()
+
+	// 1. 数据上传扫描后自动分配 ep1（并附带未传的 ep3 作为排除项）
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          "PRT-584_site_006_op11/20261230_100001_ep1",
+				EpisodeID:   "20261230_100001_ep1",
+				TaskDir:     "PRT-584_site_006_op11",
+				TaskDirPath: taskDir,
+				Directory:   ep1Dir,
+				FileName:    "data.FIN.mcap",
+				FilePath:    ep1File,
+				FileSize:    int64(len(payload)),
+				Source:      "scan",
+			},
+		},
+		UnuploadedByTask: []TaskExcludeGroup{
+			{
+				TaskDirPath:    taskDir,
+				ExcludeSubdirs: []string{"20261230_100003_ep3_pending"},
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+
+	// 若开启不允许失败项，存在失败时应跳过自动上传
+	skipRes := mgr.TriggerAfterOSSBatch(context.Background(), OSSBatchCompletedInput{
+		CompletedEpisodes: 1,
+		FailedEpisodes:    1,
+	})
+	if skipRes.Status != "skipped_failures" {
+		t.Fatalf("存在失败项时应跳过自动接力，实际: %+v", skipRes)
+	}
+
+	// 无失败项时自动开始上传至设定路径，并自动排除未传的 ep3（要求零预哈希阻塞，直接交给 file-sync）
+	startRes := mgr.TriggerAfterOSSBatch(context.Background(), OSSBatchCompletedInput{
+		CompletedEpisodes: 1,
+		FailedEpisodes:    0,
+	})
+	if startRes.Status != "started" || startRes.StartedDirs != 1 || len(createdFolders) != 1 {
+		t.Fatalf("自动接力上传网盘失败: res=%+v folders=%+v", startRes, createdFolders)
+	}
+	if createdFolders[0].RemoteRootPath != "/archive/PRT-584_site_006_op11" {
+		t.Fatalf("网盘目标路径拼接错误: got %q", createdFolders[0].RemoteRootPath)
+	}
+	if !slices.Contains(createdFolders[0].ExcludePaths, "20261230_100003_ep3_pending") {
+		t.Fatalf("未排除待质检/未上传条目: excludes=%v", createdFolders[0].ExcludePaths)
+	}
+	// 验证上传前绝未读盘算哈希（fileHashCache 为空）
+	mgr.hashCacheMu.RLock()
+	preUploadCached := len(mgr.fileHashCache)
+	mgr.hashCacheMu.RUnlock()
+	if preUploadCached != 0 {
+		t.Fatalf("上传优先模式下开传前不应读盘算哈希，实际缓存了 %d 条", preUploadCached)
+	}
+
+	// 2. 模拟守护进程同步 100% 完成，触发零 I/O 去重记录入库
+	mgr.OnFoldersSnapshotUpdated([]FolderProgress{
+		{
+			FolderInfo: FolderInfo{
+				SyncMode:       1,
+				LocalRootPath:  taskDir,
+				RemoteRootPath: "/archive/PRT-584_site_006_op11",
+				FolderStatus:   "listening",
+				Progress:       100,
+				ExcludePaths:   []string{"20261230_100003_ep3_pending"},
+			},
+		},
+	})
+	if cnt := st.CountNetdiskFileHashes(); cnt != 1 {
+		t.Fatalf("同步完成后应登记 1 条去重记录，实际 %d", cnt)
+	}
+
+	// 3. 模拟重启清空内存队列后重新扫描同一条目 ep1：零 I/O 命中本地去重库并跳过上传
+	mgr.assignedMu.Lock()
+	clear(mgr.assigned)
+	mgr.assignedMu.Unlock()
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          "PRT-584_site_006_op11/20261230_100001_ep1",
+				EpisodeID:   "20261230_100001_ep1",
+				TaskDir:     "PRT-584_site_006_op11",
+				TaskDirPath: taskDir,
+				Directory:   ep1Dir,
+				FileName:    "data.FIN.mcap",
+				FilePath:    ep1File,
+				FileSize:    int64(len(payload)),
+				Source:      "scan",
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+	sameRes := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
+	if sameRes.Status != "all_duplicate" || sameRes.DuplicateCount != 1 {
+		t.Fatalf("重启后重扫已传条目应零 I/O 命中去重跳过上传，实际: %+v", sameRes)
+	}
+	mgr.hashCacheMu.RLock()
+	afterZeroIOCached := len(mgr.fileHashCache)
+	mgr.hashCacheMu.RUnlock()
+	if afterZeroIOCached != 0 {
+		t.Fatalf("零 I/O 去重不应触发磁盘哈希计算，实际缓存了 %d 条", afterZeroIOCached)
+	}
+
+	// 4. 若已有真实内容 SHA-256（来自 OSS 清单或手动核对），改名同内容副本 ep2 也应通过哈希识别为重复上传并跳过
+	sha1, md51, _, err := mgr.computeEpisodeDualHash(context.Background(), ep1File, ep1Dir, int64(len(payload)), 0)
+	if err != nil {
+		t.Fatalf("计算测试哈希失败: %v", err)
+	}
+	if err := st.UpsertNetdiskFileHash(statsdb.NetdiskFileHash{
+		ContentSHA256: sha1,
+		ContentMD5:    md51,
+		DestKey:       netdiskDestKey(st.GetNetdiskConfig()),
+		EpisodeID:     "20261230_100001_ep1",
+		TaskDir:       "PRT-584_site_006_op11",
+		FileName:      "data.FIN.mcap",
+		FileSize:      int64(len(payload)),
+		Source:        "local_sync",
+	}); err != nil {
+		t.Fatalf("写入真实哈希记录失败: %v", err)
+	}
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          "PRT-584_site_006_op11/20261230_100002_ep2_renamed",
+				EpisodeID:   "20261230_100002_ep2_renamed",
+				TaskDir:     "PRT-584_site_006_op11",
+				TaskDirPath: taskDir,
+				Directory:   ep2Dir,
+				FileName:    "data_copy.FIN.mcap",
+				FilePath:    ep2File,
+				FileSize:    int64(len(payload)),
+				Source:      "scan",
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+	_ = mgr.RecheckAssignedHashes(context.Background())
+	dedupRes := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
+	if dedupRes.Status != "all_duplicate" || dedupRes.DuplicateCount != 1 {
+		t.Fatalf("改名同内容文件经哈希核对后应命中去重跳过上传，实际: %+v", dedupRes)
+	}
+	if len(createdFolders) != 1 {
+		t.Fatalf("命中去重后不应再次创建上传任务，实际调用次数 %d", len(createdFolders))
+	}
+}
+
+func TestEnrichAssignedItemsWithFoldersAndFileCompleted(t *testing.T) {
+	st := openTestStore(t)
+	root := t.TempDir()
+	taskDir := filepath.Join(root, "PRT-584_site_006_op11")
+	ep1Dir := filepath.Join(taskDir, "20261230_100001_ep1")
+	ep2Dir := filepath.Join(taskDir, "20261230_100002_ep2")
+
+	items := []AssignedEpisodeItem{
+		{
+			ID:          "PRT-584_site_006_op11/20261230_100001_ep1",
+			EpisodeID:   "20261230_100001_ep1",
+			TaskDir:     "PRT-584_site_006_op11",
+			TaskDirPath: taskDir,
+			Directory:   ep1Dir,
+			FileName:    "data_1.FIN.mcap",
+			FileSize:    1024 * 1024,
+			Status:      "uploading",
+		},
+		{
+			ID:          "PRT-584_site_006_op11/20261230_100002_ep2",
+			EpisodeID:   "20261230_100002_ep2",
+			TaskDir:     "PRT-584_site_006_op11",
+			TaskDirPath: taskDir,
+			Directory:   ep2Dir,
+			FileName:    "data_2.FIN.mcap",
+			FileSize:    2048 * 1024,
+			Status:      "uploading",
+		},
+	}
+
+	folders := []FolderProgress{
+		{
+			FolderInfo: FolderInfo{
+				SyncMode:      1,
+				LocalRootPath: taskDir,
+				FolderStatus:  "transferring",
+			},
+			ActiveFiles: []ActiveFileItem{
+				{
+					Filename:   `20261230_100001_ep1\data_1.FIN.mcap`,
+					Speed:      12 * 1024 * 1024,
+					SpeedType:  "upload",
+					Progress:   64,
+					TaskStatus: "running",
+				},
+			},
+		},
+	}
+
+	enriched, sum := enrichAssignedItemsWithFolders(items, folders)
+	if len(enriched) != 2 || sum.Uploading != 2 {
+		t.Fatalf("汇总异常: len=%d sum=%+v", len(enriched), sum)
+	}
+	if enriched[0].TransferStage != "uploading" || enriched[0].Progress != 64 || enriched[0].SpeedBytesPerSecond != 12*1024*1024 || enriched[0].CurrentFile != "data_1.FIN.mcap" {
+		t.Fatalf("ep1 实时进度/速度未正确映射: %+v", enriched[0])
+	}
+	if enriched[1].TransferStage != "queued" || enriched[1].SpeedBytesPerSecond != 0 {
+		t.Fatalf("ep2 应处于排队上传状态: %+v", enriched[1])
+	}
+
+	// 验证单文件同步完成回调能实时把 ep1 跃迁为 uploaded 并登记去重记录
+	mgr, err := NewManager(ManagerOptions{
+		Store:        st,
+		StateDir:     t.TempDir(),
+		AutoStart:    false,
+		DisableProxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Cancel()
+
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          items[0].ID,
+				EpisodeID:   items[0].EpisodeID,
+				TaskDir:     items[0].TaskDir,
+				TaskDirPath: items[0].TaskDirPath,
+				Directory:   items[0].Directory,
+				FileName:    items[0].FileName,
+				FileSize:    items[0].FileSize,
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+	mgr.OnFileSyncCompleted(taskDir, `20261230_100001_ep1\data_1.FIN.mcap`)
+
+	snapItems, snapSum := mgr.snapshotAssigned()
+	if len(snapItems) != 1 || snapItems[0].Status != "uploaded" || snapItems[0].Progress != 100 || snapSum.Uploaded != 1 {
+		t.Fatalf("单文件完成后状态应实时跃迁为 uploaded: items=%+v sum=%+v", snapItems, snapSum)
+	}
+	if cnt := st.CountNetdiskFileHashes(); cnt != 1 {
+		t.Fatalf("单文件完成后应登记 1 条去重记录，实际 %d", cnt)
+	}
+}
+

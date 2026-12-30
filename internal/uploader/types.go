@@ -79,6 +79,21 @@ type ActualUploadCompletedInfo struct {
 	Receipt          UploadReceipt // .qc_upload.json 回执详情
 }
 
+// BatchCompletedTaskDir 描述本批次 OSS 上传完成的单个任务子目录及同目录下尚未上传的排除条目
+type BatchCompletedTaskDir struct {
+	TaskDirPath    string   // 任务目录绝对路径（如 E:\data_original\PRT-584_site_006_op11）
+	TaskDirName    string   // 任务目录名称
+	UploadedCount  int      // 本批次该任务目录下完成 OSS 上传的条目数
+	ExcludeSubdirs []string // 该任务目录下仍未完成 OSS 上传的条目子目录名（待质检/不合格/失败）
+}
+
+// BatchCompletedInfo 描述当前一批 OSS 上传队列全部结束后的汇总回调载荷
+type BatchCompletedInfo struct {
+	CompletedEpisodes int                     // 本批次实际上传完成的条目总数
+	FailedEpisodes    int                     // 本批次终态失败条目总数
+	TaskDirs          []BatchCompletedTaskDir // 已完成上传的任务子目录列表（已按路径去重排序）
+}
+
 // ManualReviewedInfo 描述单条数据手动质检（合格/不合格/撤销）后的统计同步信息
 type ManualReviewedInfo struct {
 	EpisodeID        string   // 数据文件夹名（uuid）
