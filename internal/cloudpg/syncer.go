@@ -83,13 +83,14 @@ type Manager struct {
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	mu                sync.RWMutex
-	pool              *pgxpool.Pool
-	schemaReady       bool
-	online            bool
-	lastSyncedAt      string
-	lastError         string
-	onlineClientCount int
+	mu                  sync.RWMutex
+	pool                *pgxpool.Pool
+	schemaReady         bool
+	online              bool
+	consecutiveFailures int
+	lastSyncedAt        string
+	lastError           string
+	onlineClientCount   int
 
 	syncMu sync.Mutex // 保证后台循环与手动 SyncNow 串行推进水位，不并发重复推同批数据
 }
@@ -286,9 +287,10 @@ func (m *Manager) runLoop() {
 
 			// 定时检查是否有尚未推送的本地变更或需要刷新实时速度/心跳（成功后才更新状态基线）
 			if rep, err := m.syncOnceWithReport(m.ctx, needHeartbeat); err != nil {
-				m.markOffline(err)
-				nextRetryAt = time.Now().Add(backoffSteps[0])
-				backoffIdx = 1
+				if m.recordQueryFailure(err) {
+					nextRetryAt = time.Now().Add(backoffSteps[0])
+					backoffIdx = 1
+				}
 			} else if needHeartbeat {
 				lastHeartbeat = time.Now()
 				prevHadActive = rep.ActiveUploads > 0 || len(rep.Items) > 0
@@ -348,6 +350,8 @@ func (m *Manager) ensurePool(ctx context.Context) (*pgxpool.Pool, error) {
 	return p, nil
 }
 
+const maxTransientPGTimeouts = 3
+
 func (m *Manager) markOffline(err error) {
 	errText := ""
 	if err != nil {
@@ -355,13 +359,53 @@ func (m *Manager) markOffline(err error) {
 	}
 	m.mu.Lock()
 	m.online = false
+	m.consecutiveFailures = maxTransientPGTimeouts
 	m.lastError = errText
+	m.mu.Unlock()
+}
+
+// recordQueryFailure 区分「带宽满载导致的偶发查询超时」与「连接真正断开」：
+// 在线状态下遇到 context.DeadlineExceeded 时需连续失败 3 次才熔断为离线，避免 1G 网口打满时误判整个 PG 离线。
+// 返回 true 表示当前已进入离线态。
+func (m *Manager) recordQueryFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return !m.isOnline()
+	}
+	isTimeout := errors.Is(err, context.DeadlineExceeded)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.online || !isTimeout {
+		m.online = false
+		m.consecutiveFailures = maxTransientPGTimeouts
+		m.lastError = err.Error()
+		return true
+	}
+	m.consecutiveFailures++
+	m.lastError = err.Error()
+	if m.consecutiveFailures >= maxTransientPGTimeouts {
+		m.online = false
+		return true
+	}
+	return false
+}
+
+func (m *Manager) recordQuerySuccess() {
+	m.mu.Lock()
+	m.consecutiveFailures = 0
+	if m.online {
+		m.lastError = ""
+	}
 	m.mu.Unlock()
 }
 
 func (m *Manager) markOnline(synced bool, onlineClients int) {
 	m.mu.Lock()
 	m.online = true
+	m.consecutiveFailures = 0
 	m.lastError = ""
 	if synced {
 		m.lastSyncedAt = time.Now().Format(time.RFC3339)

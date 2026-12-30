@@ -293,6 +293,15 @@ func main() {
 		defer cloudPG.Close()
 	}
 
+	// 将 PostgreSQL 内网互斥租约协调器注入网盘管理器：确保同一时间仅有一台客户端使用内网 Hosts，否则自动回落公网上传
+	if netdiskMgr != nil {
+		if cloudPG != nil {
+			netdiskMgr.SetIntranetLeaseCoordinator(pgNetdiskLeaseAdapter{pg: cloudPG})
+		} else {
+			netdiskMgr.SetIntranetLeaseCoordinator(netdisk.DisabledIntranetLeaseCoordinator())
+		}
+	}
+
 	shutdownRequested := make(chan struct{}, 1)
 	restartRequested := make(chan struct{}, 1)
 	updateMgr := selfupdate.NewManager(selfupdate.Config{
@@ -419,6 +428,41 @@ func main() {
 	}
 }
 
+
+// pgNetdiskLeaseAdapter 将 cloudpg.Manager 适配为 netdisk.IntranetLeaseCoordinator，避免包间直接耦合
+type pgNetdiskLeaseAdapter struct {
+	pg *cloudpg.Manager
+}
+
+func (a pgNetdiskLeaseAdapter) TryAcquireIntranetLease(ctx context.Context, ttl time.Duration) netdisk.IntranetLeaseResult {
+	r := a.pg.TryAcquireNetdiskIntranetLease(ctx, ttl)
+	return netdisk.IntranetLeaseResult{
+		PGOnline:       r.PGOnline,
+		Acquired:       r.Acquired,
+		HolderClientID: r.HolderClientID,
+		HolderHostname: r.HolderHostname,
+		HolderLocalIP:  r.HolderLocalIP,
+		ExpiresAt:      r.ExpiresAt,
+		Error:          r.Error,
+	}
+}
+
+func (a pgNetdiskLeaseAdapter) ReleaseIntranetLease(ctx context.Context) error {
+	return a.pg.ReleaseNetdiskIntranetLease(ctx)
+}
+
+func (a pgNetdiskLeaseAdapter) QueryIntranetLease(ctx context.Context) netdisk.IntranetLeaseResult {
+	r := a.pg.QueryNetdiskIntranetLease(ctx)
+	return netdisk.IntranetLeaseResult{
+		PGOnline:       r.PGOnline,
+		Acquired:       r.Acquired,
+		HolderClientID: r.HolderClientID,
+		HolderHostname: r.HolderHostname,
+		HolderLocalIP:  r.HolderLocalIP,
+		ExpiresAt:      r.ExpiresAt,
+		Error:          r.Error,
+	}
+}
 
 // resolveDefaultDBPath 解析默认 SQLite 数据库路径，优先放在可执行文件同目录
 func resolveDefaultDBPath(custom string) string {

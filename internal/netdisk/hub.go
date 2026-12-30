@@ -62,6 +62,8 @@ type SSEMessage struct {
 // HubMeta 描述附加到实时快照上的配置、账号与自动分配队列摘要
 type HubMeta struct {
 	RouteMode          string
+	EffectiveRouteMode string
+	IntranetLease      IntranetLeaseStatus
 	ActiveAccount      string
 	ActiveEndpoint     string
 	AutoDestLabel      string
@@ -754,6 +756,8 @@ func (h *Hub) buildSnapshotLocked(
 		DaemonAddr:         h.client.BaseURL(),
 		WSConnected:        h.wsConnected,
 		UploadRouteMode:    meta.RouteMode,
+		EffectiveRouteMode: meta.EffectiveRouteMode,
+		IntranetLease:      meta.IntranetLease,
 		ActiveAccount:      meta.ActiveAccount,
 		ActiveEndpoint:     meta.ActiveEndpoint,
 		AutoDestLabel:      meta.AutoDestLabel,

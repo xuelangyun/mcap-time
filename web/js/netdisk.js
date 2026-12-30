@@ -109,7 +109,7 @@ export function createNetdiskController({
     try {
       const res = await apiJSON("/api/netdisk/config");
       config = res.config || {};
-      renderRouteSwitch(config.uploadRouteMode || "public");
+      renderRouteSwitch(config.uploadRouteMode || "auto");
       renderAutoDestButton(config);
     } catch (err) {
       showError(err.message || "读取网盘配置失败");
@@ -131,7 +131,7 @@ export function createNetdiskController({
   }
 
   function renderRouteSwitch(mode) {
-    const norm = mode === "hosts" ? "hosts" : "public";
+    const norm = mode === "public" ? "public" : (mode === "hosts" ? "hosts" : "auto");
     el.ndRouteSwitch?.querySelectorAll("[data-nd-route]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.ndRoute === norm);
     });
@@ -187,7 +187,8 @@ export function createNetdiskController({
       el.ndAutoDestQuickBtn.style.color = "var(--primary)";
     }
 
-    renderRouteSwitch(snap.uploadRouteMode || config?.uploadRouteMode || "public");
+    const cfgMode = snap.uploadRouteMode || config?.uploadRouteMode || "auto";
+    renderRouteSwitch(cfgMode, snap.intranetLease);
     el.ndTopUpSpeed.textContent = `${formatBytes(snap.summary?.totalUploadSpeed || 0)}/s`;
 
     const assignedSum = snap.assignedSummary || {};
@@ -258,9 +259,30 @@ export function createNetdiskController({
       el.ndQueueDetail.textContent = `活跃目录 ${sum.activeFolders || 0} / ${sum.totalFolders || 0} · 待传文件 ${sum.uploadRemainFiles || 0}`;
     }
     if (el.ndRouteDetail) {
-      const routeText = (snap.uploadRouteMode || config?.uploadRouteMode) === "hosts" ? "内网 Hosts" : "公网 DNS";
+      const cfgMode = snap.uploadRouteMode || config?.uploadRouteMode || "auto";
+      const effMode = snap.effectiveRouteMode || (cfgMode === "public" ? "public" : "hosts");
+      const lease = snap.intranetLease || {};
+      let routeText = effMode === "hosts" ? "内网 1G" : "公网 2G";
+      if (effMode === "hosts" && lease.enabled && lease.heldBySelf) {
+        routeText = lease.pgOnline === false ? "内网 1G（宽限保活 · PG 较慢）" : "内网 1G（上传中 · 本机占用）";
+      } else if (lease.fallbackPublic) {
+        if (!lease.pgOnline) {
+          routeText = "公网 2G（PG 离线自动走公网）";
+        } else {
+          const holder = lease.holderHostname || lease.holderLocalIp || "其他机器";
+          routeText = `公网 2G（1G 内网正由 ${holder} 跑满）`;
+        }
+      } else if ((cfgMode === "auto" || cfgMode === "hosts") && lease.enabled && !lease.heldBySelf) {
+        if (lease.holderHostname || lease.holderLocalIp) {
+          const holder = lease.holderHostname || lease.holderLocalIp;
+          routeText = `自动分流待命（1G 内网正由 ${holder} 使用）`;
+        } else {
+          routeText = "自动分流待命（1G 内网空闲 · 其余走 2G 公网）";
+        }
+      }
       const destText = snap.autoDestLabel || "未设目标路径";
       el.ndRouteDetail.textContent = `线路: ${routeText} · ${destText}`;
+      el.ndRouteDetail.title = lease.message || el.ndRouteDetail.textContent;
     }
 
     // 右侧 5 列紧凑 KPI 卡（与「数据上传」完全一致）
@@ -499,7 +521,7 @@ export function createNetdiskController({
           method: "POST",
           body: JSON.stringify({ mode: btn.dataset.ndRoute })
         });
-        renderRouteSwitch(res.mode);
+        renderRouteSwitch(res.mode || "auto", res.intranetLease);
         showNotice(res.message || "上传线路已切换");
       } catch (err) {
         showError(err.message || "切换上传线路失败");

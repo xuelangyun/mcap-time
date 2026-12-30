@@ -206,7 +206,7 @@ func defaultNetdiskConfig() NetdiskConfig {
 		SDKTotalWorkers:  4,
 		SDKSQLiteCacheKB: 32768,
 		UploadConcLimit:  4,
-		UploadRouteMode:  "public",
+		UploadRouteMode:  "auto",
 		HostsMappings:    DefaultNetdiskHostMappings(),
 		AccountType:             "account",
 		CountryCode:             "+86",
@@ -320,8 +320,8 @@ func (s *Store) GetNetdiskConfig() NetdiskConfig {
 	if cfg.HostsMappings == nil {
 		cfg.HostsMappings = DefaultNetdiskHostMappings()
 	}
-	if cfg.UploadRouteMode != "hosts" {
-		cfg.UploadRouteMode = "public"
+	if cfg.UploadRouteMode != "hosts" && cfg.UploadRouteMode != "public" && cfg.UploadRouteMode != "auto" {
+		cfg.UploadRouteMode = "auto"
 	}
 	if strings.TrimSpace(cfg.DefaultScheduler) == "" {
 		cfg.DefaultScheduler = "@scheduler 00:00-23:59 60m"
@@ -361,8 +361,8 @@ func (s *Store) UpdateNetdiskConfig(fn func(*NetdiskConfig)) (NetdiskConfig, err
 	if cfg.DaemonPort <= 0 || cfg.DaemonPort > 65535 {
 		cfg.DaemonPort = DefaultNetdiskDaemonPort()
 	}
-	if cfg.UploadRouteMode != "hosts" {
-		cfg.UploadRouteMode = "public"
+	if cfg.UploadRouteMode != "hosts" && cfg.UploadRouteMode != "public" && cfg.UploadRouteMode != "auto" {
+		cfg.UploadRouteMode = "auto"
 	}
 	if strings.TrimSpace(cfg.AutoDestSpace) == "" {
 		cfg.AutoDestSpace = "all"

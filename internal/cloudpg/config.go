@@ -3,6 +3,7 @@ package cloudpg
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -23,12 +24,12 @@ const (
 	// DefaultPGPassword 默认云端 PostgreSQL 登录密码
 	DefaultPGPassword = "prt_galbot_task"
 
-	// DefaultConnectTimeout 建立云端 PG 连接的超时上限（断网时快速失败）
-	DefaultConnectTimeout = 4 * time.Second
-	// DefaultQueryTimeout 单次云端 PG 同步或查询语句超时上限
-	DefaultQueryTimeout = 8 * time.Second
-	// DefaultMaxConns 云端 PG 连接池最大连接数（多客户端共用时收紧至 2 控制总连接数）
-	DefaultMaxConns = 2
+	// DefaultConnectTimeout 建立云端 PG 连接的超时上限（兼顾满载带宽抖动与断网快速失败）
+	DefaultConnectTimeout = 6 * time.Second
+	// DefaultQueryTimeout 单次云端 PG 同步或查询语句超时上限（容忍 1G 网卡满载排队延迟）
+	DefaultQueryTimeout = 12 * time.Second
+	// DefaultMaxConns 云端 PG 连接池最大连接数（为心跳/同步、查询、网盘租约各留独立通道，避免互相排队）
+	DefaultMaxConns = 3
 )
 
 // DefaultDSN 返回内置开箱即用的云端 PostgreSQL 连接串
@@ -102,17 +103,23 @@ func TargetDialAddr(dsn string) string {
 	return fmt.Sprintf("%s:%d", DefaultPGHost, DefaultPGPort)
 }
 
-// NewPool 创建带超时控制与最大连接数限制的纯 Go pgxpool 连接池
+// NewPool 创建带常驻长连接保活、超时控制与最大连接数限制的纯 Go pgxpool 连接池
 func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(strings.TrimSpace(dsn))
 	if err != nil {
 		return nil, fmt.Errorf("解析 PostgreSQL 连接串失败: %w", err)
 	}
 	cfg.MaxConns = DefaultMaxConns
-	cfg.MinConns = 0
-	cfg.MaxConnIdleTime = 3 * time.Minute
-	cfg.HealthCheckPeriod = 30 * time.Second
+	// 保持 1 条常驻长连接，避免 1G 网口打满时临时重新执行 TCP+PG 多次握手导致建连超时
+	cfg.MinConns = 1
+	cfg.MaxConnIdleTime = 10 * time.Minute
+	cfg.HealthCheckPeriod = 45 * time.Second
 	cfg.ConnConfig.ConnectTimeout = DefaultConnectTimeout
+	dialer := &net.Dialer{
+		Timeout:   DefaultConnectTimeout,
+		KeepAlive: 15 * time.Second,
+	}
+	cfg.ConnConfig.DialFunc = dialer.DialContext
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

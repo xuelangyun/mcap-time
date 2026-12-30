@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"mcap-time/internal/statsdb"
 )
@@ -33,8 +34,8 @@ func TestNetdiskStorePersistenceAndSecretEncryption(t *testing.T) {
 	if cfg.DaemonPort != statsdb.DefaultNetdiskDaemonPort() {
 		t.Fatalf("默认端口不匹配: got %d", cfg.DaemonPort)
 	}
-	if cfg.UploadRouteMode != "public" {
-		t.Fatalf("默认路由模式应为 public, got %q", cfg.UploadRouteMode)
+	if cfg.UploadRouteMode != "auto" {
+		t.Fatalf("默认路由模式应为 auto, got %q", cfg.UploadRouteMode)
 	}
 	if len(cfg.Bookmarks) == 0 {
 		t.Fatalf("应自动初始化默认 /backup 书签")
@@ -528,6 +529,162 @@ func TestEnrichAssignedItemsWithFoldersAndFileCompleted(t *testing.T) {
 	}
 	if cnt := st.CountNetdiskFileHashes(); cnt != 1 {
 		t.Fatalf("单文件完成后应登记 1 条去重记录，实际 %d", cnt)
+	}
+}
+
+// mockIntranetLeaseHub 模拟 PostgreSQL 分布式内网互斥租约表，用于并发与多机回落单测
+type mockIntranetLeaseHub struct {
+	pgOnline   bool
+	holderID   string
+	holderHost string
+	holderIP   string
+}
+
+type mockLeaseClient struct {
+	hub      *mockIntranetLeaseHub
+	clientID string
+	hostname string
+	localIP  string
+}
+
+func (c *mockLeaseClient) TryAcquireIntranetLease(_ context.Context, _ time.Duration) IntranetLeaseResult {
+	if !c.hub.pgOnline {
+		return IntranetLeaseResult{PGOnline: false, Acquired: false, Error: "pg offline"}
+	}
+	if c.hub.holderID == "" || c.hub.holderID == c.clientID {
+		c.hub.holderID = c.clientID
+		c.hub.holderHost = c.hostname
+		c.hub.holderIP = c.localIP
+		return IntranetLeaseResult{
+			PGOnline:       true,
+			Acquired:       true,
+			HolderClientID: c.clientID,
+			HolderHostname: c.hostname,
+			HolderLocalIP:  c.localIP,
+			ExpiresAt:      time.Now().Add(45 * time.Second),
+		}
+	}
+	return IntranetLeaseResult{
+		PGOnline:       true,
+		Acquired:       false,
+		HolderClientID: c.hub.holderID,
+		HolderHostname: c.hub.holderHost,
+		HolderLocalIP:  c.hub.holderIP,
+		ExpiresAt:      time.Now().Add(45 * time.Second),
+	}
+}
+
+func (c *mockLeaseClient) ReleaseIntranetLease(_ context.Context) error {
+	if c.hub.holderID == c.clientID {
+		c.hub.holderID = ""
+		c.hub.holderHost = ""
+		c.hub.holderIP = ""
+	}
+	return nil
+}
+
+func (c *mockLeaseClient) QueryIntranetLease(_ context.Context) IntranetLeaseResult {
+	if !c.hub.pgOnline {
+		return IntranetLeaseResult{PGOnline: false}
+	}
+	return IntranetLeaseResult{
+		PGOnline:       true,
+		Acquired:       c.hub.holderID == c.clientID,
+		HolderClientID: c.hub.holderID,
+		HolderHostname: c.hub.holderHost,
+		HolderLocalIP:  c.hub.holderIP,
+	}
+}
+
+func TestIntranetLeaseExclusivityAndPublicFallback(t *testing.T) {
+	hub := &mockIntranetLeaseHub{pgOnline: true}
+
+	newNode := func(clientID, host, ip string) *Manager {
+		t.Helper()
+		st := openTestStore(t)
+		mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		}))
+		t.Cleanup(mockDaemon.Close)
+		u, _ := url.Parse(mockDaemon.URL)
+		port, _ := strconv.Atoi(u.Port())
+		_, _ = st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+			c.DaemonHost = u.Hostname()
+			c.DaemonPort = port
+			c.AutoManage = false
+			c.AutoLogin = false
+		})
+		mgr, err := NewManager(ManagerOptions{Store: st, StateDir: t.TempDir(), AutoStart: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(mgr.Cancel)
+		mgr.SetIntranetLeaseCoordinator(&mockLeaseClient{hub: hub, clientID: clientID, hostname: host, localIP: ip})
+		return mgr
+	}
+
+	nodeA := newNode("node_A", "PC-A", "10.20.1.10")
+	nodeB := newNode("node_B", "PC-B", "10.20.1.11")
+
+	// 1. 默认即为 auto 自动分流：空闲状态（未在上传网盘）下均不占用 PG 1G 内网槽位
+	if got := nodeA.GetConfig().UploadRouteMode; got != "auto" {
+		t.Fatalf("默认上传线路应为 auto 自动分流，实际 %q", got)
+	}
+	if hub.holderID != "" {
+		t.Fatalf("空闲状态下不应占用 PG 内网槽位，实际 holder=%q", hub.holderID)
+	}
+
+	// 2. 节点 A 在默认 auto 模式下开始上传网盘：自动抢占 1G 内网槽位，实际生效 hosts
+	nodeA.assignedMu.Lock()
+	nodeA.assigned["t1/ep1"] = &AssignedEpisodeItem{ID: "t1/ep1", Status: "uploading"}
+	nodeA.assignedMu.Unlock()
+	_, msgA := nodeA.ApplyUploadRouteForUpload(context.Background())
+	effA, stA := nodeA.IntranetLeaseSnapshot()
+	if effA != "hosts" || !stA.HeldBySelf || stA.FallbackPublic || nodeA.uploadProxy.Mode() != "hosts" || hub.holderID != "node_A" {
+		t.Fatalf("nodeA 默认 auto 上传时应自动占用 1G 内网 hosts，实际 eff=%s proxy=%s holder=%s st=%+v msg=%s", effA, nodeA.uploadProxy.Mode(), hub.holderID, stA, msgA)
+	}
+
+	// 3. 节点 B 也开始上传网盘：因 1G 内网正由 A 跑满，B 自动分流至 2G 公网 public（合计利用 1G+2G=3G 带宽）
+	nodeB.assignedMu.Lock()
+	nodeB.assigned["t2/ep2"] = &AssignedEpisodeItem{ID: "t2/ep2", Status: "uploading"}
+	nodeB.assignedMu.Unlock()
+	_, msgB := nodeB.ApplyUploadRouteForUpload(context.Background())
+	effB, stB := nodeB.IntranetLeaseSnapshot()
+	if effB != "public" || stB.HeldBySelf || !stB.FallbackPublic || stB.HolderHostname != "PC-A" || nodeB.uploadProxy.Mode() != "public" {
+		t.Fatalf("nodeB 在 1G 内网被 A 跑满时应自动分流 2G 公网 public，实际 eff=%s proxy=%s st=%+v msg=%s", effB, nodeB.uploadProxy.Mode(), stB, msgB)
+	}
+
+	// 4. 节点 A 上传结束变为空闲：自动释放 PG 租约，随后正在上传的节点 B 立刻接管内网 hosts
+	nodeA.assignedMu.Lock()
+	nodeA.assigned["t1/ep1"].Status = "uploaded"
+	nodeA.assignedMu.Unlock()
+	_, _ = nodeA.ApplyUploadRouteToDaemon(context.Background())
+	if hub.holderID != "" {
+		t.Fatalf("nodeA 传完空闲后应立即释放内网租约，实际 holder=%q", hub.holderID)
+	}
+	_, _ = nodeB.ApplyUploadRouteToDaemon(context.Background())
+	effB, stB = nodeB.IntranetLeaseSnapshot()
+	if effB != "hosts" || !stB.HeldBySelf || stB.FallbackPublic || nodeB.uploadProxy.Mode() != "hosts" || hub.holderID != "node_B" {
+		t.Fatalf("nodeA 释放后正在上传的 nodeB 应成功接管内网 hosts，实际 eff=%s proxy=%s holder=%s st=%+v", effB, nodeB.uploadProxy.Mode(), hub.holderID, stB)
+	}
+
+	// 5. 带宽跑满导致 PG 临时慢/超时：本地租约仍在宽限期内（>12s）时应继续保持 1G 内网不抖动
+	hub.pgOnline = false
+	_, _ = nodeB.ApplyUploadRouteToDaemon(context.Background())
+	effB, stB = nodeB.IntranetLeaseSnapshot()
+	if effB != "hosts" || !stB.HeldBySelf || stB.FallbackPublic || stB.PGOnline || nodeB.uploadProxy.Mode() != "hosts" {
+		t.Fatalf("本地租约未过期前 PG 抖动应保持 1G 内网 hosts，实际 eff=%s proxy=%s st=%+v", effB, nodeB.uploadProxy.Mode(), stB)
+	}
+
+	// 6. 本地租约宽限期耗尽（距过期 <= 12s）且 PG 仍不可用：安全退让回 2G 公网 public
+	nodeB.leaseMu.Lock()
+	nodeB.leaseStatus.ExpiresAtUnix = time.Now().Add(5 * time.Second).Unix()
+	nodeB.leaseMu.Unlock()
+	_, _ = nodeB.ApplyUploadRouteToDaemon(context.Background())
+	effB, stB = nodeB.IntranetLeaseSnapshot()
+	if effB != "public" || stB.HeldBySelf || !stB.FallbackPublic || stB.PGOnline || nodeB.uploadProxy.Mode() != "public" {
+		t.Fatalf("租约宽限期耗尽且 PG 离线时必须回落公网 public，实际 eff=%s proxy=%s st=%+v", effB, nodeB.uploadProxy.Mode(), stB)
 	}
 }
 

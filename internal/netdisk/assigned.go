@@ -709,6 +709,9 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 		return res
 	}
 
+	// 确定有待传任务后，实时向 PostgreSQL 抢占内网独占租约：抢到则走内网 Hosts，已被占用或 PG 离线则自动回落公网上传
+	_, _ = m.ApplyUploadRouteForUpload(ctx)
+
 	// 2. 立即交给 file-sync 守护进程开始上传（不等待任何磁盘哈希计算）
 	existingByLocal := make(map[string]FolderInfo)
 	if list, err := m.daemonCli.ListFolders(ctx, []int{1}); err == nil {
@@ -942,6 +945,12 @@ func (m *Manager) OnFoldersSnapshotUpdated(folders []FolderProgress) {
 		_ = m.store.UpsertNetdiskFileHash(rec)
 	}
 	if changed {
+		// 若全部任务均已传完且本机不再处于活跃上传，立即释放 PG 内网独占租约供其他机器使用
+		if !m.isActivelyUploadingNetdisk() {
+			relCtx, cancel := context.WithTimeout(m.ctx, 3*time.Second)
+			_, _ = m.ApplyUploadRouteToDaemon(relCtx)
+			cancel()
+		}
 		m.hub.TriggerRefresh()
 	}
 }
@@ -1015,11 +1024,16 @@ func (m *Manager) OnFileSyncCompleted(localRootPath, filename string) {
 		_ = m.store.UpsertNetdiskFileHash(rec)
 	}
 	if changed {
+		if !m.isActivelyUploadingNetdisk() {
+			relCtx, cancel := context.WithTimeout(m.ctx, 3*time.Second)
+			_, _ = m.ApplyUploadRouteToDaemon(relCtx)
+			cancel()
+		}
 		m.hub.TriggerRefresh()
 	}
 }
 
-// PauseAllSyncFolders 暂停所有活跃中的单向备份同步目录（保留断点）
+// PauseAllSyncFolders 暂停所有活跃中的单向备份同步目录（保留断点并立即释放内网独占租约）
 func (m *Manager) PauseAllSyncFolders(ctx context.Context) (int, error) {
 	list, err := m.daemonCli.ListFolders(ctx, []int{1})
 	if err != nil {
@@ -1035,15 +1049,36 @@ func (m *Manager) PauseAllSyncFolders(ctx context.Context) (int, error) {
 			paused++
 		}
 	}
+	// 同步标记内存队列中 uploading 条目为 paused，并立即释放 PG 内网独占租约让给其他正在上传的机器
+	m.assignedMu.Lock()
+	for _, it := range m.assigned {
+		if it.Status == "uploading" {
+			it.TransferStage = "paused"
+			it.SpeedBytesPerSecond = 0
+		}
+	}
+	m.assignedMu.Unlock()
+	m.releaseIntranetLeaseOnExit(ctx)
+	_, _ = m.ApplyUploadRouteToDaemon(ctx)
 	m.hub.TriggerRefresh()
 	return paused, nil
 }
 
-// ResumeAllSyncFolders 恢复所有已暂停的单向备份同步目录
+// ResumeAllSyncFolders 恢复所有已暂停的单向备份同步目录（恢复前重新抢占内网独占租约，抢不到则回落公网）
 func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 	list, err := m.daemonCli.ListFolders(ctx, []int{1})
 	if err != nil {
 		return 0, fmt.Errorf("查询网盘同步目录失败: %w", err)
+	}
+	hasStopped := false
+	for _, f := range list {
+		if f.StoppedBy != "" || f.FolderStatus == "stopped" {
+			hasStopped = true
+			break
+		}
+	}
+	if hasStopped {
+		_, _ = m.ApplyUploadRouteForUpload(ctx)
 	}
 	resumed := 0
 	for _, f := range list {
@@ -1054,6 +1089,15 @@ func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 		if sErr == nil && resp != nil && resp.Code == 0 {
 			resumed++
 		}
+	}
+	if resumed > 0 {
+		m.assignedMu.Lock()
+		for _, it := range m.assigned {
+			if it.Status == "uploading" && it.TransferStage == "paused" {
+				it.TransferStage = "queued"
+			}
+		}
+		m.assignedMu.Unlock()
 	}
 	m.hub.TriggerRefresh()
 	return resumed, nil

@@ -380,12 +380,15 @@ func registerNetdiskRoutes(mux *http.ServeMux, mgr *netdisk.Manager) {
 			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: err.Error()})
 			return
 		}
+		effMode, leaseSt := mgr.IntranetLeaseSnapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"mode":    cfg.UploadRouteMode,
-			"applied": applied,
-			"message": msg,
-			"config":  cfg,
+			"ok":            true,
+			"mode":          cfg.UploadRouteMode,
+			"effectiveMode": effMode,
+			"intranetLease": leaseSt,
+			"applied":       applied,
+			"message":       msg,
+			"config":        cfg,
 		})
 	})
 

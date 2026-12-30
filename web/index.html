@@ -556,9 +556,10 @@
             <span class="netdisk-account-meta" id="ndAccountMeta">点击右侧「网盘设置」登录账号或启动守护进程</span>
           </div>
           <div class="netdisk-topbar-actions">
-            <div class="nd-segment" id="ndRouteSwitch" role="group" aria-label="上传线路热切换" title="内置本地路由代理热切换，无需重启守护进程或修改系统 hosts">
-              <button type="button" class="nd-segment-btn is-active" data-nd-route="public">公网 DNS</button>
-              <button type="button" class="nd-segment-btn" data-nd-route="hosts">内网 Hosts</button>
+            <div class="nd-segment" id="ndRouteSwitch" role="group" aria-label="上传线路热切换" title="自动分流：1 台上传吃满 1G 内网，其余上传走 2G 公网，合计利用 3G 总带宽">
+              <button type="button" class="nd-segment-btn is-active" data-nd-route="auto">自动分流</button>
+              <button type="button" class="nd-segment-btn" data-nd-route="public">公网 2G</button>
+              <button type="button" class="nd-segment-btn" data-nd-route="hosts">内网 1G</button>
             </div>
             <span class="nd-speed-chip mono tabular" title="当前网盘实时总上传速率">↑ <span id="ndTopUpSpeed">0 B/s</span></span>
             <button type="button" id="ndOpenSettingsBtn" class="btn btn-primary btn-sm nd-settings-trigger">
@@ -946,8 +947,9 @@
             <div class="nd-card-section-head">
               <h3 class="nd-card-section-title">上传线路与内网 Hosts 映射</h3>
               <div class="nd-segment" role="group" aria-label="上传路由模式">
-                <button type="button" class="nd-segment-btn is-active" data-nd-dlg-route="public">公网 DNS</button>
-                <button type="button" class="nd-segment-btn" data-nd-dlg-route="hosts">内网 Hosts</button>
+                <button type="button" class="nd-segment-btn is-active" data-nd-dlg-route="auto">自动分流</button>
+                <button type="button" class="nd-segment-btn" data-nd-dlg-route="public">公网 2G</button>
+                <button type="button" class="nd-segment-btn" data-nd-dlg-route="hosts">内网 1G</button>
               </div>
             </div>
             <label class="nd-field">

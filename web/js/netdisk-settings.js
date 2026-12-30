@@ -221,7 +221,7 @@ export function createNetdiskSettingsController({
   }
 
   function setRouteModeUI(mode) {
-    currentUploadRoute = mode === "hosts" ? "hosts" : "public";
+    currentUploadRoute = mode === "public" ? "public" : (mode === "hosts" ? "hosts" : "auto");
     dialog.querySelectorAll("[data-nd-dlg-route]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.ndDlgRoute === currentUploadRoute);
     });
@@ -265,7 +265,7 @@ export function createNetdiskSettingsController({
     q("#ndProxyHttps").value = cfg.proxyHttps || "";
     q("#ndNoProxy").value = cfg.noProxy || "127.0.0.1,localhost";
 
-    setRouteModeUI(cfg.uploadRouteMode || "public");
+    setRouteModeUI(cfg.uploadRouteMode || "auto");
     q("#ndHostsMappings").value = formatHostsText(cfg.hostsMappings);
     q("#ndHostsBrowseEnabled").checked = Boolean(cfg.hostsMappingEnabled);
     q("#ndUpSpeedLimitMB").value = String(Number(cfg.uploadSpeedLimitMb || 0));

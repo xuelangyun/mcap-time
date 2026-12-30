@@ -12,9 +12,9 @@
 - **登录账号**：`prt_galbot_task`
 - **登录密码**：`prt_galbot_task`
 - **SSL 模式**：`disable`（局域网直连 DSN：`postgres://prt_galbot_task:prt_galbot_task@10.20.100.10:5432/prt_galbot_task?sslmode=disable`）
-- **Go 驱动约束**：固定采用纯 Go 驱动 `github.com/jackc/pgx/v5`（`pgxpool` 连接池），全量兼容 `CGO_ENABLED=0` 跨平台静态编译；默认单客户端连接池上限收紧为 `DefaultMaxConns = 2`（`MinConns = 0`），适配多台客户端并发连接同一 PG 实例。
+- **Go 驱动约束**：固定采用纯 Go 驱动 `github.com/jackc/pgx/v5`（`pgxpool` 连接池），全量兼容 `CGO_ENABLED=0` 跨平台静态编译；默认单客户端连接池配置为 `DefaultMaxConns = 3`、`MinConns = 1`（常驻 1 条带 15s TCP KeepAlive 的长连接，避免 1G 网口打满时重新做 TCP+PG 握手），超时放宽为 `ConnectTimeout = 6s`、`QueryTimeout = 12s`。
 - **表命名规范**：所有表名统一使用 `mcap_` 前缀，避免 `prt_galbot_task` 库后续接入其他业务系统表时产生命名冲突。
-- **与本地 SQLite 同步标记的职责边界**：`pg_synced` / `pg_synced_seq` / `pg_synced_at` 属于客户端本地 SQLite `episodes` 表的行级同步状态列（详见 [database.md](database.md)）；云端 PostgreSQL 本身即最终汇聚目标库，6 张 `mcap_*` 表结构无需保存这些本地同步标记列。
+- **与本地 SQLite 同步标记的职责边界**：`pg_synced` / `pg_synced_seq` / `pg_synced_at` 属于客户端本地 SQLite `episodes` 表的行级同步状态列（详见 [database.md](database.md)）；云端 PostgreSQL 本身即最终汇聚目标库，7 张 `mcap_*` 表结构无需保存这些本地同步标记列。
 
 ---
 
@@ -30,6 +30,7 @@
 | `mcap_episode_video_topics` | `(episode_id, topic)` | 多视频通道明细表（外键级联删除）：记录每条数据内全部视频 Topic 的首尾帧时间戳、精确时长、帧数与主通道标识 |
 | `mcap_episode_status_logs` | `id` (BIGSERIAL) + 唯一键 `(client_id, local_log_id)` | 状态变更静默审计表：幂等汇总各客户端记录的质检状态、归属人员或相对路径变更轨迹 |
 | `mcap_upload_records` | `id` (BIGSERIAL) + 唯一键 `(source_id, upload_id)` | 上传任务全量审计表：记录历次云端授权与实际上传的文件清单、字节数、耗时、状态、报错及回执原文 |
+| `mcap_netdisk_route_leases` | `route_key` | 网盘内网 1G 出口带宽分布式分流槽位表：协调多台客户端网盘上传时仅 1 台占用 1G 内网出口，其余自动分流 2G 公网，合计吃满 3G 总带宽 |
 
 ---
 
@@ -106,7 +107,18 @@ erDiagram
         TEXT error_message "上传失败错误信息"
     }
 
+    mcap_netdisk_route_leases {
+        TEXT route_key PK "互斥路由槽位键(netdisk_intranet)"
+        TEXT holder_client_id "当前持有1G内网槽位的客户端ID"
+        TEXT holder_hostname "当前持有者主机名"
+        TEXT holder_local_ip "当前持有者局域网IP"
+        TIMESTAMPTZ acquired_at "首次抢占时间"
+        TIMESTAMPTZ renewed_at "最近续租心跳时间"
+        TIMESTAMPTZ expires_at "租约自动过期时间"
+    }
+
     mcap_client_nodes ||--o{ mcap_episodes : "最近上报来源节点"
+    mcap_client_nodes ||--o| mcap_netdisk_route_leases : "持有1G内网上传槽位"
     mcap_episodes ||--o| mcap_episode_metadata : "1对1元数据原文扩展"
     mcap_episodes ||--o{ mcap_episode_video_topics : "1对多视频通道明细"
     mcap_episodes ||--o{ mcap_episode_status_logs : "状态变更审计轨迹"
@@ -530,6 +542,30 @@ COMMENT ON COLUMN mcap_upload_records.error_message IS '上传失败时的错误
 COMMENT ON COLUMN mcap_upload_records.started_at IS '上传授权或传输开始时间（RFC3339文本）';
 COMMENT ON COLUMN mcap_upload_records.completed_at IS '上传确认完成时间（ISO8601文本）';
 COMMENT ON COLUMN mcap_upload_records.updated_at IS '该条上传审计记录最近同步时间';
+
+-- ============================================================================
+-- 7. 网盘内网线路分布式互斥租约表：mcap_netdisk_route_leases
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS mcap_netdisk_route_leases (
+    route_key          TEXT PRIMARY KEY,
+    holder_client_id   TEXT NOT NULL DEFAULT '',
+    holder_hostname    TEXT NOT NULL DEFAULT '',
+    holder_local_ip    TEXT NOT NULL DEFAULT '',
+    acquired_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    renewed_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcap_netdisk_route_leases_expires ON mcap_netdisk_route_leases(expires_at);
+
+COMMENT ON TABLE  mcap_netdisk_route_leases IS '网盘内网1G出口带宽分布式分流槽位表（确保同一时间仅1台上传走1G内网，其余自动分流2G公网以充分利用3G总出口带宽）';
+COMMENT ON COLUMN mcap_netdisk_route_leases.route_key IS '互斥路由槽位键（如 netdisk_intranet）';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_client_id IS '当前持有内网独占租约的客户端机器唯一标识';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_hostname IS '当前持有者的操作系统主机名';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_local_ip IS '当前持有者的局域网IPv4地址';
+COMMENT ON COLUMN mcap_netdisk_route_leases.acquired_at IS '本次连续持有租约的首次抢占时间';
+COMMENT ON COLUMN mcap_netdisk_route_leases.renewed_at IS '最近一次续租心跳时间';
+COMMENT ON COLUMN mcap_netdisk_route_leases.expires_at IS '租约自动过期时间（超时未续租将自动释放供其他客户端接管）';
 ```
 
 ---
@@ -550,3 +586,11 @@ COMMENT ON COLUMN mcap_upload_records.updated_at IS '该条上传审计记录最
 
 - 客户端在上传状态发生跃迁时立即同步；处于传输进行中（`preparing` / `uploading` / `verifying`）时，每 **3 秒** 批量向 `mcap_episodes` 与 `mcap_client_nodes` 刷新进度、实时上传速度及心跳时间戳 `live_updated_at = NOW()`。
 - 云端统计查询与导出统一在 SQL 层计算有效实时状态：当 `live_status IN ('preparing', 'uploading', 'verifying')` 且 `live_updated_at < NOW() - INTERVAL '30 seconds'` 时，自动在查询结果中映射为 `offline`（界面与导出报表显示为「连接中断/离线」），同时将该条记录展示的 `upload_speed_bps` 置为 `0`，防止客户端断电、强关进程或断网后永久残留虚假的正在上传状态与速率。
+
+### 网盘 1G 内网 / 2G 公网带宽分流与 PG 离线/高负载抗拥塞容错
+
+- **仅在上传网盘时占槽（单 RTT 原子 SQL）**：客户端默认采用 `auto` 自动分流模式。仅当本机真正处于网盘上传状态时，才通过单条 CTE SQL（`WITH attempt AS (INSERT ... ON CONFLICT ... RETURNING) SELECT ... UNION ALL SELECT ...`，无论成功与否仅需 **1 次网络 RTT**）抢占/续租 `mcap_netdisk_route_leases` 中的唯一 1G 内网槽位（**90 秒 TTL**，常规每 **15 秒** 续租/探测）；空闲、暂停、传完或安全退出时立即主动删除本机租约，让出 1G 内网供其他正在上传的机器使用。
+- **1G 网卡跑满抗延迟抖动**：
+  - 连接池保持 `MinConns = 1` 常驻长连接 + `15s` TCP KeepAlive，避免满载时反复新建连接；在线状态偶发 `DeadlineExceeded` 需连续 3 次失败才熔断为离线，防止满载毛刺误判整个 PG 离线。
+  - **本地租约宽限期保留**：若本机已持有 1G 内网租约且距本地过期时间仍大于 12 秒，单次续租因带宽跑满超时时**继续保持 1G 内网不回切公网**，并在 5 秒后加快重试续租，避免线路乒乓抖动和白白浪费已占槽位；仅当宽限期耗尽或 PG 在线确认归属他人时才退让至 2G 公网。
+  - **开传零阻塞与离线 0ms 回落**：前台开传抢锁限时 `1.8s`（PG 极慢时立即先走 2G 公网起传，不阻塞开传）；当 PG 已处于离线/禁用态时，`currentPool()` **0ms 立即返回** 并自动走 2G 公网，同时异步唤醒后台退避重连。

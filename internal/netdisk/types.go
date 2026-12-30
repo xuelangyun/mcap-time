@@ -353,6 +353,19 @@ type SummaryMetrics struct {
 	OverallPercent      float64 `json:"overallPercent"`
 }
 
+// IntranetLeaseStatus 描述通过 PostgreSQL 协调的网盘内网线路独占租约实时状态
+type IntranetLeaseStatus struct {
+	Enabled        bool   `json:"enabled"`                  // 是否启用了基于 PostgreSQL 的内网独占互斥锁
+	PGOnline       bool   `json:"pgOnline"`                 // PostgreSQL 当前是否在线
+	HeldBySelf     bool   `json:"heldBySelf"`               // 当前是否由本机独占内网线路
+	HolderClientID string `json:"holderClientId,omitempty"` // 当前占用者客户端 ID
+	HolderHostname string `json:"holderHostname,omitempty"` // 当前占用者主机名
+	HolderLocalIP  string `json:"holderLocalIp,omitempty"`  // 当前占用者局域网 IP
+	ExpiresAtUnix  int64  `json:"expiresAtUnix,omitempty"`  // 租约过期时间戳（Unix 秒）
+	FallbackPublic bool   `json:"fallbackPublic,omitempty"` // 配置为内网但因被占用或 PG 离线已自动回落公网上传
+	Message        string `json:"message,omitempty"`        // 面向前端展示的状态说明
+}
+
 // Snapshot 为推送给前端 SSE 与 /api/netdisk/snapshot 的完整实时状态快照
 type Snapshot struct {
 	Timestamp          int64                 `json:"timestamp"`
@@ -362,6 +375,8 @@ type Snapshot struct {
 	DaemonAddr         string                `json:"daemonAddr"`
 	WSConnected        bool                  `json:"wsConnected"`
 	UploadRouteMode    string                `json:"uploadRouteMode"`
+	EffectiveRouteMode string                `json:"effectiveRouteMode,omitempty"`
+	IntranetLease      IntranetLeaseStatus   `json:"intranetLease"`
 	ActiveAccount      string                `json:"activeAccount,omitempty"`
 	ActiveEndpoint     string                `json:"activeEndpoint,omitempty"`
 	AutoDestLabel      string                `json:"autoDestLabel,omitempty"`

@@ -6,6 +6,10 @@
   gap: 0.72rem;
 }
 
+.netdisk-panel[hidden] {
+  display: none;
+}
+
 #netdiskPanel .toolbar-card {
   padding: 0.54rem 0.9rem 0.58rem;
   display: flex;
@@ -834,6 +838,11 @@ dialog.netdisk-settings-dialog {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.5rem 0.6rem;
+}
+
+.nd-form-grid-2[hidden],
+.nd-form-grid-3[hidden] {
+  display: none;
 }
 
 @media (max-width: 600px) {

@@ -419,9 +419,33 @@ COMMENT ON COLUMN mcap_upload_records.error_message IS '上传失败时的错误
 COMMENT ON COLUMN mcap_upload_records.started_at IS '上传授权或传输开始时间（RFC3339文本）';
 COMMENT ON COLUMN mcap_upload_records.completed_at IS '上传确认完成时间（ISO8601文本）';
 COMMENT ON COLUMN mcap_upload_records.updated_at IS '该条上传审计记录最近同步时间';
+
+-- ============================================================================
+-- 7. 网盘内网线路分布式互斥租约表：mcap_netdisk_route_leases
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS mcap_netdisk_route_leases (
+    route_key          TEXT PRIMARY KEY,
+    holder_client_id   TEXT NOT NULL DEFAULT '',
+    holder_hostname    TEXT NOT NULL DEFAULT '',
+    holder_local_ip    TEXT NOT NULL DEFAULT '',
+    acquired_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    renewed_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcap_netdisk_route_leases_expires ON mcap_netdisk_route_leases(expires_at);
+
+COMMENT ON TABLE  mcap_netdisk_route_leases IS '网盘内网1G出口带宽分布式分流槽位表（确保同一时间仅1台上传走1G内网，其余自动分流2G公网以充分利用3G总出口带宽）';
+COMMENT ON COLUMN mcap_netdisk_route_leases.route_key IS '互斥路由槽位键（如 netdisk_intranet）';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_client_id IS '当前持有内网独占租约的客户端机器唯一标识';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_hostname IS '当前持有者的操作系统主机名';
+COMMENT ON COLUMN mcap_netdisk_route_leases.holder_local_ip IS '当前持有者的局域网IPv4地址';
+COMMENT ON COLUMN mcap_netdisk_route_leases.acquired_at IS '本次连续持有租约的首次抢占时间';
+COMMENT ON COLUMN mcap_netdisk_route_leases.renewed_at IS '最近一次续租心跳时间';
+COMMENT ON COLUMN mcap_netdisk_route_leases.expires_at IS '租约自动过期时间（超时未续租将自动释放供其他客户端接管）';
 `
 
-// EnsureSchema 在云端 PostgreSQL 中幂等初始化全量 6 张 mcap_* 业务表、索引及中文注释
+// EnsureSchema 在云端 PostgreSQL 中幂等初始化全量 7 张 mcap_* 业务表、索引及中文注释
 func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return fmt.Errorf("PostgreSQL 连接池未初始化")

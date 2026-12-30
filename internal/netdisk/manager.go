@@ -165,6 +165,13 @@ type Manager struct {
 	hashCacheMu      sync.RWMutex
 	fileHashCache    map[string]cachedFileHash // 内存文件哈希缓存（key: path|size|mtimeMs），防止同一文件重复计算哈希
 
+	leaseMu          sync.RWMutex
+	leaseCoord       IntranetLeaseCoordinator // 可选 PostgreSQL 内网独占互斥锁协调器
+	leaseStatus      IntranetLeaseStatus      // 当前内网独占租约状态快照
+	effectiveRoute   string                   // 经 PG 租约仲裁后的实际生效路由（public | hosts）
+	lastPushedRoute  string                   // 最近一次已成功推送给 file-sync 守护进程的路由，避免无变化时频繁调 SetNetworkProxy
+	leaseLoopStarted bool
+
 	exitMu     sync.Mutex
 	safeExited bool
 }
@@ -191,7 +198,8 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	var uploadProxy *UploadRouteProxy
 	if !opts.DisableProxy {
-		p, err := NewUploadRouteProxy(ctx, cfg.UploadRouteMode, cfg.HostsMappings)
+		// 启动初期默认先按 public 建代理，待注入 PG 租约协调器或显式切换后才启用内网 Hosts
+		p, err := NewUploadRouteProxy(ctx, "public", cfg.HostsMappings)
 		if err != nil {
 			log.Printf("[网盘上传] 启动内置上传路由代理失败: %v", err)
 		} else {
@@ -247,9 +255,12 @@ func (m *Manager) startupBootstrap() {
 
 func (m *Manager) hubMetaSnapshot() HubMeta {
 	cfg := m.store.GetNetdiskConfig()
-	routeMode := cfg.UploadRouteMode
+	effMode, leaseSt := m.IntranetLeaseSnapshot()
 	if m.uploadProxy != nil {
-		routeMode = m.uploadProxy.Mode()
+		effMode = m.uploadProxy.Mode()
+	}
+	if effMode == "" {
+		effMode = cfg.UploadRouteMode
 	}
 	accName := cfg.Username
 	endpoint := cfg.Endpoint
@@ -264,7 +275,9 @@ func (m *Manager) hubMetaSnapshot() HubMeta {
 	}
 	items, sum := m.snapshotAssigned()
 	return HubMeta{
-		RouteMode:          routeMode,
+		RouteMode:          cfg.UploadRouteMode,
+		EffectiveRouteMode: effMode,
+		IntranetLease:      leaseSt,
 		ActiveAccount:      accName,
 		ActiveEndpoint:     endpoint,
 		AutoDestLabel:      formatAutoDestLabel(cfg),
@@ -328,12 +341,13 @@ func (m *Manager) Cancel() {
 	m.cancel()
 }
 
-// Close 释放网盘管理器资源（若尚未执行安全退出则优雅停止守护进程与本地路由代理）
+// Close 释放网盘管理器资源（若尚未执行安全退出则先释放 PG 内网租约并优雅停止守护进程与本地路由代理）
 func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
 	exitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	m.releaseIntranetLeaseOnExit(exitCtx)
 	_ = m.SafeExitWithOptions(exitCtx, SafeExitOptions{LogoutSDK: true})
 	cancel()
 	m.Cancel()
@@ -362,41 +376,82 @@ func (m *Manager) daemonNetworkProxy(httpProxy, httpsProxy, noProxy, user, pass 
 	}
 }
 
-// ApplyUploadRouteToDaemon 将当前路由模式与内网 Hosts 映射实时推送至本地路由代理和守护进程
+// ApplyUploadRouteToDaemon 结合当前上传状态与 PostgreSQL 内网独占互斥租约，将实际生效路由实时推送至本地路由代理和守护进程
 func (m *Manager) ApplyUploadRouteToDaemon(ctx context.Context) (bool, string) {
+	return m.applyUploadRouteWithOptions(ctx, false, true)
+}
+
+// ApplyUploadRouteForUpload 在即将启动或恢复网盘上传时调用：
+// 使用紧凑超时（1.8s）抢占 PG 1G 内网槽位；若带宽跑满导致 PG 慢响应则不卡开传，先走 2G 公网启动上传，后台协程再择机切入 1G 内网。
+func (m *Manager) ApplyUploadRouteForUpload(ctx context.Context) (bool, string) {
+	frontCtx, cancel := context.WithTimeout(ctx, intranetLeaseFrontTimeout)
+	defer cancel()
+	return m.applyUploadRouteWithOptions(frontCtx, true, true)
+}
+
+func (m *Manager) applyUploadRouteWithOptions(ctx context.Context, forceAcquire bool, forcePushDaemon bool) (bool, string) {
 	cfg := m.store.GetNetdiskConfig()
 	srcHosts := cfg.HostsMappings
 	if len(srcHosts) == 0 {
 		srcHosts = statsdb.DefaultNetdiskHostMappings()
 	}
+	effectiveMode, leaseSt := m.resolveEffectiveUploadRoute(ctx, cfg.UploadRouteMode, forceAcquire)
 	if m.uploadProxy != nil {
-		m.uploadProxy.UpdateRouting(cfg.UploadRouteMode, srcHosts)
+		m.uploadProxy.UpdateRouting(effectiveMode, srcHosts)
 	}
 	if m.daemonCli == nil || m.uploadProxy == nil {
+		if leaseSt.Message != "" {
+			return false, leaseSt.Message
+		}
 		return false, "本地路由代理未启用"
 	}
-	acc, _ := m.store.GetActiveNetdiskAccountWithSecrets()
-	var pHTTP, pHTTPS, pNoProxy string
-	if acc != nil {
-		pHTTP, pHTTPS, pNoProxy = acc.ProxyHTTP, acc.ProxyHTTPS, acc.NoProxy
-	} else {
-		pHTTP, pHTTPS, pNoProxy = cfg.ProxyHTTP, cfg.ProxyHTTPS, cfg.NoProxy
-	}
-	dProxy := m.daemonNetworkProxy(pHTTP, pHTTPS, pNoProxy, "", "")
 
-	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	resp, err := m.daemonCli.SetNetworkProxy(pCtx, dProxy)
-	if err != nil {
-		return false, "已保存配置，守护进程未连接（启动/登录后将自动生效）"
+	m.leaseMu.RLock()
+	alreadyPushed := m.lastPushedRoute == effectiveMode
+	m.leaseMu.RUnlock()
+
+	if forcePushDaemon || !alreadyPushed {
+		acc, _ := m.store.GetActiveNetdiskAccountWithSecrets()
+		var pHTTP, pHTTPS, pNoProxy string
+		if acc != nil {
+			pHTTP, pHTTPS, pNoProxy = acc.ProxyHTTP, acc.ProxyHTTPS, acc.NoProxy
+		} else {
+			pHTTP, pHTTPS, pNoProxy = cfg.ProxyHTTP, cfg.ProxyHTTPS, cfg.NoProxy
+		}
+		dProxy := m.daemonNetworkProxy(pHTTP, pHTTPS, pNoProxy, "", "")
+
+		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		resp, err := m.daemonCli.SetNetworkProxy(pCtx, dProxy)
+		if err != nil {
+			if leaseSt.Message != "" {
+				return false, leaseSt.Message
+			}
+			return false, "已保存配置，守护进程未连接（启动/登录后将自动生效）"
+		}
+		if resp != nil && resp.Code != 0 {
+			return false, resp.Message
+		}
+		m.leaseMu.Lock()
+		m.lastPushedRoute = effectiveMode
+		m.leaseMu.Unlock()
 	}
-	if resp != nil && resp.Code != 0 {
-		return false, resp.Message
+	if leaseSt.FallbackPublic && leaseSt.Message != "" {
+		return true, leaseSt.Message
 	}
-	if cfg.UploadRouteMode == "hosts" {
+	if effectiveMode == "hosts" {
+		if leaseSt.Enabled && leaseSt.Message != "" {
+			return true, leaseSt.Message
+		}
+		if leaseSt.Enabled {
+			return true, "上传中 · 本机已占用 1G 内网 Hosts 出口（其余机器自动分流 2G 公网）"
+		}
 		return true, "上传已切换为内网 Hosts 路由（无需重启守护进程）"
 	}
-	return true, "上传已切换为公网 DNS 路由（绕过系统 hosts，无需重启）"
+	if wantsIntranetSlot(cfg.UploadRouteMode) && leaseSt.Enabled && leaseSt.Message != "" {
+		return true, leaseSt.Message
+	}
+	return true, "上传已切换为公网 DNS 路由（2G 公网出口，绕过系统 hosts）"
 }
 
 // UpdateDaemonSettings 更新守护进程连接、低 I/O 调优与 Hosts 映射设置
@@ -436,11 +491,7 @@ func (m *Manager) UpdateDaemonSettings(ctx context.Context, req DaemonSettingsUp
 			c.HostsMappingEnabled = *req.HostsMappingEnabled
 		}
 		if req.UploadRouteMode != nil {
-			if strings.EqualFold(strings.TrimSpace(*req.UploadRouteMode), "hosts") {
-				c.UploadRouteMode = "hosts"
-			} else {
-				c.UploadRouteMode = "public"
-			}
+			c.UploadRouteMode = normalizeUploadRouteMode(*req.UploadRouteMode)
 		}
 		if req.HostsMappings != nil {
 			cleaned := make([]statsdb.NetdiskHostMapping, 0, len(req.HostsMappings))
@@ -509,12 +560,20 @@ func (m *Manager) UpdateDaemonSettings(ctx context.Context, req DaemonSettingsUp
 	return cfg, applied, msg, nil
 }
 
-// SwitchUploadRoute 秒级热切换上传线路模式（public | hosts）
-func (m *Manager) SwitchUploadRoute(ctx context.Context, mode string, hosts []statsdb.NetdiskHostMapping) (statsdb.NetdiskConfig, bool, string, error) {
-	normMode := "public"
-	if strings.EqualFold(strings.TrimSpace(mode), "hosts") {
-		normMode = "hosts"
+func normalizeUploadRouteMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "public":
+		return "public"
+	case "hosts":
+		return "hosts"
+	default:
+		return "auto"
 	}
+}
+
+// SwitchUploadRoute 秒级热切换上传线路模式（auto | public | hosts）
+func (m *Manager) SwitchUploadRoute(ctx context.Context, mode string, hosts []statsdb.NetdiskHostMapping) (statsdb.NetdiskConfig, bool, string, error) {
+	normMode := normalizeUploadRouteMode(mode)
 	cfg, err := m.store.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
 		c.UploadRouteMode = normMode
 		if hosts != nil {
@@ -976,6 +1035,11 @@ func (m *Manager) resumeAfterLogin(ctx context.Context) {
 	case <-time.After(600 * time.Millisecond):
 	}
 
+	if len(resumeSt.ActiveFolders) > 0 || resumeSt.ResumeUpload || resumeSt.ResumeSessionUp {
+		// 恢复上次未完成的网盘上传前，先抢占 1G 内网槽位（抢不到自动走 2G 公网），避免首波续传分片空等后台周期
+		_, _ = m.ApplyUploadRouteForUpload(ctx)
+	}
+
 	for _, localPath := range resumeSt.ActiveFolders {
 		localPath = strings.TrimSpace(localPath)
 		if localPath == "" {
@@ -1156,6 +1220,7 @@ func (m *Manager) SafeExitWithOptions(ctx context.Context, opts SafeExitOptions)
 	}
 
 	m.cloudCli.Reset()
+	m.releaseIntranetLeaseOnExit(ctx)
 
 	if reachable || m.daemonMgr.Status().Running {
 		// 使用独立超时上下文执行守护进程停止，避免前面注销步骤耗尽外层 ctx 导致守护进程未退出
