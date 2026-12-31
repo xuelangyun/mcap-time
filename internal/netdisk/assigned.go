@@ -381,6 +381,16 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 	res.DuplicateCount = duplicateCount
 
 	if len(groups) == 0 {
+		// 手动点击「立即上传」时，若当前存在被暂停的同步目录，直接恢复继续上传
+		if forceManual {
+			if resumed, rErr := m.ResumeAllSyncFolders(ctx); rErr == nil && resumed > 0 {
+				res.Status = "started"
+				res.StartedDirs = resumed
+				res.ReusedDirs = resumed
+				res.Message = fmt.Sprintf("已恢复 %d 个暂停中的网盘同步目录上传 → %s", resumed, destLabel)
+				return res
+			}
+		}
 		if totalAssigned == 0 {
 			res.Status = "skipped_empty"
 			res.Message = "当前网盘自动队列中没有待上传的数据"
@@ -779,12 +789,13 @@ func (m *Manager) PauseAllSyncFolders(ctx context.Context) (int, error) {
 	}
 	paused := 0
 	for _, f := range list {
-		if f.StoppedBy != "" || f.FolderStatus == "stopped" {
+		if f.StoppedBy != "" || strings.EqualFold(f.FolderStatus, "stopped") {
 			continue
 		}
 		resp, sErr := m.daemonCli.StopFolder(ctx, f.LocalRootPath)
 		if sErr == nil && resp != nil && resp.Code == 0 {
 			paused++
+			m.hub.ClearLiveFolder(f.LocalRootPath)
 		}
 	}
 	// 同步标记内存队列中 uploading 条目为 paused，并立即释放 PG 内网独占租约让给其他正在上传的机器
@@ -798,19 +809,27 @@ func (m *Manager) PauseAllSyncFolders(ctx context.Context) (int, error) {
 	m.assignedMu.Unlock()
 	m.releaseIntranetLeaseOnExit(ctx)
 	_, _ = m.ApplyUploadRouteToDaemon(ctx)
+	if paused > 0 {
+		m.hub.AppendLog(fmt.Sprintf("⏸ 已暂停 %d 个网盘同步目录上传（保留续传断点）", paused))
+	}
 	m.hub.TriggerRefresh()
 	return paused, nil
 }
 
-// ResumeAllSyncFolders 恢复所有已暂停的单向备份同步目录（恢复前重新抢占内网独占租约，抢不到则回落公网）
+// ResumeAllSyncFolders 恢复所有已暂停或尚未启动的单向备份同步目录（恢复前重新抢占内网独占租约，抢不到则回落公网）
 func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 	list, err := m.daemonCli.ListFolders(ctx, []int{1})
 	if err != nil {
 		return 0, fmt.Errorf("查询网盘同步目录失败: %w", err)
 	}
+	needResume := func(f FolderInfo) bool {
+		return f.StoppedBy != "" ||
+			strings.EqualFold(f.FolderStatus, "stopped") ||
+			strings.EqualFold(f.FolderStatus, "created")
+	}
 	hasStopped := false
 	for _, f := range list {
-		if f.StoppedBy != "" || f.FolderStatus == "stopped" {
+		if needResume(f) {
 			hasStopped = true
 			break
 		}
@@ -820,7 +839,7 @@ func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 	}
 	resumed := 0
 	for _, f := range list {
-		if f.StoppedBy == "" && f.FolderStatus != "stopped" {
+		if !needResume(f) {
 			continue
 		}
 		resp, sErr := m.daemonCli.StartFolder(ctx, f.LocalRootPath)
@@ -828,7 +847,7 @@ func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 			resumed++
 		}
 	}
-	if resumed > 0 {
+	if resumed > 0 || !hasStopped {
 		m.assignedMu.Lock()
 		for _, it := range m.assigned {
 			if it.Status == "uploading" && it.TransferStage == "paused" {
@@ -836,6 +855,9 @@ func (m *Manager) ResumeAllSyncFolders(ctx context.Context) (int, error) {
 			}
 		}
 		m.assignedMu.Unlock()
+	}
+	if resumed > 0 {
+		m.hub.AppendLog(fmt.Sprintf("▶ 已恢复 %d 个网盘同步目录上传", resumed))
 	}
 	m.hub.TriggerRefresh()
 	return resumed, nil

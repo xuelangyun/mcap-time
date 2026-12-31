@@ -42,26 +42,28 @@ type wsFileMessageDetail struct {
 }
 
 type liveFolderState struct {
-	uploadSpeed       int64
-	downloadSpeed     int64
-	totalFiles        int64
-	finishedFiles     int64
-	totalBytes        int64
-	finishedBytes     int64
-	progress          int
-	message           string
-	messageV2         string
-	folderStatus      string
-	folderMsg         string
-	lastEventType     string
-	lastEventAt       time.Time
-	lastFile          string
-	lastFileStatus    string
-	lastFileSpeedType string
-	lastFileProgress  int
-	lastFileSpeed     int64
-	updatedAt         time.Time
-	activeFiles       map[string]ActiveFileItem
+	uploadSpeed             int64
+	downloadSpeed           int64
+	totalFiles              int64
+	finishedFiles           int64
+	totalBytes              int64
+	finishedBytes           int64
+	progress                int
+	message                 string
+	messageV2               string
+	folderStatus            string
+	folderMsg               string
+	lastEventType           string
+	lastEventAt             time.Time
+	lastFile                string
+	lastFileStatus          string
+	lastFileSpeedType       string
+	lastFileProgress        int
+	lastFileSpeed           int64
+	lastProgressLogAt       time.Time
+	lastLoggedFinishedFiles int64
+	updatedAt               time.Time
+	activeFiles             map[string]ActiveFileItem
 }
 
 // SSEMessage 表示向浏览器推送的单条网盘 SSE 事件
@@ -247,6 +249,21 @@ func (h *Hub) RestartWS(parentCtx context.Context) {
 	go wsClient.Run(wsCtx)
 }
 
+// ClearLiveFolder 清理指定同步目录的实时 WS 缓存与卡顿状态（暂停或移除目录后立即归零速率）
+func (h *Hub) ClearLiveFolder(localRootPath string) {
+	if h == nil {
+		return
+	}
+	key := normalizePathKey(localRootPath)
+	if key == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.liveFolders, key)
+	delete(h.folderStalls, key)
+	h.mu.Unlock()
+}
+
 // TriggerRefresh 非阻塞唤醒轮询协程立即刷新快照
 func (h *Hub) TriggerRefresh() {
 	select {
@@ -410,10 +427,17 @@ func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time
 		st.lastFileSpeed = d.FileDetail.Speed
 
 		status := strings.ToLower(st.lastFileStatus)
-		if status == "success" || status == "fail" || status == "failed" || status == "error" {
+		if status == "success" || status == "finished" || status == "done" || status == "fail" || status == "failed" || status == "error" {
 			delete(st.activeFiles, fn)
-			if status == "success" {
+			if status == "success" || status == "finished" || status == "done" {
 				completedFile = fn
+				baseFn := filepath.Base(strings.ReplaceAll(fn, "\\", "/"))
+				h.appendLogLocked(now, fmt.Sprintf(
+					"✓ [WS] %s 完成文件：%s（%d/%d · 总进度 %d%% · 速率 %s/s）",
+					dirName, baseFn, st.finishedFiles, st.totalFiles, st.progress, formatBytesHuman(st.uploadSpeed),
+				))
+				st.lastProgressLogAt = now
+				st.lastLoggedFinishedFiles = st.finishedFiles
 			} else {
 				wsMsg := firstNonEmptyStr(st.messageV2, st.message)
 				h.appendWSErrorLogDedupeLocked(now, "file-fail:"+key+":"+fn+":"+status+":"+wsMsg,
@@ -428,6 +452,23 @@ func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time
 				Progress:   d.FileDetail.Progress,
 				TaskStatus: d.FileDetail.TaskStatus,
 				UpdatedAt:  now.UnixMilli(),
+			}
+			// 正常上传/校验期间按 15s 节流（或完成文件数推进时）记录真实 WS 进度摘要，保证日志与实际传输一致
+			activeSpd := max(st.uploadSpeed, d.FileDetail.Speed)
+			if activeSpd > 0 && (st.lastProgressLogAt.IsZero() || now.Sub(st.lastProgressLogAt) >= 15*time.Second || st.finishedFiles > st.lastLoggedFinishedFiles) {
+				baseFn := filepath.Base(strings.ReplaceAll(fn, "\\", "/"))
+				stageLabel := "上传中"
+				if strings.EqualFold(st.lastFileSpeedType, "hash") {
+					stageLabel = "校验哈希"
+				}
+				h.appendLogLocked(now, fmt.Sprintf(
+					"↑ [WS] %s %s：%d%%（%d/%d 文件，%s/%s）· 总速率 %s/s · 当前 %s (%d%%, %s/s)",
+					dirName, stageLabel, st.progress, st.finishedFiles, st.totalFiles,
+					formatBytesHuman(st.finishedBytes), formatBytesHuman(st.totalBytes),
+					formatBytesHuman(st.uploadSpeed), baseFn, d.FileDetail.Progress, formatBytesHuman(d.FileDetail.Speed),
+				))
+				st.lastProgressLogAt = now
+				st.lastLoggedFinishedFiles = st.finishedFiles
 			}
 		}
 		h.lastNonHBEventSummary = fmt.Sprintf("%s/%s (%s %d%% %s/s)",
@@ -612,7 +653,7 @@ func (h *Hub) refresh(ctx context.Context, force bool) {
 	h.queueDirty = queueDirty
 
 	snap := h.buildSnapshotLocked(now, reachable, initialized, statusText, rawFolders, upRunning, upSuccess, downRunning, downSuccess)
-	stallWarn, probeFolders := h.evaluateStallsLocked(now, reachable, initialized, snap.Folders, snap.AssignedSummary)
+	stallWarn, probeFolders := h.evaluateStallsLocked(now, reachable, initialized, snap.Folders, snap.AssignedItems)
 	snap.StallWarning = stallWarn
 	h.snapshot = snap
 	onFolders := h.onFoldersUpdate
@@ -652,8 +693,13 @@ func (h *Hub) buildSnapshotLocked(
 		key := normalizePathKey(f.LocalRootPath)
 		activeKeys[key] = struct{}{}
 		fp := FolderProgress{FolderInfo: f}
+		isStopped := f.StoppedBy != "" || strings.EqualFold(f.FolderStatus, "stopped")
 
-		if live, ok := h.liveFolders[key]; ok && now.Sub(live.updatedAt) <= 8*time.Second {
+		if isStopped {
+			// 已暂停目录立即归零实时速度并丢弃残留活跃文件，避免暂停后 8 秒内界面回弹
+			fp.IsTransferring = false
+			delete(h.liveFolders, key)
+		} else if live, ok := h.liveFolders[key]; ok && now.Sub(live.updatedAt) <= 8*time.Second {
 			fp.UploadSpeed = live.uploadSpeed
 			fp.DownloadSpeed = live.downloadSpeed
 			fp.LiveMessage = live.message
@@ -737,10 +783,10 @@ func (h *Hub) buildSnapshotLocked(
 			fp.ETASeconds = fp.RemainBytes / activeSpeed
 		}
 
-		if fp.FolderStatus == "scanning" || fp.FolderStatus == "transferring" || fp.FolderStatus == "listening" {
+		if !isStopped && (fp.FolderStatus == "scanning" || fp.FolderStatus == "transferring" || fp.FolderStatus == "listening") {
 			summary.ActiveFolders++
 		}
-		if fp.IsTransferring || fp.FolderStatus == "transferring" || fp.FolderStatus == "scanning" || activeSpeed > 0 {
+		if !isStopped && (fp.IsTransferring || fp.FolderStatus == "transferring" || fp.FolderStatus == "scanning" || activeSpeed > 0) {
 			summary.TransferringCount++
 		}
 

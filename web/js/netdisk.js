@@ -232,14 +232,27 @@ export function createNetdiskController({
       : (aSum.total > 0 && (aSum.pending || 0) === 0 && (aSum.uploading || 0) === 0 && ((aSum.uploaded || 0) + (aSum.duplicate || 0)) > 0 ? 100 : 0);
 
     const etaSec = upSpeed > 0 && remainBytes > 0 ? Math.ceil(remainBytes / upSpeed) : 0;
-    const hasStoppedFolder = folders.some((f) => Boolean(f.StoppedBy) || f.FolderStatus === "stopped");
-    const isTransferring = (sum.transferringCount || 0) > 0 || (aSum.uploading || 0) > 0 || upSpeed > 0;
-    const isDone = !isTransferring && pct >= 100 && (folders.length > 0 || (aSum.uploaded || 0) > 0 || (aSum.duplicate || 0) > 0);
+    const isFolderStopped = (f) => Boolean(f.StoppedBy) || String(f.FolderStatus || "").toLowerCase() === "stopped";
+    const isFolderActive = (f) => !isFolderStopped(f) && (
+      Boolean(f.IsTransferring) ||
+      f.FolderStatus === "transferring" ||
+      f.FolderStatus === "scanning" ||
+      Number(f.UploadSpeed || 0) > 0
+    );
+    const hasStoppedFolder = folders.some(isFolderStopped);
+    const hasActiveFolder = folders.some(isFolderActive);
+    const assignedItems = snap.assignedItems || [];
+    const activeAssignedUploading = assignedItems.filter((it) => it.status === "uploading" && it.transferStage !== "paused").length;
+    const isTransferring = hasActiveFolder || upSpeed > 0 || (folders.length === 0 && activeAssignedUploading > 0);
+    const isDone = !isTransferring && !hasStoppedFolder && pct >= 100 && (folders.length > 0 || (aSum.uploaded || 0) > 0 || (aSum.duplicate || 0) > 0);
     const isPaused = !isTransferring && hasStoppedFolder && !isDone;
 
     let boxState = "is-idle";
     let labelText = "等待任务";
-    if (snap.stallWarning) {
+    if (isTransferring && upSpeed > 0) {
+      boxState = "is-active";
+      labelText = snap.stallWarning ? "正在上传网盘（另有目录停滞，详见日志）" : "正在上传网盘";
+    } else if (snap.stallWarning && !isPaused) {
       boxState = "is-paused";
       labelText = "上传疑似卡住（详见下方 WS 日志）";
     } else if (isTransferring) {
@@ -315,10 +328,10 @@ export function createNetdiskController({
     if (el.ndKpiDedupCount) el.ndKpiDedupCount.textContent = `${aSum.duplicate || 0} 条`;
     if (el.ndKpiDedupSub) el.ndKpiDedupSub.textContent = `节省 ${formatBytes(aSum.duplicateBytes || 0)} · 哈希库 ${snap.hashCacheCount || 0}`;
 
-    // 顶栏暂停/继续按钮状态同步
+    // 顶栏暂停/继续按钮状态同步（排除已暂停的 uploading 条目，避免暂停后按钮锁死在「暂停上传」）
     if (el.ndPauseResumeBtn) {
       const hasFolders = folders.length > 0;
-      const canPause = isTransferring || folders.some((f) => !f.StoppedBy && f.FolderStatus !== "stopped" && f.FolderStatus !== "listening");
+      const canPause = hasActiveFolder || upSpeed > 0;
       const canResume = !canPause && hasStoppedFolder;
       el.ndPauseResumeBtn.hidden = !hasFolders || (!canPause && !canResume);
       if (canResume) {

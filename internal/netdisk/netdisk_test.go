@@ -966,7 +966,8 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 	}
 
 	gotEx := createdFolders[0].ExcludePaths
-	mustExclude := []string{
+	gotFilters := createdFolders[0].FilterByNames
+	mustExcludeDirs := []string{
 		// 顶层非待传目录、杂项目录、散落文件与含 .qc_fail 的条目
 		"20261231_100002_ep_fail",
 		"20261231_100003_ep_unuploaded",
@@ -976,22 +977,13 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 		".hidden_dir",
 		"stray_note.txt",
 		"stray.FIN.mcap",
-		// ep1 内部严格对齐 manifest.go 的排除项
-		"20261231_100001_ep1/rec_001.SYNC.mcap",
-		"20261231_100001_ep1/extra_raw.mcap",
-		"20261231_100001_ep1/.qc_pass",
-		"20261231_100001_ep1/.qc_upload.json",
-		"20261231_100001_ep1/.DS_Store",
-		"20261231_100001_ep1/meta.before-qc.json",
-		"20261231_100001_ep1/Thumbs.db",
-		"20261231_100001_ep1/debug.log",
-		"20261231_100001_ep1/frames/cache.tmp",
+		// ep1 内部的忽略子目录（file-sync ExcludePaths 作用于目录级排除）
 		"20261231_100001_ep1/temp",
 		"20261231_100001_ep1/yujian",
 	}
-	for _, want := range mustExclude {
+	for _, want := range mustExcludeDirs {
 		if !slices.Contains(gotEx, want) {
-			t.Fatalf("ExcludePaths 缺少应排除项 %q，实际列表: %v", want, gotEx)
+			t.Fatalf("ExcludePaths 缺少应排除目录/顶层杂项 %q，实际列表: %v", want, gotEx)
 		}
 	}
 	mustKeep := []string{
@@ -1007,8 +999,58 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 			t.Fatalf("合法文件/目录 %q 不应被加入 ExcludePaths: %v", keep, gotEx)
 		}
 	}
-	if !slices.Contains(createdFolders[0].FilterByNames, "*.SYNC.mcap") || !slices.Contains(createdFolders[0].FilterByNames, ".*") {
-		t.Fatalf("FilterByNames 应包含 *.SYNC.mcap 与 .*，实际: %v", createdFolders[0].FilterByNames)
+
+	// 按 file-sync 真实 newIgnoreFileJudge 正则编译逻辑校验 FilterByNames：
+	// 1. 每一项必须可编译（零 regexp.MustCompile panic，禁止 bare * 与 .*）；
+	// 2. 必须精准命中 *.SYNC.mcap、非常规 .mcap、隐藏/临时/杂项及根目录非核心散落文件；
+	// 3. 绝不能误伤合法 UUID 目录、*FIN.mcap、meta.json、qc_record.json、图片帧等。
+	if slices.Contains(gotFilters, ".*") || slices.Contains(gotFilters, "*.SYNC.mcap") {
+		t.Fatalf("FilterByNames 不得包含导致 file-sync 全过滤或 panic 的 .* / *.SYNC.mcap，实际: %v", gotFilters)
+	}
+	matchFilter := func(filters []string, filename string) bool {
+		t.Helper()
+		for _, f := range filters {
+			re, err := compileFileSyncFilterPattern(f)
+			if err != nil {
+				t.Fatalf("FilterByNames 项 %q 在 file-sync 正则编译失败: %v", f, err)
+			}
+			if re != nil && re.MatchString(filename) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, blockedFile := range []string{
+		"rec_001.SYNC.mcap",
+		"R001GBDDAAAE0819_20261230_170455_657_000.SYNC.mcap",
+		"lower.sync.mcap",
+		"extra_raw.mcap",
+		".qc_pass",
+		".qc_upload.json",
+		".DS_Store",
+		"meta.before-qc.json",
+		"Thumbs.db",
+		"debug.log",
+		"cache.tmp",
+		"stray_note.txt",
+	} {
+		if !matchFilter(gotFilters, blockedFile) {
+			t.Fatalf("FilterByNames 未拦截应排除文件 %q，实际规则: %v", blockedFile, gotFilters)
+		}
+	}
+	for _, allowedName := range []string{
+		"20261231_100001_ep1",
+		"20261230_170455_657_f0e1e40366dc48699702375beeede8c8",
+		"rec_001.FIN.mcap",
+		"R001GBDDAAAE0819_20261230_170455_657_000.FIN.mcap",
+		"meta.json",
+		"qc_record.json",
+		"frames",
+		"001.jpg",
+	} {
+		if matchFilter(gotFilters, allowedName) {
+			t.Fatalf("FilterByNames 误杀了合法目录/文件 %q，实际规则: %v", allowedName, gotFilters)
+		}
 	}
 
 	// 验证含 .qc_fail 的条目已被标记为 error
@@ -1064,13 +1106,8 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 	if slices.Contains(addedExcludes, "20261231_100001_ep1") {
 		t.Fatalf("正在上传中的 ep1 不应被增量补传误加入 ExcludePaths，实际 add=%v", addedExcludes)
 	}
-	for _, want := range []string{"20261231_100004_ep2/ep2.SYNC.mcap", "20261231_100004_ep2/.qc_pass"} {
-		if !slices.Contains(addedExcludes, want) {
-			t.Fatalf("复用目录增量补传应精确追加排除 %q，实际 add=%v", want, addedExcludes)
-		}
-	}
-	if updatedSetting == nil || updatedSetting.FolderID != 42 || !slices.Contains(updatedSetting.Setting.FilterByNames, "*.SYNC.mcap") {
-		t.Fatalf("复用目录时应同步更新 /api/folder/setting 的 FilterByNames，实际: %+v", updatedSetting)
+	if updatedSetting == nil || updatedSetting.FolderID != 42 || !matchFilter(updatedSetting.Setting.FilterByNames, "ep2.SYNC.mcap") || !matchFilter(updatedSetting.Setting.FilterByNames, ".qc_pass") {
+		t.Fatalf("复用目录时应同步更新 /api/folder/setting 的安全 FilterByNames，实际: %+v", updatedSetting)
 	}
 
 	// 第三轮：验证兜底路径（UseAllowList=false）同样排除 yujian、散落文件、无 FIN.mcap 废目录与单条内部 SYNC.mcap
@@ -1086,12 +1123,13 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 		".hidden_dir",
 		"stray_note.txt",
 		"stray.FIN.mcap",
-		"20261231_100001_ep1/rec_001.SYNC.mcap",
-		"20261231_100004_ep2/ep2.SYNC.mcap",
 	} {
 		if !slices.Contains(fallbackAligned.ExcludePaths, want) {
 			t.Fatalf("兜底路径 ExcludePaths 缺少应排除项 %q，实际: %v", want, fallbackAligned.ExcludePaths)
 		}
+	}
+	if !matchFilter(fallbackAligned.FilterByNames, "rec_001.SYNC.mcap") || !matchFilter(fallbackAligned.FilterByNames, "extra_raw.mcap") {
+		t.Fatalf("兜底路径 FilterByNames 应拦截 SYNC.mcap 与非 FIN.mcap，实际: %v", fallbackAligned.FilterByNames)
 	}
 }
 
@@ -1488,8 +1526,28 @@ doneDrain1:
 		t.Fatalf("上传恢复推进后应清除 StallWarning，实际: %q", snapRecovered.StallWarning)
 	}
 	_, logsRecovered := hub.LogsSnapshot()
-	if !strings.Contains(strings.Join(logsRecovered, "\n"), "网盘上传已恢复推进") {
+	recJoined := strings.Join(logsRecovered, "\n")
+	if !strings.Contains(recJoined, "网盘上传已恢复推进") {
 		t.Fatalf("上传恢复推进后应记录恢复日志，实际: %v", logsRecovered)
+	}
+	if !strings.Contains(recJoined, "↑ [WS] PRT-701_site_001_op01 上传中") {
+		t.Fatalf("正常高速上传应记录 WS 进度日志，实际: %v", logsRecovered)
+	}
+
+	// 5.1 模拟单文件完成事件：应记录完成日志
+	hub.handleWSEvent(WSEvent{
+		ReceivedAt: time.Now().UnixMilli(),
+		Payload: `{"EventType":"file-message","Detail":{` +
+			`"LocalRootPath":"D:\\data\\PRT-701_site_001_op01",` +
+			`"Progress":100,"TotalFileNumber":2,"FinishedFileNumber":2,` +
+			`"TotalFileSize":1048576000,"FinishedFileSize":1048576000,` +
+			`"FolderUploadSpeed":52428800,` +
+			`"FileDetail":{"Filename":"20261231_ep1/rec_001.FIN.mcap","Speed":0,"SpeedType":"upload","Progress":100,"TaskStatus":"success"}` +
+			`}}`,
+	})
+	_, logsDone := hub.LogsSnapshot()
+	if !strings.Contains(strings.Join(logsDone, "\n"), "✓ [WS] PRT-701_site_001_op01 完成文件：rec_001.FIN.mcap") {
+		t.Fatalf("WS 单文件完成事件应写入完成日志，实际: %v", logsDone)
 	}
 
 	// 6. 验证 ClearLogs 清空并推送 reset
@@ -1497,6 +1555,158 @@ doneDrain1:
 	_, logsCleared := hub.LogsSnapshot()
 	if len(logsCleared) != 0 {
 		t.Fatalf("ClearLogs 后日志应为空，实际 %d 条", len(logsCleared))
+	}
+}
+
+func TestNetdiskPauseAndResumeLifecycle(t *testing.T) {
+	st := openTestStore(t)
+	root := t.TempDir()
+	taskDir := filepath.Join(root, "PRT-801_site_001_op01")
+	epDir := filepath.Join(taskDir, "20261231_120001_ep1")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	epFile := filepath.Join(epDir, "rec.FIN.mcap")
+	if err := os.WriteFile(epFile, []byte("fin-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		folderState = "transferring"
+		stoppedBy   = ""
+		stopCalls   = 0
+		startCalls  = 0
+	)
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/folder/list":
+			mu.Lock()
+			stVal := folderState
+			sbVal := stoppedBy
+			mu.Unlock()
+			b, _ := json.Marshal([]FolderInfo{{
+				FolderID:       9,
+				SyncMode:       1,
+				LocalRootPath:  taskDir,
+				RemoteRootPath: "/archive/PRT-801_site_001_op01",
+				FolderStatus:   stVal,
+				StoppedBy:      sbVal,
+				IsTransferring: stVal != "stopped",
+				Progress:       25,
+			}})
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":` + string(b) + `}`))
+		case "/api/folder/stop":
+			mu.Lock()
+			stopCalls++
+			folderState = "stopped"
+			stoppedBy = "user"
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		case "/api/folder/start":
+			mu.Lock()
+			startCalls++
+			folderState = "scanning"
+			stoppedBy = ""
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"FolderStatus":"scanning"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"TransferDetail":{},"TaskList":[]}}`))
+		}
+	}))
+	defer mockDaemon.Close()
+
+	u, _ := url.Parse(mockDaemon.URL)
+	port, _ := strconv.Atoi(u.Port())
+	_, err := st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = u.Hostname()
+		c.DaemonPort = port
+		c.AutoManage = false
+		c.AutoLogin = false
+		c.AutoDestSpace = "all"
+		c.AutoDestPath = "/archive"
+		c.AutoDestFileID = -1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:        st,
+		StateDir:     t.TempDir(),
+		AutoStart:    false,
+		DisableProxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Cancel()
+	mgr.hub.stallThreshold = 40 * time.Millisecond
+
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{{
+			ID:          "PRT-801_site_001_op01/20261231_120001_ep1",
+			EpisodeID:   "20261231_120001_ep1",
+			TaskDir:     "PRT-801_site_001_op01",
+			TaskDirPath: taskDir,
+			Directory:   epDir,
+			FileName:    "rec.FIN.mcap",
+			FilePath:    epFile,
+			FileSize:    8,
+			Source:      "scan",
+		}},
+		ReplaceAllExisting: true,
+	})
+	mgr.markAssignedStatus([]string{"PRT-801_site_001_op01/20261231_120001_ep1"}, "uploading", "上传中")
+
+	// 1. 暂停前注入 WS 速率；暂停后速率应立即归零、条目为 paused、且不会误报卡住告警
+	mgr.hub.handleWSEvent(WSEvent{
+		ReceivedAt: time.Now().UnixMilli(),
+		Payload: `{"EventType":"file-message","Detail":{` +
+			`"LocalRootPath":` + strconv.Quote(filepath.ToSlash(taskDir)) + `,` +
+			`"Progress":25,"TotalFileNumber":1,"FinishedFileNumber":0,` +
+			`"TotalFileSize":1000,"FinishedFileSize":250,"FolderUploadSpeed":10485760,` +
+			`"FileDetail":{"Filename":"20261231_120001_ep1/rec.FIN.mcap","Speed":10485760,"SpeedType":"upload","Progress":25,"TaskStatus":"running"}` +
+			`}}`,
+	})
+	pausedCnt, err := mgr.PauseAllSyncFolders(context.Background())
+	if err != nil || pausedCnt != 1 || stopCalls != 1 {
+		t.Fatalf("暂停失败: paused=%d stopCalls=%d err=%v", pausedCnt, stopCalls, err)
+	}
+	mgr.hub.refresh(context.Background(), true)
+	time.Sleep(60 * time.Millisecond)
+	mgr.hub.refresh(context.Background(), true)
+
+	snapPaused := mgr.hub.GetSnapshot()
+	if snapPaused.Summary.TotalUploadSpeed != 0 || snapPaused.Summary.TransferringCount != 0 {
+		t.Fatalf("暂停后总速率与活跃数应立即归零，实际 speed=%d transferring=%d", snapPaused.Summary.TotalUploadSpeed, snapPaused.Summary.TransferringCount)
+	}
+	if snapPaused.StallWarning != "" {
+		t.Fatalf("暂停状态下不应误报卡住告警，实际: %q", snapPaused.StallWarning)
+	}
+	if len(snapPaused.AssignedItems) != 1 || snapPaused.AssignedItems[0].TransferStage != "paused" {
+		t.Fatalf("暂停后条目应标记为 paused，实际: %+v", snapPaused.AssignedItems)
+	}
+
+	// 2. 手动点「立即上传网盘」在无 pending 但有已暂停目录时应自动恢复
+	manualRes := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
+	if manualRes.Status != "started" || manualRes.StartedDirs != 1 || startCalls != 1 {
+		t.Fatalf("暂停后手动触发立即上传应自动恢复暂停目录，实际 res=%+v startCalls=%d", manualRes, startCalls)
+	}
+
+	// 3. 再次暂停后调用 ResumeAllSyncFolders 也能完整恢复
+	_, _ = mgr.PauseAllSyncFolders(context.Background())
+	resumedCnt, err := mgr.ResumeAllSyncFolders(context.Background())
+	if err != nil || resumedCnt != 1 || startCalls != 2 {
+		t.Fatalf("ResumeAllSyncFolders 应恢复已暂停目录，实际 resumed=%d startCalls=%d err=%v", resumedCnt, startCalls, err)
+	}
+	mgr.hub.refresh(context.Background(), true)
+	snapResumed := mgr.hub.GetSnapshot()
+	if len(snapResumed.AssignedItems) != 1 || snapResumed.AssignedItems[0].TransferStage == "paused" {
+		t.Fatalf("恢复后条目不应停留在 paused，实际: %+v", snapResumed.AssignedItems)
 	}
 }
 

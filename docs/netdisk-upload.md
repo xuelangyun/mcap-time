@@ -69,7 +69,7 @@ HTTP 路由层（internal/server/netdisk_api.go）
 
 2. **上传优先 + 零 I/O 去重**
    - **绝不读盘算哈希阻塞上传**：`SyncAssignedEpisodes` 与 `StartAutoUploadAssigned` 仅执行零 I/O 缓存检查（OSS `upload_records` 已有 SHA-256 + 本地 `netdisk_file_hashes`），立即将待传目录交给 `file-sync` 守护进程上传，由 `file-sync` 原生 MD5 秒传兜底，避免重复读盘争抢 I/O。
-   - **同任务目录与单条文件严格对齐 `manifest.go`**：`manifest_filter.go` 采用顶层白名单 + 递归文件级排除与 `FilterByNames` 双保险——仅放行待传/在途单条子目录，自动排除未上传 OSS 条目、已传/重复条目、任务根目录散落文件、`yujian`、空/废目录、含 `.qc_fail` 的不合格条目，以及单条目录内的非 `*FIN.mcap`（如 `*.SYNC.mcap`）、隐藏文件（`.qc_pass`/`.qc_upload.json` 等）、临时/备份/日志文件与忽略子目录；已存在同步规则的目录通过 `AddExcludePaths` / `DelExcludePaths` + `/api/folder/setting`（`FilterByNames`）增量更新后调用 `StartFolder` 补传。
+   - **同任务目录与单条文件严格对齐 `manifest.go`**：`manifest_filter.go` 严格适配 `file-sync` 的底层分工——`ExcludePaths` 仅负责目录级排除（白名单仅放行待传/在途单条子目录，排除未传/已传/重复/含 `.qc_fail` 条目及 `yujian`/`temp`/隐藏/废目录），`FilterByNames` 严格遵循 `file-sync` `newIgnoreFileJudge` 正则编译规范（不含裸 `*` / `.*`，以 `(?i)[^/]*SYNC.mcap`、单后缀 `.tmp`/`.log`/`.qc_pass` 及精确文件名过滤 `*.SYNC.mcap`、非常规 `.mcap`、隐藏/临时文件与根目录非核心散落文件）；复用已有目录时通过 `AddExcludePaths`/`DelExcludePaths` + `/api/folder/setting` 增量更新后调用 `StartFolder` 补传。
 
 3. **1G 内网 + 2G 公网自动带宽分流（PostgreSQL 分布式槽位）与登录优先 Hosts**
    - 守护进程流量经本机 `127.0.0.1:0` 路由代理转发：`public` 模式通过公共 UDP DNS（223.5.5.5 等）走 2G 公网出口，`hosts` 模式直连配置的内网 IP（默认 `10.200.100.61` / `10.200.100.200`）走 1G 内网出口并保持 TLS SNI，秒切无需重启守护进程。

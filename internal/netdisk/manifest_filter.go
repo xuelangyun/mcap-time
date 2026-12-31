@@ -3,6 +3,7 @@ package netdisk
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -43,27 +44,77 @@ func isNetdiskIgnoredEntry(name string) bool {
 	return false
 }
 
-// DefaultManifestFilterByNames 返回与 internal/uploader/manifest.go 对齐的 file-sync 文件名过滤规则。
-// 作为监控期实时拦截的第二道保险，避免同步启动后新生成的隐藏/临时/SYNC.mcap 文件被监听上传。
+// DefaultManifestFilterByNames 返回严格适配 file-sync newIgnoreFileJudge 规则的文件名过滤列表。
+// 重要：file-sync 内部按 strings.LastIndex(s, ".") 拼接 Go 正则后直接调用 regexp.MustCompile：
+// - idx == 0（如 ".tmp"）：编译为 `.*\.tmp$`（后缀匹配，禁止传 ".*" 否则编译为 `.*\.*$` 过滤全部文件）
+// - idx > 0（如 "Thumbs.db"）：把 "." 替换为 `\.` 后编译为 `^...$`（精确/正则匹配，禁止传 "*.tmp" 否则 `^*` panic）
+// - idx < 0（无点字符）：编译为 `.*\.<s>$`（对目录名无效，目录排除统一走 ExcludePaths）
 func DefaultManifestFilterByNames() []string {
 	return []string{
-		".*",
-		"*.SYNC.mcap",
-		"*.sync.mcap",
+		"(?i)[^/]*SYNC.mcap",
+		".tmp",
+		".temp",
+		".bak",
+		".log",
+		".part",
+		".crdownload",
+		".qc_pass",
+		".qc_fail",
+		".DS_Store",
+		".qc_upload.json",
 		"meta.before-qc.json",
 		"Thumbs.db",
 		"thumbs.db",
 		"desktop.ini",
-		"__MACOSX",
-		"node_modules",
-		"yujian",
-		"*.tmp",
-		"*.temp",
-		"*.bak",
-		"*.log",
-		"*.part",
-		"*.crdownload",
 	}
+}
+
+// compileFileSyncFilterPattern 复现 file-sync 内部 newIgnoreFileJudge 的正则编译逻辑（供校验与防回归单测使用）。
+func compileFileSyncFilterPattern(raw string) (*regexp.Regexp, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	idx := strings.LastIndex(s, ".")
+	var expr string
+	switch {
+	case idx > 0:
+		expr = "^" + strings.ReplaceAll(s, ".", `\.`) + "$"
+	case idx == 0:
+		expr = ".*" + strings.ReplaceAll(s, ".", `\.`) + "$"
+	default:
+		expr = ".*" + `\.` + s + "$"
+	}
+	return regexp.Compile(expr)
+}
+
+// toFileSyncExactFilterName 将具体文件名转换为 file-sync FilterByNames 可安全编译的精确匹配项。
+// file-sync 会自动将 "." 转义为 "\."，因此这里仅转义 "." 以外的正则元字符；仅支持含 "." 的文件名。
+func toFileSyncExactFilterName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.LastIndex(name, ".") < 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 8)
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		switch ch {
+		case '\\', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	candidate := b.String()
+	if _, err := compileFileSyncFilterPattern(candidate); err != nil {
+		return ""
+	}
+	return candidate
+}
+
+func isProtectedEpisodeAssetName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "meta.json" || lower == "qc_record.json" || isNetdiskFinMcapName(lower)
 }
 
 // taskExcludeBuildRequest 描述构建单任务目录网盘排除清单的具名入参
@@ -80,11 +131,11 @@ type taskExcludeBuildResult struct {
 	BlockedSubdirs []string // 因包含 .qc_fail 不合格标记而被强制拦截的白名单子目录名
 }
 
-// buildAlignedTaskExcludePaths 按 internal/uploader/manifest.go 与 library.go 的规则构建任务目录的网盘排除清单：
-// 1. 排除任务根目录下所有散落文件、非白名单子目录、yujian、隐藏/临时/杂项目录及无 FIN.mcap 的废目录；
-// 2. 递归检查每个允许上传的单条子目录，若存在 .qc_fail 则整条禁止上传并记录到 BlockedSubdirs；
-// 3. 将单条目录内的非 *FIN.mcap（如 *.SYNC.mcap）、隐藏文件（.qc_pass/.qc_upload.json 等）、临时/备份/日志、
-//    忽略目录（temp/tmp/cache/log/logs/yujian 等）以及符号链接/非常规文件的精确相对路径加入 ExcludePaths。
+// buildAlignedTaskExcludePaths 按 internal/uploader/manifest.go 与 library.go 的规则构建任务目录的网盘排除与过滤清单：
+// 1. file-sync 的 ExcludePaths（IsNoSyncPath）作用于目录级排除：排除非白名单子目录、yujian、隐藏/临时/废目录、
+//    含 .qc_fail 的不合格条目，以及允许上传条目内部的忽略子目录（如 <ep>/temp、<ep>/yujian）；
+// 2. file-sync 的 FilterByNames（newIgnoreFileJudge）作用于文件级过滤：默认过滤 *.SYNC.mcap、隐藏标记、临时/日志等，
+//    并将扫描发现的非常规非 *FIN.mcap（如 extra_raw.mcap）、其他隐藏文件以及任务根目录非核心散落文件追加为安全精确过滤项。
 func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildRequest) taskExcludeBuildResult {
 	excludeMap := make(map[string]string) // lower(posix) -> original posix path
 	addExclude := func(rel string) {
@@ -96,6 +147,40 @@ func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildReques
 		if _, exists := excludeMap[key]; !exists {
 			excludeMap[key] = norm
 		}
+	}
+
+	defaultFilters := DefaultManifestFilterByNames()
+	filterList := make([]string, 0, len(defaultFilters)+16)
+	filterSeen := make(map[string]struct{}, len(defaultFilters)+16)
+	defaultRegs := make([]*regexp.Regexp, 0, len(defaultFilters))
+	for _, f := range defaultFilters {
+		filterList = append(filterList, f)
+		filterSeen[f] = struct{}{}
+		if re, err := compileFileSyncFilterPattern(f); err == nil && re != nil {
+			defaultRegs = append(defaultRegs, re)
+		}
+	}
+	matchesDefaultFilter := func(name string) bool {
+		for _, re := range defaultRegs {
+			if re.MatchString(name) {
+				return true
+			}
+		}
+		return false
+	}
+	addFilterFile := func(name string) {
+		if matchesDefaultFilter(name) {
+			return
+		}
+		exact := toFileSyncExactFilterName(name)
+		if exact == "" {
+			return
+		}
+		if _, exists := filterSeen[exact]; exists {
+			return
+		}
+		filterSeen[exact] = struct{}{}
+		filterList = append(filterList, exact)
 	}
 
 	baseSet := make(map[string]struct{}, len(req.BaseExcludes))
@@ -135,6 +220,9 @@ func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildReques
 				// 任务根目录下的符号链接、散落普通文件及非常规文件一律排除（OSS 严格只认两级 task/uuid 目录）
 				if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 					addExclude(name)
+					if !isProtectedEpisodeAssetName(name) {
+						addFilterFile(name)
+					}
 					continue
 				}
 				// 任务根目录下的隐藏目录、yujian、临时/缓存/日志目录一律排除
@@ -156,8 +244,10 @@ func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildReques
 					}
 				}
 
-				// 递归检查允许上传的单条子目录，精确排除 manifest.go 忽略的文件/目录与非 *FIN.mcap
-				hasFail, hasFin, innerExcludes := scanEpisodeExcludesAligned(fullTop, name)
+				// 递归检查允许上传的单条子目录：
+				// - 忽略子目录加入 ExcludePaths；
+				// - 非常规非 *FIN.mcap 与额外隐藏/忽略文件加入 FilterByNames，确保 file-sync 真实拦截。
+				hasFail, hasFin, innerDirExcludes, innerFilterFiles := scanEpisodeExcludesAligned(fullTop, name)
 				if hasFail {
 					// 包含 .qc_fail 不合格标记，整条禁止上传网盘
 					addExclude(name)
@@ -169,8 +259,11 @@ func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildReques
 					addExclude(name)
 					continue
 				}
-				for _, rel := range innerExcludes {
+				for _, rel := range innerDirExcludes {
 					addExclude(rel)
+				}
+				for _, fn := range innerFilterFiles {
+					addFilterFile(fn)
 				}
 			}
 		}
@@ -183,14 +276,19 @@ func buildAlignedTaskExcludePaths(taskDirPath string, req taskExcludeBuildReques
 	sort.Strings(out)
 	sort.Strings(blocked)
 
+	if len(filterList) > len(defaultFilters) {
+		extra := filterList[len(defaultFilters):]
+		sort.Strings(extra)
+	}
+
 	return taskExcludeBuildResult{
 		ExcludePaths:   out,
-		FilterByNames:  DefaultManifestFilterByNames(),
+		FilterByNames:  filterList,
 		BlockedSubdirs: blocked,
 	}
 }
 
-func scanEpisodeExcludesAligned(episodeDir, topName string) (hasFail bool, hasFin bool, excludes []string) {
+func scanEpisodeExcludesAligned(episodeDir, topName string) (hasFail bool, hasFin bool, dirExcludes []string, filterFiles []string) {
 	var walk func(absDir, relPrefix string)
 	walk = func(absDir, relPrefix string) {
 		if hasFail {
@@ -215,30 +313,37 @@ func scanEpisodeExcludesAligned(episodeDir, topName string) (hasFail bool, hasFi
 			childRel := relPrefix + "/" + name
 			fullPath := filepath.Join(absDir, name)
 
-			if isNetdiskIgnoredEntry(name) || strings.EqualFold(name, "yujian") {
-				excludes = append(excludes, childRel)
-				continue
-			}
-
 			info, statErr := os.Lstat(fullPath)
 			if statErr != nil {
-				excludes = append(excludes, childRel)
+				dirExcludes = append(dirExcludes, childRel)
 				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				excludes = append(excludes, childRel)
+				if info.IsDir() {
+					dirExcludes = append(dirExcludes, childRel)
+				} else {
+					filterFiles = append(filterFiles, name)
+				}
 				continue
 			}
 			if info.IsDir() {
+				if isNetdiskIgnoredEntry(name) || strings.EqualFold(name, "yujian") {
+					dirExcludes = append(dirExcludes, childRel)
+					continue
+				}
 				walk(fullPath, childRel)
 				continue
 			}
 			if !info.Mode().IsRegular() {
-				excludes = append(excludes, childRel)
+				filterFiles = append(filterFiles, name)
+				continue
+			}
+			if isNetdiskIgnoredEntry(name) || strings.EqualFold(name, "yujian") {
+				filterFiles = append(filterFiles, name)
 				continue
 			}
 			if isNetdiskExcludedMcap(name) {
-				excludes = append(excludes, childRel)
+				filterFiles = append(filterFiles, name)
 				continue
 			}
 			if isNetdiskFinMcapName(name) {
@@ -249,9 +354,9 @@ func scanEpisodeExcludesAligned(episodeDir, topName string) (hasFail bool, hasFi
 
 	walk(episodeDir, topName)
 	if hasFail {
-		return true, false, nil
+		return true, false, nil, nil
 	}
-	return false, hasFin, excludes
+	return false, hasFin, dirExcludes, filterFiles
 }
 
 func normalizeExcludeRelPath(raw string) string {

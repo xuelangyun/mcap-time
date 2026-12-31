@@ -13,7 +13,7 @@ import (
 
 const (
 	defaultStallThreshold      = 20 * time.Second
-	defaultStallRepeatInterval = 30 * time.Second
+	defaultStallRepeatInterval = 60 * time.Second
 	defaultNetdiskLogMaxLines  = 300
 	exceptionProbeCooldown     = 60 * time.Second
 	wsErrorDedupeWindow        = 12 * time.Second
@@ -282,7 +282,7 @@ func (h *Hub) evaluateStallsLocked(
 	now time.Time,
 	reachable, initialized bool,
 	folders []FolderProgress,
-	assignedSum AssignedSummary,
+	assignedItems []AssignedEpisodeItem,
 ) (stallWarning string, needExceptionFolders []FolderProgress) {
 	if !reachable || !initialized {
 		return "", nil
@@ -427,9 +427,15 @@ func (h *Hub) evaluateStallsLocked(
 		}
 	}
 
-	// 场景兜底：自动队列显示有 uploading 条目，但守护进程无任何活跃目录（如 WS 断连或目录停留在 created）
+	// 场景兜底：自动队列显示有未暂停的 uploading 条目，但守护进程无任何活跃目录（如 WS 断连或目录停留在 created）
 	const orphanKey = "__queue_orphan__"
-	if !anyActiveFolder && assignedSum.Uploading > 0 {
+	activeUnpausedUploading := 0
+	for _, it := range assignedItems {
+		if it.Status == "uploading" && it.TransferStage != "paused" {
+			activeUnpausedUploading++
+		}
+	}
+	if !anyActiveFolder && activeUnpausedUploading > 0 {
 		track, exists := h.folderStalls[orphanKey]
 		if !exists {
 			h.folderStalls[orphanKey] = &folderStallTrack{
@@ -451,7 +457,7 @@ func (h *Hub) evaluateStallsLocked(
 				evDesc = fmt.Sprintf("%s(%ds前)", h.lastNonHBEventType, max(int(now.Sub(h.lastNonHBEventAt).Seconds()), 0))
 			}
 			msg := fmt.Sprintf("网盘上传疑似卡住（队列 %d 条标记上传中但无活跃传输 %ds）· WS=%s · 最近事件=%s",
-				assignedSum.Uploading, max(int(stallDur.Seconds()), 1), wsDesc, evDesc)
+				activeUnpausedUploading, max(int(stallDur.Seconds()), 1), wsDesc, evDesc)
 			if stallWarning == "" {
 				stallWarning = msg
 			}
@@ -513,6 +519,9 @@ func buildFolderStallSummary(
 	}
 	if fp.RunningInfo.FailFileCount > 0 {
 		parts = append(parts, fmt.Sprintf("失败文件=%d", fp.RunningInfo.FailFileCount))
+	}
+	if strings.EqualFold(fp.FolderStatus, "listening") && fp.RunningInfo.TotalFileCount == 0 && fp.RunningInfo.TotalSize == 0 {
+		parts = append(parts, "疑似空扫描（请检查过滤规则/排除路径或是否已全部同步）")
 	}
 
 	wsState := "已连接"
