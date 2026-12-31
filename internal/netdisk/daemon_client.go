@@ -354,6 +354,25 @@ func (c *DaemonClient) DelExcludePaths(ctx context.Context, localPath string, pa
 	})
 }
 
+type folderSettingPayload struct {
+	FolderID uint64      `json:"FolderId"`
+	Setting  SyncSetting `json:"Setting"`
+}
+
+// UpdateFolderSetting 更新已有同步目录的调度周期与 FilterByNames 过滤规则
+func (c *DaemonClient) UpdateFolderSetting(ctx context.Context, folderID uint64, setting SyncSetting) (*BaseResponse, error) {
+	if folderID == 0 {
+		return &BaseResponse{Code: 0, Message: "OK"}, nil
+	}
+	if setting.FilterByNames == nil {
+		setting.FilterByNames = []string{}
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/folder/setting", folderSettingPayload{
+		FolderID: folderID,
+		Setting:  setting,
+	})
+}
+
 // ListExceptions 查询指定目录的同步异常明细
 func (c *DaemonClient) ListExceptions(ctx context.Context, folderID uint64, offset, limit int) (*BaseResponse, error) {
 	if limit <= 0 {

@@ -299,10 +299,12 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 
 	// 1. 零 I/O 快速刷新本地去重状态（仅查内存缓存与 SQLite，绝不读盘算哈希）
 	type taskGroup struct {
-		taskDirPath string
-		taskDirName string
-		pendingIDs  []string
-		excludeMap  map[string]struct{}
+		taskDirPath    string
+		taskDirName    string
+		pendingIDs     []string
+		pendingSubByID map[string]string
+		allowedSubs    map[string]struct{}
+		excludeMap     map[string]struct{}
 	}
 	groups := make(map[string]*taskGroup)
 	duplicateCount := 0
@@ -335,13 +337,20 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 			g, ok := groups[k]
 			if !ok {
 				g = &taskGroup{
-					taskDirPath: it.TaskDirPath,
-					taskDirName: it.TaskDir,
-					excludeMap:  make(map[string]struct{}),
+					taskDirPath:    it.TaskDirPath,
+					taskDirName:    it.TaskDir,
+					pendingSubByID: make(map[string]string),
+					allowedSubs:    make(map[string]struct{}),
+					excludeMap:     make(map[string]struct{}),
 				}
 				groups[k] = g
 			}
 			g.pendingIDs = append(g.pendingIDs, it.ID)
+			sub := filepath.Base(filepath.Clean(it.Directory))
+			if sub != "" && sub != "." && sub != ".." {
+				g.pendingSubByID[it.ID] = sub
+				g.allowedSubs[sub] = struct{}{}
+			}
 		}
 	}
 	for k, g := range groups {
@@ -354,11 +363,15 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 			if normalizePathKey(it.TaskDirPath) != k {
 				continue
 			}
-			if it.Status == "duplicate" || it.Status == "uploaded" || it.Status == "error" {
-				sub := filepath.Base(filepath.Clean(it.Directory))
-				if sub != "" && sub != "." && sub != ".." {
-					g.excludeMap[sub] = struct{}{}
-				}
+			sub := filepath.Base(filepath.Clean(it.Directory))
+			if sub == "" || sub == "." || sub == ".." {
+				continue
+			}
+			if it.Status == "uploading" {
+				// 正在上传中的同目录条目必须留在白名单内，防止增量补传打断在途任务
+				g.allowedSubs[sub] = struct{}{}
+			} else if it.Status == "duplicate" || it.Status == "uploaded" || it.Status == "error" {
+				g.excludeMap[sub] = struct{}{}
 			}
 		}
 	}
@@ -401,17 +414,57 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 
 	for _, k := range sortedKeys {
 		g := groups[k]
-		excludes := make([]string, 0, len(g.excludeMap))
+		baseExcludes := make([]string, 0, len(g.excludeMap))
 		for sub := range g.excludeMap {
-			excludes = append(excludes, sub)
+			baseExcludes = append(baseExcludes, sub)
 		}
-		sort.Strings(excludes)
+		allowedSubdirs := make([]string, 0, len(g.allowedSubs))
+		for sub := range g.allowedSubs {
+			allowedSubdirs = append(allowedSubdirs, sub)
+		}
 
 		cleanLocal := filepath.Clean(g.taskDirPath)
 		dirName := g.taskDirName
 		if dirName == "" {
 			dirName = filepath.Base(cleanLocal)
 		}
+
+		// 严格对齐 internal/uploader/manifest.go 规则：
+		// 白名单放行待传/在途子目录，排除散落文件、yujian、非 *FIN.mcap、隐藏/临时文件及含 .qc_fail 的条目
+		aligned := buildAlignedTaskExcludePaths(cleanLocal, taskExcludeBuildRequest{
+			AllowedSubdirs: allowedSubdirs,
+			UseAllowList:   true,
+			BaseExcludes:   baseExcludes,
+		})
+		activePendingIDs := g.pendingIDs
+		if len(aligned.BlockedSubdirs) > 0 {
+			blockedSet := make(map[string]struct{}, len(aligned.BlockedSubdirs))
+			for _, sub := range aligned.BlockedSubdirs {
+				blockedSet[strings.ToLower(sub)] = struct{}{}
+			}
+			kept := make([]string, 0, len(g.pendingIDs))
+			var blockedIDs []string
+			for _, id := range g.pendingIDs {
+				if _, isBlocked := blockedSet[strings.ToLower(g.pendingSubByID[id])]; isBlocked {
+					blockedIDs = append(blockedIDs, id)
+				} else {
+					kept = append(kept, id)
+				}
+			}
+			if len(blockedIDs) > 0 {
+				m.markAssignedStatus(blockedIDs, "error", "数据目录包含不合格标记(.qc_fail)，禁止上传网盘")
+				totalPending -= len(blockedIDs)
+			}
+			activePendingIDs = kept
+		}
+		if len(activePendingIDs) == 0 {
+			res.FailedDirs++
+			failDetails = append(failDetails, fmt.Sprintf("%s(待传目录含 .qc_fail 不合格标记，已跳过)", dirName))
+			continue
+		}
+
+		excludes := aligned.ExcludePaths
+		filterNames := aligned.FilterByNames
 
 		if ex, exists := existingByLocal[normalizePathKey(cleanLocal)]; exists {
 			toDel, toAdd := diffExcludePaths(ex.ExcludePaths, excludes)
@@ -420,6 +473,18 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 			}
 			if len(toAdd) > 0 {
 				_, _ = m.daemonCli.AddExcludePaths(ctx, ex.LocalRootPath, toAdd)
+			}
+			if ex.FolderID > 0 {
+				sched := ex.Scheduler
+				if strings.TrimSpace(sched) == "" {
+					sched = cfg.DefaultScheduler
+				}
+				_, _ = m.daemonCli.UpdateFolderSetting(ctx, ex.FolderID, SyncSetting{
+					Scheduler:     sched,
+					AutoBackup:    ex.AutoBackup,
+					FirstRun:      ex.FirstRun,
+					FilterByNames: filterNames,
+				})
 			}
 			startResp, startErr := m.daemonCli.StartFolder(ctx, ex.LocalRootPath)
 			if startErr != nil || startResp == nil || startResp.Code != 0 {
@@ -431,13 +496,13 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 					msg = fmt.Sprintf("错误码 %d: %s", startResp.Code, startResp.Message)
 				}
 				failDetails = append(failDetails, fmt.Sprintf("%s(%s)", dirName, msg))
-				m.markAssignedStatus(g.pendingIDs, "error", msg)
+				m.markAssignedStatus(activePendingIDs, "error", msg)
 				continue
 			}
 			res.StartedDirs++
 			res.ReusedDirs++
 			startedNames = append(startedNames, dirName)
-			m.markAssignedStatus(g.pendingIDs, "uploading", "已交给网盘上传（file-sync 秒传/续传）")
+			m.markAssignedStatus(activePendingIDs, "uploading", "已交给网盘上传（file-sync 秒传/续传）")
 			m.store.MarkNetdiskFolderRecordStatus(ex.LocalRootPath, "scanning", "自动触发网盘增量补传")
 			continue
 		}
@@ -447,6 +512,7 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 			LocalRootPath:  cleanLocal,
 			RemoteSpace:    cfg.AutoDestSpace,
 			ExcludePaths:   excludes,
+			FilterByNames:  filterNames,
 			Scheduler:      cfg.DefaultScheduler,
 			AutoBackup:     true,
 			AutoCreatePath: true,
@@ -466,7 +532,7 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 		if okCnt > 0 {
 			res.StartedDirs++
 			startedNames = append(startedNames, dirName)
-			m.markAssignedStatus(g.pendingIDs, "uploading", "已交给网盘上传（file-sync 秒传/续传）")
+			m.markAssignedStatus(activePendingIDs, "uploading", "已交给网盘上传（file-sync 秒传/续传）")
 		} else {
 			res.FailedDirs++
 			msg := "创建目录备份失败"
@@ -474,7 +540,7 @@ func (m *Manager) StartAutoUploadAssigned(ctx context.Context, failedOSSEpisodes
 				msg = batchRes[0].Message
 			}
 			failDetails = append(failDetails, fmt.Sprintf("%s(%s)", dirName, msg))
-			m.markAssignedStatus(g.pendingIDs, "error", msg)
+			m.markAssignedStatus(activePendingIDs, "error", msg)
 		}
 	}
 
@@ -547,7 +613,9 @@ func (m *Manager) OnFoldersSnapshotUpdated(folders []FolderProgress) {
 		}
 		exSet := make(map[string]struct{}, len(f.ExcludePaths))
 		for _, ex := range f.ExcludePaths {
-			exSet[strings.ToLower(strings.TrimSpace(ex))] = struct{}{}
+			if norm := normalizeExcludeRelPath(ex); norm != "" {
+				exSet[strings.ToLower(norm)] = struct{}{}
+			}
 		}
 
 		folderPersisted := 0

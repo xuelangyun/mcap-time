@@ -764,3 +764,334 @@ func TestDaemonManagerStartSingleflightAndPortReuse(t *testing.T) {
 	}
 }
 
+func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
+	st := openTestStore(t)
+	root := t.TempDir()
+	taskDir := filepath.Join(root, "PRT-601_site_002_op03")
+
+	// 1. 合法待传条目 ep1：含有效文件 + 各种应严格对齐 manifest.go 排除的杂项文件
+	ep1Dir := filepath.Join(taskDir, "20261231_100001_ep1")
+	ep1Frames := filepath.Join(ep1Dir, "frames")
+	ep1Temp := filepath.Join(ep1Dir, "temp")
+	ep1Yujian := filepath.Join(ep1Dir, "yujian")
+	for _, d := range []string{ep1Frames, ep1Temp, ep1Yujian} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ep1Fin := filepath.Join(ep1Dir, "rec_001.FIN.mcap")
+	mustWrite := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("写入测试文件失败(%s): %v", path, err)
+		}
+	}
+	// 应保留上传的合法文件
+	mustWrite(ep1Fin, "fin-mcap-data")
+	mustWrite(filepath.Join(ep1Dir, "meta.json"), `{"episode":"ep1"}`)
+	mustWrite(filepath.Join(ep1Dir, "qc_record.json"), `{"status":"pass"}`)
+	mustWrite(filepath.Join(ep1Frames, "001.jpg"), "jpg")
+	// 必须按 manifest.go 排除的内部文件/目录
+	mustWrite(filepath.Join(ep1Dir, "rec_001.SYNC.mcap"), "sync-mcap-should-exclude")
+	mustWrite(filepath.Join(ep1Dir, "extra_raw.mcap"), "raw-mcap-should-exclude")
+	mustWrite(filepath.Join(ep1Dir, ".qc_pass"), "pass")
+	mustWrite(filepath.Join(ep1Dir, ".qc_upload.json"), `{"status":"completed"}`)
+	mustWrite(filepath.Join(ep1Dir, ".DS_Store"), "ds")
+	mustWrite(filepath.Join(ep1Dir, "meta.before-qc.json"), `{}`)
+	mustWrite(filepath.Join(ep1Dir, "Thumbs.db"), "thumbs")
+	mustWrite(filepath.Join(ep1Dir, "debug.log"), "log")
+	mustWrite(filepath.Join(ep1Frames, "cache.tmp"), "tmp")
+	mustWrite(filepath.Join(ep1Temp, "scratch.bin"), "scratch")
+	mustWrite(filepath.Join(ep1Yujian, "ignored.txt"), "yujian")
+
+	// 2. 含 .qc_fail 标记的条目 ep_fail：即使误进 pending 也必须整条拦截排除
+	epFailDir := filepath.Join(taskDir, "20261231_100002_ep_fail")
+	if err := os.MkdirAll(epFailDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	epFailFin := filepath.Join(epFailDir, "bad.FIN.mcap")
+	mustWrite(epFailFin, "bad-fin")
+	mustWrite(filepath.Join(epFailDir, ".qc_fail"), "fail")
+
+	// 3. 尚未上传 OSS 的条目 ep_unuploaded + 增量补传条目 ep2
+	epUnuploadedDir := filepath.Join(taskDir, "20261231_100003_ep_unuploaded")
+	ep2Dir := filepath.Join(taskDir, "20261231_100004_ep2")
+	for _, d := range []string{epUnuploadedDir, ep2Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(epUnuploadedDir, "u.FIN.mcap"), "unuploaded")
+	ep2Fin := filepath.Join(ep2Dir, "ep2.FIN.mcap")
+	mustWrite(ep2Fin, "ep2-fin")
+	mustWrite(filepath.Join(ep2Dir, "ep2.SYNC.mcap"), "ep2-sync")
+	mustWrite(filepath.Join(ep2Dir, ".qc_pass"), "pass")
+
+	// 4. 任务根目录下的杂项：yujian、空废目录、隐藏目录、散落文件
+	for _, d := range []string{
+		filepath.Join(taskDir, "yujian"),
+		filepath.Join(taskDir, "empty_junk"),
+		filepath.Join(taskDir, ".hidden_dir"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(taskDir, "stray_note.txt"), "stray")
+	mustWrite(filepath.Join(taskDir, "stray.FIN.mcap"), "stray-mcap")
+
+	var (
+		createdFolders []CreateFolderInput
+		existingFolder *FolderInfo
+		addedExcludes  []string
+		delExcludes    []string
+		updatedSetting *folderSettingPayload
+	)
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/folder/list":
+			if existingFolder != nil {
+				b, _ := json.Marshal([]FolderInfo{*existingFolder})
+				_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":` + string(b) + `}`))
+			} else {
+				_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":[]}`))
+			}
+		case "/api/folder/create":
+			var in CreateFolderInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			createdFolders = append(createdFolders, in)
+			existingFolder = &FolderInfo{
+				FolderID:       42,
+				SyncMode:       in.SyncMode,
+				LocalRootPath:  in.LocalRootPath,
+				RemoteRootPath: in.RemoteRootPath,
+				ExcludePaths:   append([]string(nil), in.ExcludePaths...),
+				Scheduler:      in.Scheduler,
+				AutoBackup:     in.AutoBackup,
+				FolderStatus:   "created",
+			}
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"FolderId":42,"LocalRootPath":"` + filepath.ToSlash(in.LocalRootPath) + `","FolderStatus":"created"}}`))
+		case "/api/folder/add/excludePath":
+			var p folderExcludePayload
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			addedExcludes = append(addedExcludes, p.ExcludePaths...)
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		case "/api/folder/del/excludePath":
+			var p folderExcludePayload
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			delExcludes = append(delExcludes, p.ExcludePaths...)
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		case "/api/folder/setting":
+			var p folderSettingPayload
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			updatedSetting = &p
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		case "/api/folder/start":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"FolderStatus":"scanning"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		}
+	}))
+	defer mockDaemon.Close()
+
+	u, _ := url.Parse(mockDaemon.URL)
+	port, _ := strconv.Atoi(u.Port())
+	_, err := st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = u.Hostname()
+		c.DaemonPort = port
+		c.AutoManage = false
+		c.AutoLogin = false
+		c.AutoUploadAfterOSS = true
+		c.HashDedupEnabled = true
+		c.AutoDestSpace = "all"
+		c.AutoDestPath = "/archive"
+		c.AutoDestFileID = -1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Store:        st,
+		StateDir:     t.TempDir(),
+		AutoStart:    false,
+		DisableProxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Cancel()
+
+	// 第一轮：同步 ep1 与误入的 ep_fail
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          "PRT-601_site_002_op03/20261231_100001_ep1",
+				EpisodeID:   "20261231_100001_ep1",
+				TaskDir:     "PRT-601_site_002_op03",
+				TaskDirPath: taskDir,
+				Directory:   ep1Dir,
+				FileName:    "rec_001.FIN.mcap",
+				FilePath:    ep1Fin,
+				FileSize:    13,
+				Source:      "scan",
+			},
+			{
+				ID:          "PRT-601_site_002_op03/20261231_100002_ep_fail",
+				EpisodeID:   "20261231_100002_ep_fail",
+				TaskDir:     "PRT-601_site_002_op03",
+				TaskDirPath: taskDir,
+				Directory:   epFailDir,
+				FileName:    "bad.FIN.mcap",
+				FilePath:    epFailFin,
+				FileSize:    7,
+				Source:      "scan",
+			},
+		},
+		UnuploadedByTask: []TaskExcludeGroup{
+			{
+				TaskDirPath:    taskDir,
+				ExcludeSubdirs: []string{"20261231_100003_ep_unuploaded"},
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+
+	res := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
+	if res.Status != "started" || len(createdFolders) != 1 {
+		t.Fatalf("期望启动 1 个任务目录，实际 res=%+v folders=%d", res, len(createdFolders))
+	}
+
+	gotEx := createdFolders[0].ExcludePaths
+	mustExclude := []string{
+		// 顶层非待传目录、杂项目录、散落文件与含 .qc_fail 的条目
+		"20261231_100002_ep_fail",
+		"20261231_100003_ep_unuploaded",
+		"20261231_100004_ep2",
+		"yujian",
+		"empty_junk",
+		".hidden_dir",
+		"stray_note.txt",
+		"stray.FIN.mcap",
+		// ep1 内部严格对齐 manifest.go 的排除项
+		"20261231_100001_ep1/rec_001.SYNC.mcap",
+		"20261231_100001_ep1/extra_raw.mcap",
+		"20261231_100001_ep1/.qc_pass",
+		"20261231_100001_ep1/.qc_upload.json",
+		"20261231_100001_ep1/.DS_Store",
+		"20261231_100001_ep1/meta.before-qc.json",
+		"20261231_100001_ep1/Thumbs.db",
+		"20261231_100001_ep1/debug.log",
+		"20261231_100001_ep1/frames/cache.tmp",
+		"20261231_100001_ep1/temp",
+		"20261231_100001_ep1/yujian",
+	}
+	for _, want := range mustExclude {
+		if !slices.Contains(gotEx, want) {
+			t.Fatalf("ExcludePaths 缺少应排除项 %q，实际列表: %v", want, gotEx)
+		}
+	}
+	mustKeep := []string{
+		"20261231_100001_ep1",
+		"20261231_100001_ep1/rec_001.FIN.mcap",
+		"20261231_100001_ep1/meta.json",
+		"20261231_100001_ep1/qc_record.json",
+		"20261231_100001_ep1/frames",
+		"20261231_100001_ep1/frames/001.jpg",
+	}
+	for _, keep := range mustKeep {
+		if slices.Contains(gotEx, keep) {
+			t.Fatalf("合法文件/目录 %q 不应被加入 ExcludePaths: %v", keep, gotEx)
+		}
+	}
+	if !slices.Contains(createdFolders[0].FilterByNames, "*.SYNC.mcap") || !slices.Contains(createdFolders[0].FilterByNames, ".*") {
+		t.Fatalf("FilterByNames 应包含 *.SYNC.mcap 与 .*，实际: %v", createdFolders[0].FilterByNames)
+	}
+
+	// 验证含 .qc_fail 的条目已被标记为 error
+	mgr.assignedMu.RLock()
+	failItem := mgr.assigned["PRT-601_site_002_op03/20261231_100002_ep_fail"]
+	mgr.assignedMu.RUnlock()
+	if failItem == nil || failItem.Status != "error" || !strings.Contains(failItem.Message, ".qc_fail") {
+		t.Fatalf("含 .qc_fail 的条目应被拦截标记 error，实际: %+v", failItem)
+	}
+
+	// 第二轮：增量补传 ep2（复用已有 file-sync 目录），验证放行 ep2、保留正在上传的 ep1、精确排除 ep2 内部杂项并同步 FilterByNames
+	mgr.SyncAssignedEpisodes(AssignedSyncRequest{
+		Uploaded: []AssignedEpisodeInput{
+			{
+				ID:          "PRT-601_site_002_op03/20261231_100001_ep1",
+				EpisodeID:   "20261231_100001_ep1",
+				TaskDir:     "PRT-601_site_002_op03",
+				TaskDirPath: taskDir,
+				Directory:   ep1Dir,
+				FileName:    "rec_001.FIN.mcap",
+				FilePath:    ep1Fin,
+				FileSize:    13,
+				Source:      "scan",
+			},
+			{
+				ID:          "PRT-601_site_002_op03/20261231_100004_ep2",
+				EpisodeID:   "20261231_100004_ep2",
+				TaskDir:     "PRT-601_site_002_op03",
+				TaskDirPath: taskDir,
+				Directory:   ep2Dir,
+				FileName:    "ep2.FIN.mcap",
+				FilePath:    ep2Fin,
+				FileSize:    7,
+				Source:      "oss_batch",
+			},
+		},
+		UnuploadedByTask: []TaskExcludeGroup{
+			{
+				TaskDirPath:    taskDir,
+				ExcludeSubdirs: []string{"20261231_100003_ep_unuploaded"},
+			},
+		},
+		ReplaceAllExisting: true,
+	})
+
+	res2 := mgr.StartAutoUploadAssigned(context.Background(), 0, true)
+	if res2.Status != "started" || res2.ReusedDirs != 1 {
+		t.Fatalf("增量补传 ep2 应复用已有同步目录，实际: %+v", res2)
+	}
+	if !slices.Contains(delExcludes, "20261231_100004_ep2") {
+		t.Fatalf("复用目录时应从 ExcludePaths 放行 ep2，实际 del=%v", delExcludes)
+	}
+	if slices.Contains(addedExcludes, "20261231_100001_ep1") {
+		t.Fatalf("正在上传中的 ep1 不应被增量补传误加入 ExcludePaths，实际 add=%v", addedExcludes)
+	}
+	for _, want := range []string{"20261231_100004_ep2/ep2.SYNC.mcap", "20261231_100004_ep2/.qc_pass"} {
+		if !slices.Contains(addedExcludes, want) {
+			t.Fatalf("复用目录增量补传应精确追加排除 %q，实际 add=%v", want, addedExcludes)
+		}
+	}
+	if updatedSetting == nil || updatedSetting.FolderID != 42 || !slices.Contains(updatedSetting.Setting.FilterByNames, "*.SYNC.mcap") {
+		t.Fatalf("复用目录时应同步更新 /api/folder/setting 的 FilterByNames，实际: %+v", updatedSetting)
+	}
+
+	// 第三轮：验证兜底路径（UseAllowList=false）同样排除 yujian、散落文件、无 FIN.mcap 废目录与单条内部 SYNC.mcap
+	fallbackAligned := buildAlignedTaskExcludePaths(taskDir, taskExcludeBuildRequest{
+		UseAllowList: false,
+		BaseExcludes: []string{"20261231_100003_ep_unuploaded"},
+	})
+	for _, want := range []string{
+		"20261231_100003_ep_unuploaded",
+		"20261231_100002_ep_fail",
+		"yujian",
+		"empty_junk",
+		".hidden_dir",
+		"stray_note.txt",
+		"stray.FIN.mcap",
+		"20261231_100001_ep1/rec_001.SYNC.mcap",
+		"20261231_100004_ep2/ep2.SYNC.mcap",
+	} {
+		if !slices.Contains(fallbackAligned.ExcludePaths, want) {
+			t.Fatalf("兜底路径 ExcludePaths 缺少应排除项 %q，实际: %v", want, fallbackAligned.ExcludePaths)
+		}
+	}
+}
+

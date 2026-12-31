@@ -1803,13 +1803,30 @@ func (m *Manager) triggerTaskDirsFallback(ctx context.Context, input OSSBatchCom
 			dirName = filepath.Base(cleanLocal)
 		}
 
+		aligned := buildAlignedTaskExcludePaths(cleanLocal, taskExcludeBuildRequest{
+			UseAllowList: false,
+			BaseExcludes: td.ExcludeSubdirs,
+		})
+
 		if ex, exists := existingByLocal[normalizePathKey(cleanLocal)]; exists {
-			toDel, toAdd := diffExcludePaths(ex.ExcludePaths, td.ExcludeSubdirs)
+			toDel, toAdd := diffExcludePaths(ex.ExcludePaths, aligned.ExcludePaths)
 			if len(toDel) > 0 {
 				_, _ = m.daemonCli.DelExcludePaths(ctx, ex.LocalRootPath, toDel)
 			}
 			if len(toAdd) > 0 {
 				_, _ = m.daemonCli.AddExcludePaths(ctx, ex.LocalRootPath, toAdd)
+			}
+			if ex.FolderID > 0 {
+				sched := ex.Scheduler
+				if strings.TrimSpace(sched) == "" {
+					sched = cfg.DefaultScheduler
+				}
+				_, _ = m.daemonCli.UpdateFolderSetting(ctx, ex.FolderID, SyncSetting{
+					Scheduler:     sched,
+					AutoBackup:    ex.AutoBackup,
+					FirstRun:      ex.FirstRun,
+					FilterByNames: aligned.FilterByNames,
+				})
 			}
 			startResp, startErr := m.daemonCli.StartFolder(ctx, ex.LocalRootPath)
 			if startErr != nil || startResp == nil || startResp.Code != 0 {
@@ -1834,7 +1851,8 @@ func (m *Manager) triggerTaskDirsFallback(ctx context.Context, input OSSBatchCom
 			SyncMode:       1,
 			LocalRootPath:  cleanLocal,
 			RemoteSpace:    cfg.AutoDestSpace,
-			ExcludePaths:   td.ExcludeSubdirs,
+			ExcludePaths:   aligned.ExcludePaths,
+			FilterByNames:  aligned.FilterByNames,
 			Scheduler:      cfg.DefaultScheduler,
 			AutoBackup:     true,
 			AutoCreatePath: true,
@@ -1890,28 +1908,29 @@ func (m *Manager) triggerTaskDirsFallback(ctx context.Context, input OSSBatchCom
 }
 
 func diffExcludePaths(current, desired []string) (toDel, toAdd []string) {
-	curSet := make(map[string]struct{}, len(current))
+	curMap := make(map[string]string, len(current)) // normalized posix -> original string
 	for _, p := range current {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			curSet[p] = struct{}{}
+		raw := strings.TrimSpace(p)
+		norm := normalizeExcludeRelPath(raw)
+		if norm != "" {
+			curMap[norm] = raw
 		}
 	}
-	desSet := make(map[string]struct{}, len(desired))
+	desMap := make(map[string]string, len(desired))
 	for _, p := range desired {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			desSet[p] = struct{}{}
+		norm := normalizeExcludeRelPath(p)
+		if norm != "" {
+			desMap[norm] = norm
 		}
 	}
-	for p := range curSet {
-		if _, ok := desSet[p]; !ok {
-			toDel = append(toDel, p)
+	for norm, raw := range curMap {
+		if _, ok := desMap[norm]; !ok {
+			toDel = append(toDel, raw)
 		}
 	}
-	for p := range desSet {
-		if _, ok := curSet[p]; !ok {
-			toAdd = append(toAdd, p)
+	for norm, val := range desMap {
+		if _, ok := curMap[norm]; !ok {
+			toAdd = append(toAdd, val)
 		}
 	}
 	sort.Strings(toDel)
