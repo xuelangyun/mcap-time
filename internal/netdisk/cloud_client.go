@@ -143,20 +143,27 @@ type sessionState struct {
 
 // CloudClient 管理直连网盘 v8.3.0 REST API（用于云端目录浏览、建目录、部门空间自动建子目录与连通性测试）
 type CloudClient struct {
-	mu   sync.Mutex
-	sess *sessionState
+	mu          sync.Mutex
+	sess        *sessionState
+	failedMu    sync.RWMutex
+	failedHosts map[string]time.Time // 内网 Hosts 短暂不可达负缓存（key: ip:port），避免脱离内网后重复等待超时
 }
 
 // NewCloudClient 创建直连网盘云端 REST 客户端
 func NewCloudClient() *CloudClient {
-	return &CloudClient{}
+	return &CloudClient{
+		failedHosts: make(map[string]time.Time),
+	}
 }
 
-// Reset 清除缓存的直连会话（切换账号或修改 Hosts/SDK 凭据后调用）
+// Reset 清除缓存的直连会话与内网不可达负缓存（切换账号或修改 Hosts/SDK 凭据后调用）
 func (c *CloudClient) Reset() {
 	c.mu.Lock()
 	c.sess = nil
 	c.mu.Unlock()
+	c.failedMu.Lock()
+	clear(c.failedHosts)
+	c.failedMu.Unlock()
 }
 
 // TestConnection 主动执行一次带签名的网盘连通性与鉴权测试，返回耗时毫秒
@@ -199,15 +206,33 @@ func encodeHostsFingerprint(mappings []statsdb.NetdiskHostMapping) string {
 	return strings.Join(parts, ",")
 }
 
-const cloudHostsDialTimeout = 2500 * time.Millisecond
+const (
+	cloudHostsDialTimeout       = 2500 * time.Millisecond
+	cloudHostsFailureCacheTTL   = 30 * time.Second
+)
 
 func buildCloudHTTPClient(proxyHTTP, proxyHTTPS, noProxy string, hostsEnabled bool, mappings []statsdb.NetdiskHostMapping) *http.Client {
-	return buildCloudHTTPClientWithTimeout(proxyHTTP, proxyHTTPS, noProxy, hostsEnabled, mappings, cloudHostsDialTimeout)
+	return buildCloudHTTPClientWithCache(proxyHTTP, proxyHTTPS, noProxy, hostsEnabled, mappings, cloudHostsDialTimeout, nil, nil)
 }
 
 func buildCloudHTTPClientWithTimeout(proxyHTTP, proxyHTTPS, noProxy string, hostsEnabled bool, mappings []statsdb.NetdiskHostMapping, hostsTimeout time.Duration) *http.Client {
+	return buildCloudHTTPClientWithCache(proxyHTTP, proxyHTTPS, noProxy, hostsEnabled, mappings, hostsTimeout, nil, nil)
+}
+
+func buildCloudHTTPClientWithCache(
+	proxyHTTP, proxyHTTPS, noProxy string,
+	hostsEnabled bool,
+	mappings []statsdb.NetdiskHostMapping,
+	hostsTimeout time.Duration,
+	failedMu *sync.RWMutex,
+	failedHosts map[string]time.Time,
+) *http.Client {
 	if hostsTimeout <= 0 {
 		hostsTimeout = cloudHostsDialTimeout
+	}
+	if failedMu == nil || failedHosts == nil {
+		failedMu = &sync.RWMutex{}
+		failedHosts = make(map[string]time.Time)
 	}
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
@@ -227,21 +252,34 @@ func buildCloudHTTPClientWithTimeout(proxyHTTP, proxyHTTPS, noProxy string, host
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
-		Proxy:               nil,
+		Proxy:               nil, // 显式禁用系统代理，绝不走环境变量或操作系统代理
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if len(hostMap) > 0 {
 				host, port, err := net.SplitHostPort(addr)
 				if err == nil {
 					if ip, ok := hostMap[strings.ToLower(host)]; ok {
-						// 优先尝试内网 Hosts，不可达时自动回退系统 DNS，避免脱离内网后登录失败
-						hCtx, cancel := context.WithTimeout(ctx, hostsTimeout)
-						conn, hErr := dialer.DialContext(hCtx, network, net.JoinHostPort(ip, port))
-						cancel()
-						if hErr == nil {
-							return conn, nil
+						hostAddr := net.JoinHostPort(ip, port)
+						skipHosts := false
+						failedMu.RLock()
+						if until, failed := failedHosts[hostAddr]; failed && time.Now().Before(until) {
+							skipHosts = true
 						}
-						if ctx.Err() != nil {
-							return nil, ctx.Err()
+						failedMu.RUnlock()
+
+						if !skipHosts {
+							// 优先尝试内网 Hosts，不可达时记录 30s 负缓存并自动回退直连 DNS（不走系统代理）
+							hCtx, cancel := context.WithTimeout(ctx, hostsTimeout)
+							conn, hErr := dialer.DialContext(hCtx, network, hostAddr)
+							cancel()
+							if hErr == nil {
+								return conn, nil
+							}
+							if ctx.Err() != nil {
+								return nil, ctx.Err()
+							}
+							failedMu.Lock()
+							failedHosts[hostAddr] = time.Now().Add(cloudHostsFailureCacheTTL)
+							failedMu.Unlock()
 						}
 					}
 				}
@@ -308,7 +346,28 @@ func (c *CloudClient) ensureSession(ctx context.Context, creds AccountCredential
 	}
 	c.mu.Unlock()
 
-	hc := buildCloudHTTPClient(creds.ProxyHTTP, creds.ProxyHTTPS, creds.NoProxy, creds.HostsMappingEnabled, creds.HostsMappings)
+	// 控制面（密码登录与云端目录查询/建目录）统一优先走内网 Hosts（2.5s 不可达自动回退直连 DNS，绝不走系统代理）
+	effectiveHosts := creds.HostsMappings
+	if len(effectiveHosts) == 0 {
+		effectiveHosts = statsdb.DefaultNetdiskHostMappings()
+	}
+	c.failedMu.Lock()
+	if c.failedHosts == nil {
+		c.failedHosts = make(map[string]time.Time)
+	}
+	failedMap := c.failedHosts
+	c.failedMu.Unlock()
+
+	hc := buildCloudHTTPClientWithCache(
+		creds.ProxyHTTP,
+		creds.ProxyHTTPS,
+		creds.NoProxy,
+		len(effectiveHosts) > 0,
+		effectiveHosts,
+		cloudHostsDialTimeout,
+		&c.failedMu,
+		failedMap,
+	)
 	sess := &sessionState{
 		fingerprint:  fp,
 		endpoint:     creds.Endpoint,
@@ -330,21 +389,7 @@ func (c *CloudClient) ensureSession(ctx context.Context, creds AccountCredential
 		if creds.Username == "" || creds.Password == "" {
 			return nil, fmt.Errorf("网盘账号缺少用户名或密码，请先在「网盘设置」中保存网盘账号")
 		}
-		// 网盘密码登录优先走内网 Hosts（不可达时自动回退系统 DNS）
-		loginSess := sess
-		if !creds.HostsMappingEnabled {
-			loginHosts := creds.HostsMappings
-			if len(loginHosts) == 0 {
-				loginHosts = statsdb.DefaultNetdiskHostMappings()
-			}
-			if len(loginHosts) > 0 {
-				copySess := *sess
-				copySess.httpClient = buildCloudHTTPClient(creds.ProxyHTTP, creds.ProxyHTTPS, creds.NoProxy, true, loginHosts)
-				defer copySess.httpClient.CloseIdleConnections()
-				loginSess = &copySess
-			}
-		}
-		ak, sk, err := loginWithPassword(ctx, loginSess, creds)
+		ak, sk, err := loginWithPassword(ctx, sess, creds)
 		if err != nil {
 			return nil, err
 		}

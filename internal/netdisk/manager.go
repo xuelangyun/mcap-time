@@ -670,7 +670,7 @@ func (m *Manager) BuildCloudCredentials() (AccountCredentials, error) {
 		ProxyHTTP:           acc.ProxyHTTP,
 		ProxyHTTPS:          acc.ProxyHTTPS,
 		NoProxy:             acc.NoProxy,
-		HostsMappingEnabled: cfg.HostsMappingEnabled && len(srcHosts) > 0,
+		HostsMappingEnabled: len(srcHosts) > 0,
 		HostsMappings:       srcHosts,
 	}, nil
 }

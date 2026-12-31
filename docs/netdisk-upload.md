@@ -73,7 +73,7 @@ HTTP 路由层（internal/server/netdisk_api.go）
 
 3. **1G 内网 + 2G 公网自动带宽分流（PostgreSQL 分布式槽位）与登录优先 Hosts**
    - 守护进程流量经本机 `127.0.0.1:0` 路由代理转发：`public` 模式通过公共 UDP DNS（223.5.5.5 等）走 2G 公网出口，`hosts` 模式直连配置的内网 IP（默认 `10.200.100.61` / `10.200.100.200`）走 1G 内网出口并保持 TLS SNI，秒切无需重启守护进程。
-   - **网盘登录与连通性测试优先走内网 Hosts（不可达自动回退公网）**：守护进程全部登录初始化入口（手动登录、一键切号、启动自动登录、OSS 接力自动登录）在调用 `/api/init` 期间通过 `UploadRouteProxy.BeginPreferHostsForEndpoint` 对 Endpoint 域名（如 `disk.simiyun.cn`）优先走内网 Hosts（2.5s 短超时防脱离内网卡死，不可达自动回退公网 DNS，且不影响 `oss.simiyun.cn` 数据面 1G/2G 分流）；`CloudClient` 密码登录与「测试连接」同步启用内网 Hosts 优先并支持不可达自动回退。
+   - **网盘登录、连通性测试与云端目录查询均优先走内网 Hosts（不可达自动回退，绝不走系统代理）**：守护进程全部登录初始化入口（手动登录、一键切号、启动自动登录、OSS 接力自动登录）在调用 `/api/init` 期间通过 `UploadRouteProxy.BeginPreferHostsForEndpoint` 对 Endpoint 域名（如 `disk.simiyun.cn`）优先走内网 Hosts（2.5s 短超时 + 30s 不可达负缓存，不可达自动回退公网直连，不影响 `oss.simiyun.cn` 数据面 1G/2G 分流）；`CloudClient` 密码登录、「测试连接」与云端目录浏览/新建同步优先走内网 Hosts（2.5s 超时 + 30s 负缓存 + 直连 DNS 回退）；全链路显式禁用系统代理，且托管启动 `file-sync` 时自动剥离 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 环境变量。
    - **默认 `auto` 自动分流（吃满 1G + 2G = 3G 总带宽，抗网卡满载抖动）**：借助云端 PostgreSQL `mcap_netdisk_route_leases` 表维护唯一的 1G 内网槽位（单 RTT CTE SQL、90s TTL、常规 15s 续租）。仅当本机**正在上传网盘**时才抢占 1G 内网槽位（前台开传限时 1.8s 不阻塞），第 1 台上传跑满 1G 内网，其余同时上传的机器自动分流走 2G 公网；持有有效租约期间若因 1G 网卡打满导致 PG 偶发慢/超时，本地宽限期（距过期 >12s）内继续保持 1G 内网不抖动并每 5s 加快续租；空闲、暂停或传完后立即释放槽位让其他正在上传的机器接管；PG 离线或禁用时 0ms 自动走 2G 公网。
 
 4. **低本地盘写入、安全退出与优雅降级**
@@ -107,7 +107,8 @@ HTTP 路由层（internal/server/netdisk_api.go）
 | `POST /api/netdisk/config/auto-upload` | 快捷切换「传完自动传网盘」开关与自动接力参数 |
 | `POST /api/netdisk/assigned/start` | 对当前自动分配队列执行零 I/O 缓存去重并立即上传至设定路径 |
 | `POST /api/netdisk/assigned/{pause\|resume}` | 一键暂停或恢复网盘同步目录上传 |
-| `GET /api/netdisk/snapshot`、`GET /api/netdisk/events` | 实时快照与 SSE 推送（含 `assignedSummary`、`assignedItems` 与目录进度） |
+| `GET /api/netdisk/snapshot`、`GET /api/netdisk/events` | 实时快照与 SSE 推送（含 `snapshot`、`ws_event` 与实时卡顿诊断 `log` 流） |
+| `GET /api/netdisk/logs`、`POST /api/netdisk/logs/clear` | 获取与清空网盘 WS 实时传输与卡住诊断日志缓冲 |
 | `GET /api/upload/events` (`event: netdisk_handoff`) | OSS 整批完成后推送网盘自动接力结果，驱动前端自动切页或兜底提示 |
 | `GET/POST/DELETE /api/netdisk/accounts`、`POST /api/netdisk/accounts/activate` | 多账号加密保存、删除与一键切号 |
 | `POST /api/netdisk/auth/{init\|test\|logout}` | 守护进程登录初始化、内联连通性测试与注销 |

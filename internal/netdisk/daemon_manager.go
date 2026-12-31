@@ -131,6 +131,24 @@ func DetectBinary() string {
 	return ""
 }
 
+// stripSystemProxyEnv 剥离系统代理环境变量，确保托管的 file-sync 进程绝不走操作系统或环境变量代理
+func stripSystemProxyEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			out = append(out, kv)
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(key)) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func defaultProbeDaemonPort(port int, authToken string) daemonPortProbeState {
 	if port <= 0 {
 		return daemonPortFree
@@ -258,7 +276,7 @@ func (m *DaemonManager) startSingleflight(port int, authToken string) error {
 	}
 
 	cmd := exec.Command(m.binaryPath, args...)
-	env := os.Environ()
+	env := stripSystemProxyEnv(os.Environ())
 	if m.ioOpts.LowDiskWrite {
 		workers := m.ioOpts.TotalWorkers
 		if workers <= 0 {

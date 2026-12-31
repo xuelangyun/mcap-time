@@ -662,6 +662,23 @@
             </table>
           </div>
         </section>
+
+        <section class="stats-section-card upload-log-card" aria-label="网盘传输与卡顿日志">
+          <details class="upload-log-details" open>
+            <summary class="upload-log-head">
+              <span class="upload-log-title-wrap">
+                <span class="upload-log-chevron" aria-hidden="true">▾</span>
+                <span class="upload-log-title">网盘传输与卡顿日志（WS 实时）</span>
+                <span class="upload-log-count tabular">（<span id="ndLogCount">0</span> 条）</span>
+              </span>
+              <span class="upload-log-actions">
+                <button type="button" id="ndCopyLogBtn" class="btn btn-ghost btn-sm">复制</button>
+                <button type="button" id="ndClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
+              </span>
+            </summary>
+            <div id="ndLogBox" class="upload-log-box mono" role="log" aria-live="off"></div>
+          </details>
+        </section>
       </div>
 
       <!-- 子视图 2：历史记录 -->
@@ -957,10 +974,10 @@
               <textarea id="ndHostsMappings" rows="2" class="mono" placeholder="10.200.100.61  disk.simiyun.cn"></textarea>
             </label>
             <label class="nd-switch-row">
-              <input type="checkbox" id="ndHostsBrowseEnabled">
+              <input type="checkbox" id="ndHostsBrowseEnabled" checked>
               <span class="nd-switch-main">
-                <span class="nd-switch-title">云端目录浏览同时启用内网 Hosts 覆盖</span>
-                <span class="nd-switch-sub">默认关闭以走系统 DNS；仅当内网直连浏览更快时开启</span>
+                <span class="nd-switch-title">云端目录浏览与登录优先走内网 Hosts</span>
+                <span class="nd-switch-sub">默认优先直连内网 Hosts，不可达自动回退直连 DNS（绝不走系统代理）</span>
               </span>
             </label>
           </section>

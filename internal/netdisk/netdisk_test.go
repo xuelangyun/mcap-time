@@ -1270,3 +1270,233 @@ func TestNetdiskLoginPrefersHostsWithFallback(t *testing.T) {
 	}
 }
 
+func TestCloudBrowsePrefersHostsAndNoSystemProxy(t *testing.T) {
+	// 1. 验证托管子进程环境变量剥离系统代理（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY）
+	cleaned := stripSystemProxyEnv([]string{
+		"PATH=C:\\Windows",
+		"HTTP_PROXY=http://127.0.0.1:7890",
+		"https_proxy=http://127.0.0.1:7890",
+		"All_Proxy=socks5://127.0.0.1:7890",
+		"NO_PROXY=localhost",
+		"CUSTOM_KEY=keep",
+	})
+	for _, kv := range cleaned {
+		low := strings.ToLower(kv)
+		if strings.HasPrefix(low, "http_proxy=") || strings.HasPrefix(low, "https_proxy=") || strings.HasPrefix(low, "all_proxy=") || strings.HasPrefix(low, "no_proxy=") {
+			t.Fatalf("不应保留系统代理环境变量: %q", kv)
+		}
+	}
+	if !slices.Contains(cleaned, "PATH=C:\\Windows") || !slices.Contains(cleaned, "CUSTOM_KEY=keep") {
+		t.Fatalf("普通环境变量不应被误删: %v", cleaned)
+	}
+
+	// 2. 验证 CloudClient 查询云端目录默认优先走内网 Hosts，且完全忽略系统环境变量代理
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v8/file/folder-list" {
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Content":{"List":[{"FileId":101,"FileName":"archive"}]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer cloudSrv.Close()
+	cu, err := url.Parse(cloudSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli := NewCloudClient()
+	res, err := cli.ListSpaceDir(context.Background(), AccountCredentials{
+		Endpoint:            "http://disk.browse.invalid:" + cu.Port() + "/v8",
+		ClientUUID:          "test-client-uuid",
+		AuthMode:            "aksk",
+		AccessKey:           "ak",
+		SecretKey:           "sk",
+		HostsMappingEnabled: false, // 即使旧配置为 false，控制面目录查询仍应优先走内网 Hosts
+		HostsMappings: []statsdb.NetdiskHostMapping{
+			{IP: "127.0.0.1", Host: "disk.browse.invalid"},
+		},
+	}, "all", 0, "/", false, "")
+	if err != nil {
+		t.Fatalf("云端目录查询应优先走 Hosts 且忽略系统代理，实际失败: %v", err)
+	}
+	if res == nil || len(res.Entries) != 1 || res.Entries[0].Name != "archive" {
+		t.Fatalf("云端目录查询返回异常: %+v", res)
+	}
+
+	// 3. 验证 CloudClient 内网 Hosts 不可达时记录 30s 负缓存并自动回退直连 DNS
+	var failedMu sync.RWMutex
+	failedMap := make(map[string]time.Time)
+	hc := buildCloudHTTPClientWithCache("", "", "", true, []statsdb.NetdiskHostMapping{
+		{IP: "127.0.0.2", Host: "localhost"},
+	}, 150*time.Millisecond, &failedMu, failedMap)
+	resp, err := hc.Get("http://localhost:" + cu.Port() + "/v8/file/folder-list")
+	if err != nil {
+		t.Fatalf("CloudClient 内网 Hosts 不可达时应回退直连 DNS，实际失败: %v", err)
+	}
+	_ = resp.Body.Close()
+	failedMu.RLock()
+	_, cached := failedMap["127.0.0.2:"+cu.Port()]
+	failedMu.RUnlock()
+	if !cached {
+		t.Fatalf("CloudClient 内网 Hosts 不可达回退后应写入 30s 负缓存")
+	}
+}
+
+func TestHubWSStallDetectionAndLogPush(t *testing.T) {
+	// 1. 模拟守护进程提供 /api/exception/list，供卡住时异步抓取文件级异常明细
+	var (
+		folderStatusMu sync.Mutex
+		folderProgress = 35
+		folderFinished = int64(350 * 1024 * 1024)
+		folderRunning  = true
+	)
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/folder/list":
+			folderStatusMu.Lock()
+			p := folderProgress
+			fin := folderFinished
+			tr := folderRunning
+			folderStatusMu.Unlock()
+			b, _ := json.Marshal([]FolderInfo{{
+				SyncMode:       1,
+				FolderID:       7,
+				LocalRootPath:  `D:\data\PRT-701_site_001_op01`,
+				RemoteRootPath: "/archive/PRT-701_site_001_op01",
+				FolderStatus:   "transferring",
+				IsTransferring: tr,
+				Progress:       p,
+				RunningInfo: RunningInfo{
+					TotalFileCount:    2,
+					TotalSize:         1000 * 1024 * 1024,
+					FinishedFileCount: 0,
+					FinishedFileSize:  fin,
+					FailFileCount:     1,
+				},
+			}})
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":` + string(b) + `}`))
+		case "/api/exception/list":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":[{"Filename":"rec_001.FIN.mcap","Message":"云端分片超时重试中"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":{"TransferDetail":{},"TaskList":[]}}`))
+		}
+	}))
+	defer mockDaemon.Close()
+
+	u, err := url.Parse(mockDaemon.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+	cli := NewDaemonClient(u.Hostname(), port, "")
+	hub := NewHub(cli, nil, nil)
+	hub.stallThreshold = 60 * time.Millisecond
+	hub.stallRepeatInterval = 80 * time.Millisecond
+	hub.mu.Lock()
+	hub.wsConnected = true
+	hub.mu.Unlock()
+
+	subID, subCh := hub.Subscribe()
+	defer hub.Unsubscribe(subID)
+
+	// 2. 通过 WS 注入 file-message（记录当前卡住的文件、阶段、进度与速度=0）
+	hub.handleWSEvent(WSEvent{
+		ReceivedAt: time.Now().UnixMilli(),
+		Payload: `{"EventType":"file-message","Detail":{` +
+			`"LocalRootPath":"D:\\data\\PRT-701_site_001_op01",` +
+			`"MessageV2":"等待云端分片确认",` +
+			`"Progress":35,` +
+			`"TotalFileNumber":2,"FinishedFileNumber":0,` +
+			`"TotalFileSize":1048576000,"FinishedFileSize":367001600,` +
+			`"FolderUploadSpeed":0,` +
+			`"FileDetail":{"Filename":"20261231_ep1/rec_001.FIN.mcap","Speed":0,"SpeedType":"upload","Progress":35,"TaskStatus":"uploading"}` +
+			`}}`,
+	})
+
+	// 3. 首次刷新建立基线，超过 stallThreshold 后再次刷新触发卡住日志 + SSE event: log 推送 + 异步异常明细抓取
+	hub.refresh(context.Background(), true)
+	time.Sleep(80 * time.Millisecond)
+	hub.refresh(context.Background(), true)
+	time.Sleep(80 * time.Millisecond) // 等待异步 probeFolderExceptionsAsync 完成
+
+	snap := hub.GetSnapshot()
+	if snap.StallWarning == "" || !strings.Contains(snap.StallWarning, "rec_001.FIN.mcap") {
+		t.Fatalf("卡住检测应写入含 WS 文件现场的 StallWarning，实际: %q", snap.StallWarning)
+	}
+
+	_, logs := hub.LogsSnapshot()
+	joined := strings.Join(logs, "\n")
+	for _, want := range []string{"网盘上传卡住", "rec_001.FIN.mcap", "等待云端分片确认", "WS=已连接", "云端分片超时重试中"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("卡住诊断日志缺少关键信息 %q，实际日志:\n%s", want, joined)
+		}
+	}
+
+	// 验证 SSE 订阅通道确实收到了 event: log 推送
+	gotLogSSE := false
+	for {
+		select {
+		case msg := <-subCh:
+			if msg.Event == "log" && strings.Contains(string(msg.Data), "网盘上传卡住") {
+				gotLogSSE = true
+			}
+		default:
+			goto doneDrain1
+		}
+	}
+doneDrain1:
+	if !gotLogSSE {
+		t.Fatalf("SSE 订阅通道未收到 event: log 的卡住日志推送")
+	}
+
+	// 4. 验证 WS invalid_token 立即记录告警日志
+	hub.handleWSEvent(WSEvent{
+		ReceivedAt: time.Now().UnixMilli(),
+		Payload:    `{"EventType":"invalid_token","Detail":{"Message":"token expired"}}`,
+	})
+	_, logsAfterToken := hub.LogsSnapshot()
+	if !strings.Contains(strings.Join(logsAfterToken, "\n"), "WS:invalid_token") {
+		t.Fatalf("invalid_token 事件应写入告警日志，实际: %v", logsAfterToken)
+	}
+
+	// 5. 模拟进度恢复推进：应输出恢复日志并清除 StallWarning
+	folderStatusMu.Lock()
+	folderProgress = 68
+	folderFinished = 680 * 1024 * 1024
+	folderStatusMu.Unlock()
+	hub.handleWSEvent(WSEvent{
+		ReceivedAt: time.Now().UnixMilli(),
+		Payload: `{"EventType":"file-message","Detail":{` +
+			`"LocalRootPath":"D:\\data\\PRT-701_site_001_op01",` +
+			`"Progress":68,"TotalFileNumber":2,"FinishedFileNumber":1,` +
+			`"TotalFileSize":1048576000,"FinishedFileSize":713031680,` +
+			`"FolderUploadSpeed":52428800,` +
+			`"FileDetail":{"Filename":"20261231_ep1/rec_001.FIN.mcap","Speed":52428800,"SpeedType":"upload","Progress":68,"TaskStatus":"uploading"}` +
+			`}}`,
+	})
+	hub.refresh(context.Background(), true)
+
+	snapRecovered := hub.GetSnapshot()
+	if snapRecovered.StallWarning != "" {
+		t.Fatalf("上传恢复推进后应清除 StallWarning，实际: %q", snapRecovered.StallWarning)
+	}
+	_, logsRecovered := hub.LogsSnapshot()
+	if !strings.Contains(strings.Join(logsRecovered, "\n"), "网盘上传已恢复推进") {
+		t.Fatalf("上传恢复推进后应记录恢复日志，实际: %v", logsRecovered)
+	}
+
+	// 6. 验证 ClearLogs 清空并推送 reset
+	hub.ClearLogs()
+	_, logsCleared := hub.LogsSnapshot()
+	if len(logsCleared) != 0 {
+		t.Fatalf("ClearLogs 后日志应为空，实际 %d 条", len(logsCleared))
+	}
+}
+

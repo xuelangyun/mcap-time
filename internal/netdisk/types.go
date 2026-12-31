@@ -366,6 +366,13 @@ type IntranetLeaseStatus struct {
 	Message        string `json:"message,omitempty"`        // 面向前端展示的状态说明
 }
 
+// NetdiskLogPayload 为 SSE event: log 的网盘诊断日志推送载荷（与「数据上传」实时日志协议一致）
+type NetdiskLogPayload struct {
+	Seq   int64    `json:"seq"`
+	Logs  []string `json:"logs"`
+	Reset bool     `json:"reset,omitempty"`
+}
+
 // Snapshot 为推送给前端 SSE 与 /api/netdisk/snapshot 的完整实时状态快照
 type Snapshot struct {
 	Timestamp          int64                 `json:"timestamp"`
@@ -374,6 +381,7 @@ type Snapshot struct {
 	DaemonStatus       string                `json:"daemonStatus"`
 	DaemonAddr         string                `json:"daemonAddr"`
 	WSConnected        bool                  `json:"wsConnected"`
+	StallWarning       string                `json:"stallWarning,omitempty"`
 	UploadRouteMode    string                `json:"uploadRouteMode"`
 	EffectiveRouteMode string                `json:"effectiveRouteMode,omitempty"`
 	IntranetLease      IntranetLeaseStatus   `json:"intranetLease"`

@@ -6,6 +6,7 @@
  */
 
 import { createNetdiskSettingsController } from "./netdisk-settings.js";
+import { createUploadLogPanel } from "./upload-log.js";
 
 const ASSIGNED_STATUS_META = {
   pending: { label: "待上传网盘", cls: "" },
@@ -67,6 +68,15 @@ export function createNetdiskController({
       await loadConfig();
       onConfigSynced?.(config);
     },
+    onNotice: (msg) => showNotice(msg)
+  });
+
+  const logPanel = createUploadLogPanel({
+    boxEl: el.ndLogBox,
+    countEl: el.ndLogCount,
+    copyBtn: el.ndCopyLogBtn,
+    clearBtn: el.ndClearLogBtn,
+    onClear: () => apiJSON("/api/netdisk/logs/clear", { method: "POST" }),
     onNotice: (msg) => showNotice(msg)
   });
 
@@ -142,6 +152,11 @@ export function createNetdiskController({
     evtSource.addEventListener("snapshot", (evt) => {
       try {
         applySnapshot(JSON.parse(evt.data));
+      } catch (_) {}
+    });
+    evtSource.addEventListener("log", (evt) => {
+      try {
+        logPanel.applyEvent(JSON.parse(evt.data));
       } catch (_) {}
     });
     evtSource.onerror = () => {
@@ -224,7 +239,10 @@ export function createNetdiskController({
 
     let boxState = "is-idle";
     let labelText = "等待任务";
-    if (isTransferring) {
+    if (snap.stallWarning) {
+      boxState = "is-paused";
+      labelText = "上传疑似卡住（详见下方 WS 日志）";
+    } else if (isTransferring) {
       boxState = "is-active";
       labelText = "正在上传网盘";
     } else if (isPaused) {
@@ -619,6 +637,7 @@ export function createNetdiskController({
 
   return {
     async init() {
+      logPanel.bind();
       bindEvents();
       switchSubView("progress");
       connectSSE();
@@ -633,6 +652,7 @@ export function createNetdiskController({
         evtSource.close();
         evtSource = null;
       }
+      logPanel.destroy();
     },
     openSettings(pane = "account") {
       return settingsCtrl.open(pane, latestSnapshot);

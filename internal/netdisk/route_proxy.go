@@ -253,6 +253,7 @@ func (p *UploadRouteProxy) handleConnect(w http.ResponseWriter, r *http.Request)
 
 	upstreamConn, err := p.dialTarget(r.Context(), targetAddr, true)
 	if err != nil {
+		log.Printf("[netdisk-route-proxy] CONNECT %s 失败(mode=%s): %v", targetAddr, p.Mode(), err)
 		http.Error(w, "connect upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -319,6 +320,7 @@ func (p *UploadRouteProxy) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 	removeHopByHopHeaders(outReq.Header)
 
 	tr := &http.Transport{
+		Proxy: nil, // 显式禁用系统代理
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return p.dialTarget(ctx, addr, outReq.URL.Scheme == "https")
 		},
@@ -328,6 +330,7 @@ func (p *UploadRouteProxy) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		log.Printf("[netdisk-route-proxy] HTTP 转发 %s 失败(mode=%s): %v", outReq.URL.Host, p.Mode(), err)
 		http.Error(w, "proxy forward failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -429,7 +432,15 @@ func (p *UploadRouteProxy) dialPublicTarget(
 
 	if hasMapping && net.ParseIP(host) == nil {
 		if pubIP, ok := p.resolvePublicDNS(ctx, lowHost); ok && pubIP != "" {
-			return p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(pubIP, port))
+			pubAddr := net.JoinHostPort(pubIP, port)
+			conn, dErr := p.dialer.DialContext(ctx, "tcp", pubAddr)
+			if dErr == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			log.Printf("[netdisk-route-proxy] 公网 DNS 地址(%s -> %s) 建连失败，回退系统直连解析: %v", lowHost, pubAddr, dErr)
 		}
 	}
 

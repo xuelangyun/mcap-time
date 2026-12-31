@@ -191,6 +191,15 @@ func registerNetdiskRoutes(mux *http.ServeMux, mgr *netdisk.Manager) {
 			_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", initial)
 			flusher.Flush()
 		}
+		logSeq, initLogs := mgr.Hub().LogsSnapshot()
+		if logBytes, err := json.Marshal(netdisk.NetdiskLogPayload{
+			Seq:   logSeq,
+			Logs:  initLogs,
+			Reset: true,
+		}); err == nil {
+			_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", logBytes)
+			flusher.Flush()
+		}
 
 		subID, ch := mgr.Hub().Subscribe()
 		defer mgr.Hub().Unsubscribe(subID)
@@ -213,6 +222,27 @@ func registerNetdiskRoutes(mux *http.ServeMux, mgr *netdisk.Manager) {
 				flusher.Flush()
 			}
 		}
+	})
+
+	// 网盘实时诊断与卡顿日志（WS 事件 + 卡住检测）
+	mux.HandleFunc("GET /api/netdisk/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMgr(w) {
+			return
+		}
+		seq, logs := mgr.Hub().LogsSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":   true,
+			"seq":  seq,
+			"logs": logs,
+		})
+	})
+
+	mux.HandleFunc("POST /api/netdisk/logs/clear", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMgr(w) {
+			return
+		}
+		mgr.Hub().ClearLogs()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	// 网盘账号管理（列表/保存/删除/一键激活）

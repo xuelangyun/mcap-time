@@ -3,6 +3,7 @@ package netdisk
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"path/filepath"
 	"sort"
@@ -41,16 +42,26 @@ type wsFileMessageDetail struct {
 }
 
 type liveFolderState struct {
-	uploadSpeed   int64
-	downloadSpeed int64
-	totalFiles    int64
-	finishedFiles int64
-	totalBytes    int64
-	finishedBytes int64
-	progress      int
-	message       string
-	updatedAt     time.Time
-	activeFiles   map[string]ActiveFileItem
+	uploadSpeed       int64
+	downloadSpeed     int64
+	totalFiles        int64
+	finishedFiles     int64
+	totalBytes        int64
+	finishedBytes     int64
+	progress          int
+	message           string
+	messageV2         string
+	folderStatus      string
+	folderMsg         string
+	lastEventType     string
+	lastEventAt       time.Time
+	lastFile          string
+	lastFileStatus    string
+	lastFileSpeedType string
+	lastFileProgress  int
+	lastFileSpeed     int64
+	updatedAt         time.Time
+	activeFiles       map[string]ActiveFileItem
 }
 
 // SSEMessage 表示向浏览器推送的单条网盘 SSE 事件
@@ -89,11 +100,23 @@ type Hub struct {
 	uploadOnly   bool
 	snapshot     Snapshot
 	wsConnected  bool
+	wsEverConn   bool
 	liveFolders  map[string]*liveFolderState
 	speedHistory []SpeedPoint
 	recentEvents []WSEvent
 	subs         map[int]chan SSEMessage
 	nextSubID    int
+
+	logBuf                []string
+	logSeq                int64
+	lastWSEventAt         time.Time
+	lastNonHBEventAt      time.Time
+	lastNonHBEventType    string
+	lastNonHBEventSummary string
+	wsErrorSeen           map[string]time.Time
+	folderStalls          map[string]*folderStallTrack
+	stallThreshold        time.Duration
+	stallRepeatInterval   time.Duration
 
 	cachedReachable bool
 	cachedInit      bool
@@ -120,10 +143,15 @@ func NewHub(client *DaemonClient, manager *DaemonManager, metaProvider HubMetaPr
 		manager:        manager,
 		metaProvider:   metaProvider,
 		uploadOnly:     true,
-		liveFolders:    make(map[string]*liveFolderState),
-		speedHistory:   make([]SpeedPoint, 0, 64),
-		recentEvents:   make([]WSEvent, 0, 80),
-		subs:           make(map[int]chan SSEMessage),
+		liveFolders:         make(map[string]*liveFolderState),
+		speedHistory:        make([]SpeedPoint, 0, 64),
+		recentEvents:        make([]WSEvent, 0, 80),
+		subs:                make(map[int]chan SSEMessage),
+		logBuf:              make([]string, 0, defaultNetdiskLogMaxLines),
+		wsErrorSeen:         make(map[string]time.Time),
+		folderStalls:        make(map[string]*folderStallTrack),
+		stallThreshold:      defaultStallThreshold,
+		stallRepeatInterval: defaultStallRepeatInterval,
 		cachedFolders:  []FolderInfo{},
 		cachedUpRun:    FileListData{TaskList: []TransferTask{}},
 		cachedUpDone:   FileListData{TaskList: []TransferTask{}},
@@ -198,8 +226,21 @@ func (h *Hub) RestartWS(parentCtx context.Context) {
 	wsClient := NewWSClient(h.client, func(ev WSEvent) {
 		h.handleWSEvent(ev)
 	}, func(connected bool) {
+		now := time.Now()
 		h.mu.Lock()
+		prev := h.wsConnected
 		h.wsConnected = connected
+		if connected {
+			if !prev && h.wsEverConn {
+				h.appendLogLocked(now, "✓ [WS] 已重新连接 file-sync WebSocket 实时事件流")
+			}
+			h.wsEverConn = true
+		} else if prev {
+			hasActive := len(h.folderStalls) > 0 || h.snapshot.Summary.TransferringCount > 0 || h.snapshot.AssignedSummary.Uploading > 0
+			if hasActive {
+				h.appendLogLocked(now, "⚠ [WS] 上传期间与 file-sync 的 WebSocket 连接意外断开，正在自动重连…")
+			}
+		}
 		h.mu.Unlock()
 		h.TriggerRefresh()
 	})
@@ -282,12 +323,14 @@ func (h *Hub) handleWSEvent(ev WSEvent) {
 	markQueueDirty := false
 
 	var env wsEnvelope
+	hasEnv := false
 	if err := json.Unmarshal([]byte(ev.Payload), &env); err == nil && env.EventType != "" {
+		hasEnv = true
 		switch env.EventType {
 		case "file-message", "hash-file-message":
 			var d wsFileMessageDetail
 			if uErr := json.Unmarshal(env.Detail, &d); uErr == nil && strings.TrimSpace(d.LocalRootPath) != "" {
-				h.updateLiveFolder(d, now)
+				h.updateLiveFolder(env.EventType, d, now)
 			}
 		case "heartbeat":
 		case "file-transfer", "file-transfer-info", "file-transfer-status", "file-transfer-scanning", "file-transfer-conflict":
@@ -299,6 +342,9 @@ func (h *Hub) handleWSEvent(ev WSEvent) {
 	}
 
 	h.mu.Lock()
+	if hasEnv {
+		h.inspectWSEventForLogsLocked(env, now)
+	}
 	if markQueueDirty {
 		h.queueDirty = true
 	}
@@ -316,7 +362,7 @@ func (h *Hub) handleWSEvent(ev WSEvent) {
 	}
 }
 
-func (h *Hub) updateLiveFolder(d wsFileMessageDetail, now time.Time) {
+func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time.Time) {
 	key := normalizePathKey(d.LocalRootPath)
 	if key == "" {
 		return
@@ -325,13 +371,7 @@ func (h *Hub) updateLiveFolder(d wsFileMessageDetail, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	st, ok := h.liveFolders[key]
-	if !ok {
-		st = &liveFolderState{
-			activeFiles: make(map[string]ActiveFileItem),
-		}
-		h.liveFolders[key] = st
-	}
+	st := h.ensureLiveFolderLocked(key)
 
 	st.uploadSpeed = d.FolderUploadSpeed
 	st.downloadSpeed = d.FolderDownloadSpeed
@@ -351,17 +391,34 @@ func (h *Hub) updateLiveFolder(d wsFileMessageDetail, now time.Time) {
 		st.progress = d.Progress
 	}
 	if d.Message != "" {
-		st.message = d.Message
+		st.message = strings.TrimSpace(d.Message)
 	}
+	if d.MessageV2 != "" {
+		st.messageV2 = strings.TrimSpace(d.MessageV2)
+	}
+	st.lastEventType = eventType
+	st.lastEventAt = now
 	st.updatedAt = now
 
+	dirName := filepath.Base(filepath.Clean(d.LocalRootPath))
 	var completedFile string
 	if fn := strings.TrimSpace(d.FileDetail.Filename); fn != "" {
-		status := strings.ToLower(strings.TrimSpace(d.FileDetail.TaskStatus))
-		if status == "success" || status == "fail" || status == "failed" {
+		st.lastFile = fn
+		st.lastFileStatus = strings.TrimSpace(d.FileDetail.TaskStatus)
+		st.lastFileSpeedType = strings.TrimSpace(d.FileDetail.SpeedType)
+		st.lastFileProgress = d.FileDetail.Progress
+		st.lastFileSpeed = d.FileDetail.Speed
+
+		status := strings.ToLower(st.lastFileStatus)
+		if status == "success" || status == "fail" || status == "failed" || status == "error" {
 			delete(st.activeFiles, fn)
 			if status == "success" {
 				completedFile = fn
+			} else {
+				wsMsg := firstNonEmptyStr(st.messageV2, st.message)
+				h.appendWSErrorLogDedupeLocked(now, "file-fail:"+key+":"+fn+":"+status+":"+wsMsg,
+					fmt.Sprintf("⚠ [WS:%s] %s 文件传输异常：%s（状态=%s 进度=%d%% %s）",
+						eventType, dirName, fn, st.lastFileStatus, d.FileDetail.Progress, wsMsg))
 			}
 		} else {
 			st.activeFiles[fn] = ActiveFileItem{
@@ -371,6 +428,19 @@ func (h *Hub) updateLiveFolder(d wsFileMessageDetail, now time.Time) {
 				Progress:   d.FileDetail.Progress,
 				TaskStatus: d.FileDetail.TaskStatus,
 				UpdatedAt:  now.UnixMilli(),
+			}
+		}
+		h.lastNonHBEventSummary = fmt.Sprintf("%s/%s (%s %d%% %s/s)",
+			dirName, fn, nonEmptyOr(st.lastFileSpeedType, st.lastFileStatus), d.FileDetail.Progress, formatBytesHuman(d.FileDetail.Speed))
+	} else {
+		msgText := firstNonEmptyStr(st.messageV2, st.message)
+		if msgText != "" {
+			h.lastNonHBEventSummary = fmt.Sprintf("%s %s", dirName, msgText)
+			low := strings.ToLower(msgText)
+			if strings.Contains(msgText, "失败") || strings.Contains(msgText, "错误") || strings.Contains(msgText, "不足") ||
+				strings.Contains(msgText, "超时") || strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "timeout") {
+				h.appendWSErrorLogDedupeLocked(now, "file-msg-err:"+key+":"+msgText,
+					fmt.Sprintf("⚠ [WS:%s] %s：%s", eventType, dirName, msgText))
 			}
 		}
 	}
@@ -431,9 +501,10 @@ func (h *Hub) refresh(ctx context.Context, force bool) {
 	lastFolderAt := h.lastFolderAt
 	lastQueueAt := h.lastQueueAt
 	queueDirty := h.queueDirty
+	hasBgWork := len(h.folderStalls) > 0 || len(h.liveFolders) > 0 || h.snapshot.Summary.TransferringCount > 0 || h.snapshot.AssignedSummary.Uploading > 0
 	h.mu.RUnlock()
 
-	if !force && subCount == 0 {
+	if !force && subCount == 0 && !hasBgWork {
 		if now.Sub(lastPingAt) < 15*time.Second {
 			return
 		}
@@ -541,6 +612,8 @@ func (h *Hub) refresh(ctx context.Context, force bool) {
 	h.queueDirty = queueDirty
 
 	snap := h.buildSnapshotLocked(now, reachable, initialized, statusText, rawFolders, upRunning, upSuccess, downRunning, downSuccess)
+	stallWarn, probeFolders := h.evaluateStallsLocked(now, reachable, initialized, snap.Folders, snap.AssignedSummary)
+	snap.StallWarning = stallWarn
 	h.snapshot = snap
 	onFolders := h.onFoldersUpdate
 	foldersCopy := append([]FolderProgress(nil), snap.Folders...)
@@ -552,6 +625,10 @@ func (h *Hub) refresh(ctx context.Context, force bool) {
 	}
 	if onFolders != nil && len(foldersCopy) > 0 {
 		go onFolders(foldersCopy)
+	}
+	for _, pf := range probeFolders {
+		folderCopy := pf
+		go h.probeFolderExceptionsAsync(ctx, folderCopy)
 	}
 }
 
