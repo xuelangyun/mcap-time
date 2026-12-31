@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -203,7 +203,7 @@ func (h *Hub) inspectWSEventForLogsLocked(env wsEnvelope, now time.Time) {
 			if strings.TrimSpace(fs.FolderMsg) != "" {
 				st.folderMsg = strings.TrimSpace(fs.FolderMsg)
 			}
-			dirName := filepath.Base(filepath.Clean(fs.LocalRootPath))
+			dirName := displayPathBase(fs.LocalRootPath)
 			summary := fmt.Sprintf("%s status=%s", dirName, st.folderStatus)
 			if st.folderMsg != "" {
 				summary += " msg=" + st.folderMsg
@@ -237,7 +237,7 @@ func (h *Hub) inspectWSEventForLogsLocked(env wsEnvelope, now time.Time) {
 			if fr.FinishedFileSize >= 0 {
 				st.finishedBytes = fr.FinishedFileSize
 			}
-			dirName := filepath.Base(filepath.Clean(fr.LocalRootPath))
+			dirName := displayPathBase(fr.LocalRootPath)
 			h.lastNonHBEventSummary = fmt.Sprintf("%s %d/%d 文件 (%s/%s)",
 				dirName, fr.FinishedFileCount, fr.TotalFileCount,
 				formatBytesHuman(fr.FinishedFileSize), formatBytesHuman(fr.TotalSize))
@@ -311,7 +311,7 @@ func (h *Hub) evaluateStallsLocked(
 			continue
 		}
 		seenKeys[key] = struct{}{}
-		dirName := filepath.Base(filepath.Clean(fp.LocalRootPath))
+		dirName := displayPathBase(fp.LocalRootPath)
 		if dirName == "" || dirName == "." {
 			dirName = fp.LocalRootPath
 		}
@@ -557,7 +557,7 @@ func (h *Hub) probeFolderExceptionsAsync(ctx context.Context, fp FolderProgress)
 	if summary == "" {
 		return
 	}
-	dirName := filepath.Base(filepath.Clean(fp.LocalRootPath))
+	dirName := displayPathBase(fp.LocalRootPath)
 	h.AppendLog(fmt.Sprintf("⚠ [守护进程异常明细] %s：%s", dirName, summary))
 }
 
@@ -659,4 +659,18 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// displayPathBase 跨平台提取路径末级目录/文件名（同时兼容 Windows 反斜杠与 POSIX 斜杠）
+func displayPathBase(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return ""
+	}
+	base := path.Base(s)
+	if base == "." || base == "/" {
+		return strings.TrimSpace(raw)
+	}
+	return base
 }

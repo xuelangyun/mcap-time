@@ -417,7 +417,7 @@ func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time
 	st.lastEventAt = now
 	st.updatedAt = now
 
-	dirName := filepath.Base(filepath.Clean(d.LocalRootPath))
+	dirName := displayPathBase(d.LocalRootPath)
 	var completedFile string
 	if fn := strings.TrimSpace(d.FileDetail.Filename); fn != "" {
 		st.lastFile = fn
@@ -431,7 +431,7 @@ func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time
 			delete(st.activeFiles, fn)
 			if status == "success" || status == "finished" || status == "done" {
 				completedFile = fn
-				baseFn := filepath.Base(strings.ReplaceAll(fn, "\\", "/"))
+				baseFn := displayPathBase(fn)
 				h.appendLogLocked(now, fmt.Sprintf(
 					"✓ [WS] %s 完成文件：%s（%d/%d · 总进度 %d%% · 速率 %s/s）",
 					dirName, baseFn, st.finishedFiles, st.totalFiles, st.progress, formatBytesHuman(st.uploadSpeed),
@@ -456,7 +456,7 @@ func (h *Hub) updateLiveFolder(eventType string, d wsFileMessageDetail, now time
 			// 正常上传/校验期间按 15s 节流（或完成文件数推进时）记录真实 WS 进度摘要，保证日志与实际传输一致
 			activeSpd := max(st.uploadSpeed, d.FileDetail.Speed)
 			if activeSpd > 0 && (st.lastProgressLogAt.IsZero() || now.Sub(st.lastProgressLogAt) >= 15*time.Second || st.finishedFiles > st.lastLoggedFinishedFiles) {
-				baseFn := filepath.Base(strings.ReplaceAll(fn, "\\", "/"))
+				baseFn := displayPathBase(fn)
 				stageLabel := "上传中"
 				if strings.EqualFold(st.lastFileSpeedType, "hash") {
 					stageLabel = "校验哈希"
