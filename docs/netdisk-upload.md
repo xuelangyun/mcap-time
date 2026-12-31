@@ -71,8 +71,9 @@ HTTP 路由层（internal/server/netdisk_api.go）
    - **绝不读盘算哈希阻塞上传**：`SyncAssignedEpisodes` 与 `StartAutoUploadAssigned` 仅执行零 I/O 缓存检查（OSS `upload_records` 已有 SHA-256 + 本地 `netdisk_file_hashes`），立即将待传目录交给 `file-sync` 守护进程上传，由 `file-sync` 原生 MD5 秒传兜底，避免重复读盘争抢 I/O。
    - **同任务目录与单条文件严格对齐 `manifest.go`**：`manifest_filter.go` 采用顶层白名单 + 递归文件级排除与 `FilterByNames` 双保险——仅放行待传/在途单条子目录，自动排除未上传 OSS 条目、已传/重复条目、任务根目录散落文件、`yujian`、空/废目录、含 `.qc_fail` 的不合格条目，以及单条目录内的非 `*FIN.mcap`（如 `*.SYNC.mcap`）、隐藏文件（`.qc_pass`/`.qc_upload.json` 等）、临时/备份/日志文件与忽略子目录；已存在同步规则的目录通过 `AddExcludePaths` / `DelExcludePaths` + `/api/folder/setting`（`FilterByNames`）增量更新后调用 `StartFolder` 补传。
 
-3. **1G 内网 + 2G 公网自动带宽分流（PostgreSQL 分布式槽位）**
+3. **1G 内网 + 2G 公网自动带宽分流（PostgreSQL 分布式槽位）与登录优先 Hosts**
    - 守护进程流量经本机 `127.0.0.1:0` 路由代理转发：`public` 模式通过公共 UDP DNS（223.5.5.5 等）走 2G 公网出口，`hosts` 模式直连配置的内网 IP（默认 `10.200.100.61` / `10.200.100.200`）走 1G 内网出口并保持 TLS SNI，秒切无需重启守护进程。
+   - **网盘登录与连通性测试优先走内网 Hosts（不可达自动回退公网）**：守护进程全部登录初始化入口（手动登录、一键切号、启动自动登录、OSS 接力自动登录）在调用 `/api/init` 期间通过 `UploadRouteProxy.BeginPreferHostsForEndpoint` 对 Endpoint 域名（如 `disk.simiyun.cn`）优先走内网 Hosts（2.5s 短超时防脱离内网卡死，不可达自动回退公网 DNS，且不影响 `oss.simiyun.cn` 数据面 1G/2G 分流）；`CloudClient` 密码登录与「测试连接」同步启用内网 Hosts 优先并支持不可达自动回退。
    - **默认 `auto` 自动分流（吃满 1G + 2G = 3G 总带宽，抗网卡满载抖动）**：借助云端 PostgreSQL `mcap_netdisk_route_leases` 表维护唯一的 1G 内网槽位（单 RTT CTE SQL、90s TTL、常规 15s 续租）。仅当本机**正在上传网盘**时才抢占 1G 内网槽位（前台开传限时 1.8s 不阻塞），第 1 台上传跑满 1G 内网，其余同时上传的机器自动分流走 2G 公网；持有有效租约期间若因 1G 网卡打满导致 PG 偶发慢/超时，本地宽限期（距过期 >12s）内继续保持 1G 内网不抖动并每 5s 加快续租；空闲、暂停或传完后立即释放槽位让其他正在上传的机器接管；PG 离线或禁用时 0ms 自动走 2G 公网。
 
 4. **低本地盘写入、安全退出与优雅降级**

@@ -193,8 +193,13 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 
 	var uploadProxy *UploadRouteProxy
 	if !opts.DisableProxy {
-		// 启动初期默认先按 public 建代理，待注入 PG 租约协调器或显式切换后才启用内网 Hosts
-		p, err := NewUploadRouteProxy(ctx, "public", cfg.HostsMappings)
+		initHosts := cfg.HostsMappings
+		if len(initHosts) == 0 {
+			initHosts = statsdb.DefaultNetdiskHostMappings()
+		}
+		// 启动初期默认先按 public 建代理，待注入 PG 租约协调器或显式切换后才启用内网 Hosts；
+		// 登录初始化阶段由 BeginPreferHostsForEndpoint 自动对 Endpoint 域名优先走 Hosts。
+		p, err := NewUploadRouteProxy(ctx, "public", initHosts)
 		if err != nil {
 			log.Printf("[网盘上传] 启动内置上传路由代理失败: %v", err)
 		} else {
@@ -347,6 +352,49 @@ func (m *Manager) Close() {
 	if m.uploadProxy != nil {
 		_ = m.uploadProxy.Close()
 	}
+}
+
+func (m *Manager) effectiveHostsMappings(cfg statsdb.NetdiskConfig) []statsdb.NetdiskHostMapping {
+	if len(cfg.HostsMappings) > 0 {
+		return cfg.HostsMappings
+	}
+	return statsdb.DefaultNetdiskHostMappings()
+}
+
+// ensureDaemonOnlineForAuth 登录/切号前检查守护进程是否在线；若离线且开启自动托管则自动拉起并短等待就绪
+func (m *Manager) ensureDaemonOnlineForAuth(ctx context.Context, cfg statsdb.NetdiskConfig) {
+	pingCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	reachable, _, _, _ := m.daemonCli.Ping(pingCtx)
+	cancel()
+	if reachable || !cfg.AutoManage || !m.daemonMgr.Status().Managed {
+		return
+	}
+	if err := m.daemonMgr.Start(cfg.DaemonPort, cfg.AuthToken); err != nil {
+		return
+	}
+	for i := 0; i < 10; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+		pCtx, pCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		r, _, _, _ := m.daemonCli.Ping(pCtx)
+		pCancel()
+		if r {
+			return
+		}
+	}
+}
+
+// initDaemonPreferHosts 执行 file-sync 守护进程登录初始化，登录期间自动让 Endpoint 域名优先走内网 Hosts（不可达自动回退公网）
+func (m *Manager) initDaemonPreferHosts(ctx context.Context, input InitInput) (*BaseResponse, error) {
+	if m.uploadProxy != nil {
+		cfg := m.store.GetNetdiskConfig()
+		release := m.uploadProxy.BeginPreferHostsForEndpoint(input.Endpoint, m.effectiveHostsMappings(cfg))
+		defer release()
+	}
+	return m.daemonCli.Init(ctx, input)
 }
 
 func (m *Manager) daemonNetworkProxy(httpProxy, httpsProxy, noProxy, user, pass string) NetworkProxy {
@@ -604,10 +652,7 @@ func (m *Manager) BuildCloudCredentials() (AccountCredentials, error) {
 	if uuid == "" {
 		uuid = cfg.ClientUUID
 	}
-	srcHosts := cfg.HostsMappings
-	if cfg.HostsMappingEnabled && len(srcHosts) == 0 {
-		srcHosts = statsdb.DefaultNetdiskHostMappings()
-	}
+	srcHosts := m.effectiveHostsMappings(cfg)
 	return AccountCredentials{
 		Endpoint:            acc.Endpoint,
 		ClientUUID:          uuid,
@@ -630,10 +675,11 @@ func (m *Manager) BuildCloudCredentials() (AccountCredentials, error) {
 	}, nil
 }
 
-// TestConnection 直接测试表单或已保存账号与网盘服务端的连通性和登录鉴权（不改动当前守护进程会话）
+// TestConnection 直接测试表单或已保存账号与网盘服务端的连通性和登录鉴权（优先走内网 Hosts，不可达自动回退公网；不改动当前守护进程会话）
 func (m *Manager) TestConnection(ctx context.Context, req AuthInitRequest) (int64, error) {
 	cfg := m.store.GetNetdiskConfig()
 	sdkCID, sdkCSec := m.store.GetNetdiskSDKClientCredentials()
+	srcHosts := m.effectiveHostsMappings(cfg)
 
 	creds := AccountCredentials{
 		Endpoint:            strings.TrimSpace(req.Endpoint),
@@ -652,8 +698,8 @@ func (m *Manager) TestConnection(ctx context.Context, req AuthInitRequest) (int6
 		ProxyHTTP:           strings.TrimSpace(req.ProxyHTTP),
 		ProxyHTTPS:          strings.TrimSpace(req.ProxyHTTPS),
 		NoProxy:             strings.TrimSpace(req.NoProxy),
-		HostsMappingEnabled: cfg.HostsMappingEnabled,
-		HostsMappings:       cfg.HostsMappings,
+		HostsMappingEnabled: len(srcHosts) > 0,
+		HostsMappings:       srcHosts,
 	}
 
 	// 若未传密码/密钥且存在已保存账号，则自动复用已加密保存的凭据做连通性验证
@@ -749,22 +795,7 @@ func (m *Manager) InitAuth(ctx context.Context, req AuthInitRequest) (*BaseRespo
 	}
 
 	// 如果守护进程未在线且启用了自动托管，尝试先自动启动守护进程再执行初始化
-	pingCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	reachable, _, _, _ := m.daemonCli.Ping(pingCtx)
-	cancel()
-	if !reachable && cfg.AutoManage && m.daemonMgr.Status().Managed {
-		if err := m.daemonMgr.Start(cfg.DaemonPort, cfg.AuthToken); err == nil {
-			for i := 0; i < 10; i++ {
-				time.Sleep(300 * time.Millisecond)
-				pCtx, pCancel := context.WithTimeout(ctx, 800*time.Millisecond)
-				r, _, _, _ := m.daemonCli.Ping(pCtx)
-				pCancel()
-				if r {
-					break
-				}
-			}
-		}
-	}
+	m.ensureDaemonOnlineForAuth(ctx, cfg)
 
 	input := InitInput{
 		Endpoint:    req.Endpoint,
@@ -787,7 +818,7 @@ func (m *Manager) InitAuth(ctx context.Context, req AuthInitRequest) (*BaseRespo
 		NetworkProxy: m.daemonNetworkProxy(req.ProxyHTTP, req.ProxyHTTPS, req.NoProxy, req.ProxyUser, req.ProxyPass),
 	}
 
-	resp, err := m.daemonCli.Init(ctx, input)
+	resp, err := m.initDaemonPreferHosts(ctx, input)
 	if err != nil {
 		return nil, nil, fmt.Errorf("连接 file-sync 守护进程失败: %w", err)
 	}
@@ -843,6 +874,7 @@ func (m *Manager) InitAuth(ctx context.Context, req AuthInitRequest) (*BaseRespo
 
 	if ok {
 		m.cloudCli.Reset()
+		_, _ = m.ApplyUploadRouteToDaemon(ctx)
 		if cfg.UploadSpeedLimitMB > 0 {
 			_, _ = m.daemonCli.SetSpeedLimit(ctx, SpeedLimit{
 				UploadLimit: uint64(cfg.UploadSpeedLimitMB * 1024 * 1024),
@@ -874,7 +906,9 @@ func (m *Manager) ActivateAccount(ctx context.Context, accountID string) (*BaseR
 		downConc = 1
 	}
 
-	resp, err := m.daemonCli.Init(ctx, InitInput{
+	m.ensureDaemonOnlineForAuth(ctx, cfg)
+
+	resp, err := m.initDaemonPreferHosts(ctx, InitInput{
 		Endpoint:    acc.Endpoint,
 		ClientUUID:  acc.ClientUUID,
 		Username:    acc.Username,
@@ -913,6 +947,12 @@ func (m *Manager) ActivateAccount(ctx context.Context, accountID string) (*BaseR
 			c.ProxyHTTPS = acc.ProxyHTTPS
 			c.NoProxy = acc.NoProxy
 		})
+		_, _ = m.ApplyUploadRouteToDaemon(ctx)
+		if cfg.UploadSpeedLimitMB > 0 {
+			_, _ = m.daemonCli.SetSpeedLimit(ctx, SpeedLimit{
+				UploadLimit: uint64(cfg.UploadSpeedLimitMB * 1024 * 1024),
+			})
+		}
 	}
 	m.hub.TriggerRefresh()
 	accounts, _ := m.store.ListNetdiskAccounts()
@@ -973,7 +1013,7 @@ func (m *Manager) AutoLoginAndResume(ctx context.Context) {
 			downConc = 1
 		}
 		initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		resp, err := m.daemonCli.Init(initCtx, InitInput{
+		resp, err := m.initDaemonPreferHosts(initCtx, InitInput{
 			Endpoint:    acc.Endpoint,
 			ClientUUID:  acc.ClientUUID,
 			Username:    acc.Username,
@@ -1685,7 +1725,7 @@ func (m *Manager) ensureDaemonReadyForHandoff(ctx context.Context, cfg statsdb.N
 			downConc = 1
 		}
 		initCtx, iCancel := context.WithTimeout(ctx, 20*time.Second)
-		resp, initErr := m.daemonCli.Init(initCtx, InitInput{
+		resp, initErr := m.initDaemonPreferHosts(initCtx, InitInput{
 			Endpoint:    acc.Endpoint,
 			ClientUUID:  acc.ClientUUID,
 			Username:    acc.Username,

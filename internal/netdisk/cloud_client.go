@@ -199,7 +199,16 @@ func encodeHostsFingerprint(mappings []statsdb.NetdiskHostMapping) string {
 	return strings.Join(parts, ",")
 }
 
+const cloudHostsDialTimeout = 2500 * time.Millisecond
+
 func buildCloudHTTPClient(proxyHTTP, proxyHTTPS, noProxy string, hostsEnabled bool, mappings []statsdb.NetdiskHostMapping) *http.Client {
+	return buildCloudHTTPClientWithTimeout(proxyHTTP, proxyHTTPS, noProxy, hostsEnabled, mappings, cloudHostsDialTimeout)
+}
+
+func buildCloudHTTPClientWithTimeout(proxyHTTP, proxyHTTPS, noProxy string, hostsEnabled bool, mappings []statsdb.NetdiskHostMapping, hostsTimeout time.Duration) *http.Client {
+	if hostsTimeout <= 0 {
+		hostsTimeout = cloudHostsDialTimeout
+	}
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -224,7 +233,16 @@ func buildCloudHTTPClient(proxyHTTP, proxyHTTPS, noProxy string, hostsEnabled bo
 				host, port, err := net.SplitHostPort(addr)
 				if err == nil {
 					if ip, ok := hostMap[strings.ToLower(host)]; ok {
-						return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+						// 优先尝试内网 Hosts，不可达时自动回退系统 DNS，避免脱离内网后登录失败
+						hCtx, cancel := context.WithTimeout(ctx, hostsTimeout)
+						conn, hErr := dialer.DialContext(hCtx, network, net.JoinHostPort(ip, port))
+						cancel()
+						if hErr == nil {
+							return conn, nil
+						}
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
 					}
 				}
 			}
@@ -312,7 +330,21 @@ func (c *CloudClient) ensureSession(ctx context.Context, creds AccountCredential
 		if creds.Username == "" || creds.Password == "" {
 			return nil, fmt.Errorf("网盘账号缺少用户名或密码，请先在「网盘设置」中保存网盘账号")
 		}
-		ak, sk, err := loginWithPassword(ctx, sess, creds)
+		// 网盘密码登录优先走内网 Hosts（不可达时自动回退系统 DNS）
+		loginSess := sess
+		if !creds.HostsMappingEnabled {
+			loginHosts := creds.HostsMappings
+			if len(loginHosts) == 0 {
+				loginHosts = statsdb.DefaultNetdiskHostMappings()
+			}
+			if len(loginHosts) > 0 {
+				copySess := *sess
+				copySess.httpClient = buildCloudHTTPClient(creds.ProxyHTTP, creds.ProxyHTTPS, creds.NoProxy, true, loginHosts)
+				defer copySess.httpClient.CloseIdleConnections()
+				loginSess = &copySess
+			}
+		}
+		ak, sk, err := loginWithPassword(ctx, loginSess, creds)
 		if err != nil {
 			return nil, err
 		}

@@ -1095,3 +1095,178 @@ func TestNetdiskUploadStrictlyAlignedWithManifest(t *testing.T) {
 	}
 }
 
+func TestNetdiskLoginPrefersHostsWithFallback(t *testing.T) {
+	// 1. 验证 UploadRouteProxy 在 public 模式下，登录期间对 Endpoint 域名优先走 Hosts，同时不影响数据面域名
+	intranetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("intranet-ok"))
+	}))
+	defer intranetSrv.Close()
+	intranetURL, err := url.Parse(intranetSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intranetPort := intranetURL.Port()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mappings := []statsdb.NetdiskHostMapping{
+		{IP: "127.0.0.1", Host: "disk.login.invalid"},
+		{IP: "127.0.0.1", Host: "oss.upload.invalid"},
+	}
+	proxy, err := NewUploadRouteProxy(ctx, "public", mappings)
+	if err != nil {
+		t.Fatalf("创建路由代理失败: %v", err)
+	}
+	defer proxy.Close()
+	proxy.dnsAddrs = nil
+	proxy.hostsDialTimeout = 150 * time.Millisecond
+
+	proxyURL, err := url.Parse(proxy.ProxyURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	viaProxy := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		},
+		Timeout: 3 * time.Second,
+	}
+
+	release := proxy.BeginPreferHostsForEndpoint("http://disk.login.invalid/v8", mappings)
+
+	// 登录 Endpoint 域名在 public 模式下依然优先命中内网 Hosts
+	resp, err := viaProxy.Get("http://disk.login.invalid:" + intranetPort + "/v8/account/login")
+	if err != nil {
+		t.Fatalf("登录期间 Endpoint 应优先走 Hosts 命中本地服务，实际失败: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d", resp.StatusCode)
+	}
+
+	// 非登录数据面域名（oss.upload.invalid）仍受 public 模式约束，不应走内网 Hosts
+	respData, err := viaProxy.Get("http://oss.upload.invalid:" + intranetPort + "/upload")
+	if err == nil {
+		_ = respData.Body.Close()
+		if respData.StatusCode == http.StatusOK {
+			t.Fatalf("public 模式下非登录数据面域名不应被登录优先 Hosts 影响")
+		}
+	}
+
+	// 释放登录作用域后恢复普通 public 路由
+	release()
+	respAfter, err := viaProxy.Get("http://disk.login.invalid:" + intranetPort + "/v8/account/login")
+	if err == nil {
+		_ = respAfter.Body.Close()
+		if respAfter.StatusCode == http.StatusOK {
+			t.Fatalf("释放登录优先 Hosts 后，public 模式不应继续命中无效域名的 Hosts")
+		}
+	}
+
+	// 2. 验证内网 Hosts 不可达时自动回退（UploadRouteProxy + CloudClient）
+	fallbackMappings := []statsdb.NetdiskHostMapping{
+		{IP: "127.0.0.2", Host: "localhost"},
+	}
+	relFallback := proxy.BeginPreferHostsForEndpoint("http://localhost/v8", fallbackMappings)
+	defer relFallback()
+	respFB, err := viaProxy.Get("http://localhost:" + intranetPort + "/v8/account/login")
+	if err != nil {
+		t.Fatalf("UploadRouteProxy 内网 Hosts 不可达时应自动回退公网/DNS，实际失败: %v", err)
+	}
+	_ = respFB.Body.Close()
+	if respFB.StatusCode != http.StatusOK {
+		t.Fatalf("回退请求期望 200，实际 %d", respFB.StatusCode)
+	}
+	// 验证 30s 负缓存生效（failedHosts 已记录不可达内网地址，后续连接不再重复等待）
+	proxy.mu.RLock()
+	_, hasNegCache := proxy.failedHosts["127.0.0.2:"+intranetPort]
+	proxy.mu.RUnlock()
+	if !hasNegCache {
+		t.Fatalf("内网 Hosts 不可达回退后应记录 30s 负缓存")
+	}
+
+	cloudHC := buildCloudHTTPClientWithTimeout("", "", "", true, fallbackMappings, 150*time.Millisecond)
+	respCloud, err := cloudHC.Get("http://localhost:" + intranetPort + "/v8/open-info/server-key")
+	if err != nil {
+		t.Fatalf("CloudClient 内网 Hosts 不可达时应自动回退系统 DNS，实际失败: %v", err)
+	}
+	_ = respCloud.Body.Close()
+	if respCloud.StatusCode != http.StatusOK {
+		t.Fatalf("CloudClient 回退请求期望 200，实际 %d", respCloud.StatusCode)
+	}
+
+	// 3. 验证 Manager.InitAuth 在公网模式下调用 /api/init 期间自动开启对应 Endpoint 的登录优先 Hosts，结束后自动释放且不篡改公网模式
+	st := openTestStore(t)
+	var mgr *Manager
+	var observedPreferDuringInit bool
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ping":
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+		case "/api/init":
+			if mgr != nil && mgr.uploadProxy != nil {
+				mgr.uploadProxy.mu.RLock()
+				observedPreferDuringInit = mgr.uploadProxy.loginHosts["disk.simiyun.cn"] > 0
+				mgr.uploadProxy.mu.RUnlock()
+			}
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		default:
+			_, _ = w.Write([]byte(`{"Code":0,"Message":"OK"}`))
+		}
+	}))
+	defer mockDaemon.Close()
+	du, _ := url.Parse(mockDaemon.URL)
+	dPort, _ := strconv.Atoi(du.Port())
+	_, err = st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = du.Hostname()
+		c.DaemonPort = dPort
+		c.UploadRouteMode = "public"
+		c.AutoManage = false
+		c.AutoLogin = false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err = NewManager(ManagerOptions{
+		Store:        st,
+		StateDir:     t.TempDir(),
+		AutoStart:    false,
+		DisableProxy: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		mgr.Cancel()
+		if mgr.uploadProxy != nil {
+			_ = mgr.uploadProxy.Close()
+		}
+	}()
+
+	initResp, _, err := mgr.InitAuth(context.Background(), AuthInitRequest{
+		Endpoint: "https://disk.simiyun.cn/v8",
+		AuthMode: "pwd",
+		Username: "tester",
+		Password: "secret",
+	})
+	if err != nil || initResp == nil || initResp.Code != 0 {
+		t.Fatalf("InitAuth 失败: resp=%+v err=%v", initResp, err)
+	}
+	if !observedPreferDuringInit {
+		t.Fatalf("InitAuth 执行 /api/init 期间，uploadProxy 应对 disk.simiyun.cn 开启登录优先 Hosts")
+	}
+	mgr.uploadProxy.mu.RLock()
+	remaining := mgr.uploadProxy.loginHosts["disk.simiyun.cn"]
+	mgr.uploadProxy.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("InitAuth 结束后应释放登录优先 Hosts 引用计数，实际剩余 %d", remaining)
+	}
+	if mgr.uploadProxy.Mode() != "public" {
+		t.Fatalf("登录优先 Hosts 不应改动整体上传路由模式，实际 mode=%q", mgr.uploadProxy.Mode())
+	}
+}
+

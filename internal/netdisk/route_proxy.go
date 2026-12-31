@@ -22,6 +22,11 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+const (
+	defaultLoginHostsDialTimeout = 2500 * time.Millisecond
+	loginHostsFailureCacheTTL    = 30 * time.Second
+)
+
 // UploadRouteProxy 是内嵌在 mcap-time 中的本机回环 HTTP/CONNECT 路由代理
 // 让 file-sync 守护进程通过本代理出网，从而实现公网 DNS（绕过系统 hosts）与内网 Hosts 秒级热切换
 type UploadRouteProxy struct {
@@ -30,14 +35,17 @@ type UploadRouteProxy struct {
 	addr   string
 	dialer *net.Dialer
 
-	mu            sync.RWMutex
-	mode          string // "public" | "hosts"
-	hostMap       map[string]string
-	upstreamHTTP  string
-	upstreamHTTPS string
-	noProxy       string
-	upstreamUser  string
-	upstreamPass  string
+	mu               sync.RWMutex
+	mode             string // "public" | "hosts"
+	hostMap          map[string]string
+	loginHosts       map[string]int       // 登录期间优先走内网 Hosts（不可达自动回退公网）的域名引用计数
+	failedHosts      map[string]time.Time // 内网 Hosts 短暂不可达负缓存（key: ip:port），避免外网登录多连接重复等超时
+	hostsDialTimeout time.Duration        // 登录优先走 Hosts 时的短建连超时（默认 2.5s）
+	upstreamHTTP     string
+	upstreamHTTPS    string
+	noProxy          string
+	upstreamUser     string
+	upstreamPass     string
 
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsCacheEntry
@@ -57,9 +65,12 @@ func NewUploadRouteProxy(ctx context.Context, mode string, mappings []statsdb.Ne
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		},
-		hostMap:  make(map[string]string),
-		dnsCache: make(map[string]dnsCacheEntry),
-		dnsAddrs: []string{"223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53", "8.8.8.8:53"},
+		hostMap:          make(map[string]string),
+		loginHosts:       make(map[string]int),
+		failedHosts:      make(map[string]time.Time),
+		hostsDialTimeout: defaultLoginHostsDialTimeout,
+		dnsCache:         make(map[string]dnsCacheEntry),
+		dnsAddrs:         []string{"223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53", "8.8.8.8:53"},
 	}
 	p.UpdateRouting(mode, mappings)
 
@@ -121,6 +132,7 @@ func (p *UploadRouteProxy) UpdateRouting(mode string, mappings []statsdb.Netdisk
 	p.mu.Lock()
 	p.mode = normMode
 	p.hostMap = hm
+	clear(p.failedHosts)
 	p.mu.Unlock()
 }
 
@@ -153,6 +165,69 @@ func (p *UploadRouteProxy) Mode() string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.mode
+}
+
+// BeginPreferHostsForEndpoint 在网盘登录初始化期间为 Endpoint 域名开启「优先走内网 Hosts，不可达自动回退公网」策略。
+// 不修改整体上传路由模式（不影响 oss.simiyun.cn 等数据面 1G/2G 分流），并发登录通过引用计数安全隔离。
+func (p *UploadRouteProxy) BeginPreferHostsForEndpoint(endpoint string, mappings []statsdb.NetdiskHostMapping) func() {
+	if p == nil {
+		return func() {}
+	}
+	host := extractEndpointHostname(endpoint)
+	if host == "" {
+		return func() {}
+	}
+	if len(mappings) == 0 {
+		mappings = statsdb.DefaultNetdiskHostMappings()
+	}
+
+	p.mu.Lock()
+	if p.loginHosts == nil {
+		p.loginHosts = make(map[string]int)
+	}
+	if len(mappings) > 0 {
+		hm := make(map[string]string, len(mappings))
+		for _, m := range mappings {
+			ip := strings.TrimSpace(m.IP)
+			h := strings.ToLower(strings.TrimSpace(m.Host))
+			if ip != "" && h != "" {
+				hm[h] = ip
+			}
+		}
+		if len(hm) > 0 {
+			p.hostMap = hm
+		}
+	}
+	p.loginHosts[host]++
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if cur := p.loginHosts[host]; cur <= 1 {
+				delete(p.loginHosts, host)
+			} else {
+				p.loginHosts[host] = cur - 1
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+func extractEndpointHostname(endpoint string) string {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }
 
 func (p *UploadRouteProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -279,6 +354,8 @@ func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, is
 	p.mu.RLock()
 	mode := p.mode
 	mappedIP, hasMapping := p.hostMap[lowHost]
+	preferHosts := p.loginHosts[lowHost] > 0
+	hostsTimeout := p.hostsDialTimeout
 	upHTTP := p.upstreamHTTP
 	upHTTPS := p.upstreamHTTPS
 	noProxy := p.noProxy
@@ -286,26 +363,73 @@ func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, is
 	upPass := p.upstreamPass
 	p.mu.RUnlock()
 
+	if hostsTimeout <= 0 {
+		hostsTimeout = defaultLoginHostsDialTimeout
+	}
+
+	// 网盘登录期间对 Endpoint 域名优先尝试内网 Hosts（短超时防脱离内网卡死，不可达自动回退公网；
+	// 若同一内网 ip:port 刚探测失败，30s 负缓存内直接走公网避免多连接重复等待）
+	if preferHosts && hasMapping && mappedIP != "" {
+		hostAddr := net.JoinHostPort(mappedIP, port)
+		skipHosts := false
+		p.mu.RLock()
+		if until, failed := p.failedHosts[hostAddr]; failed && time.Now().Before(until) {
+			skipHosts = true
+		}
+		p.mu.RUnlock()
+
+		if !skipHosts {
+			hCtx, cancel := context.WithTimeout(ctx, hostsTimeout)
+			conn, hErr := p.dialer.DialContext(hCtx, "tcp", hostAddr)
+			cancel()
+			if hErr == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			p.mu.Lock()
+			if p.failedHosts == nil {
+				p.failedHosts = make(map[string]time.Time)
+			}
+			p.failedHosts[hostAddr] = time.Now().Add(loginHostsFailureCacheTTL)
+			p.mu.Unlock()
+			log.Printf("[netdisk-route-proxy] 登录优先走内网 Hosts(%s -> %s) 不可达，30s 内自动回退公网: %v", lowHost, hostAddr, hErr)
+		}
+		return p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, isHTTPS, hasMapping, upHTTP, upHTTPS, noProxy, upUser, upPass)
+	}
+
 	if mode == "hosts" && hasMapping && mappedIP != "" {
 		return p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(mappedIP, port))
 	}
 
 	if mode == "public" {
-		upRaw := upHTTPS
-		if !isHTTPS && upHTTP != "" {
-			upRaw = upHTTP
-		}
-		if upRaw == "" {
-			upRaw = upHTTP
-		}
-		if upRaw != "" && !matchesNoProxy(lowHost, noProxy) {
-			return p.dialViaUpstreamProxy(ctx, upRaw, upUser, upPass, targetAddr)
-		}
+		return p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, isHTTPS, hasMapping, upHTTP, upHTTPS, noProxy, upUser, upPass)
+	}
 
-		if hasMapping && net.ParseIP(host) == nil {
-			if pubIP, ok := p.resolvePublicDNS(ctx, lowHost); ok && pubIP != "" {
-				return p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(pubIP, port))
-			}
+	return p.dialer.DialContext(ctx, "tcp", targetAddr)
+}
+
+func (p *UploadRouteProxy) dialPublicTarget(
+	ctx context.Context,
+	host, lowHost, port, targetAddr string,
+	isHTTPS, hasMapping bool,
+	upHTTP, upHTTPS, noProxy, upUser, upPass string,
+) (net.Conn, error) {
+	upRaw := upHTTPS
+	if !isHTTPS && upHTTP != "" {
+		upRaw = upHTTP
+	}
+	if upRaw == "" {
+		upRaw = upHTTP
+	}
+	if upRaw != "" && !matchesNoProxy(lowHost, noProxy) {
+		return p.dialViaUpstreamProxy(ctx, upRaw, upUser, upPass, targetAddr)
+	}
+
+	if hasMapping && net.ParseIP(host) == nil {
+		if pubIP, ok := p.resolvePublicDNS(ctx, lowHost); ok && pubIP != "" {
+			return p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(pubIP, port))
 		}
 	}
 
