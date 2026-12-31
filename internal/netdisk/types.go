@@ -351,6 +351,8 @@ type SummaryMetrics struct {
 	TotalBytes          int64   `json:"totalBytes"`
 	RemainBytes         int64   `json:"remainBytes"`
 	OverallPercent      float64 `json:"overallPercent"`
+	ETASeconds          float64 `json:"etaSeconds,omitempty"`      // 预估总剩余传输秒数（30 秒平滑速率，<=0 表示未知）
+	ETAFinishUnixMs     int64   `json:"etaFinishUnixMs,omitempty"` // 预估全部完成时间戳（Unix 毫秒，<=0 表示未知）
 }
 
 // IntranetLeaseStatus 描述通过 PostgreSQL 协调的网盘内网线路独占租约实时状态

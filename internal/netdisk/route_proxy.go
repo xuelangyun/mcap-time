@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -27,6 +30,23 @@ const (
 	loginHostsFailureCacheTTL    = 30 * time.Second
 )
 
+// activeTunnel 记录经由本地代理建立的 HTTPS CONNECT 隧道，便于热切换路由时主动断流重连
+type activeTunnel struct {
+	clientConn   net.Conn
+	upstreamConn net.Conn
+	routeMode    string // 建连时生效的数据面路由模式（public | hosts）
+	loginPrefer  bool   // 是否由登录优先内网策略建立（路由切换时不误伤登录控制连接）
+	targetHost   string
+}
+
+// dialResult 封装代理建连结果及所采用的路由元数据
+type dialResult struct {
+	conn        net.Conn
+	routeMode   string
+	routeGen    uint64
+	loginPrefer bool
+}
+
 // UploadRouteProxy 是内嵌在 mcap-time 中的本机回环 HTTP/CONNECT 路由代理
 // 让 file-sync 守护进程通过本代理出网，从而实现公网 DNS（绕过系统 hosts）与内网 Hosts 秒级热切换
 type UploadRouteProxy struct {
@@ -37,10 +57,12 @@ type UploadRouteProxy struct {
 
 	mu               sync.RWMutex
 	mode             string // "public" | "hosts"
+	routeGen         uint64 // 路由模式或 Hosts 映射每次实质变更时自增，用于判定在途隧道是否过期
 	hostMap          map[string]string
-	loginHosts       map[string]int       // 登录期间优先走内网 Hosts（不可达自动回退公网）的域名引用计数
-	failedHosts      map[string]time.Time // 内网 Hosts 短暂不可达负缓存（key: ip:port），避免外网登录多连接重复等超时
-	hostsDialTimeout time.Duration        // 登录优先走 Hosts 时的短建连超时（默认 2.5s）
+	tunnels          map[*activeTunnel]struct{} // 活跃的 CONNECT 长连接隧道集合
+	loginHosts       map[string]int             // 登录期间优先走内网 Hosts（不可达自动回退公网）的域名引用计数
+	failedHosts      map[string]time.Time       // 内网 Hosts 短暂不可达负缓存（key: ip:port），避免外网登录多连接重复等超时
+	hostsDialTimeout time.Duration              // 登录优先走 Hosts 时的短建连超时（默认 2.5s）
 	upstreamHTTP     string
 	upstreamHTTPS    string
 	noProxy          string
@@ -50,6 +72,7 @@ type UploadRouteProxy struct {
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsCacheEntry
 	dnsAddrs []string
+	dohURLs  []string // UDP 53 受限或被劫持时的公网 DoH 回退地址
 }
 
 // NewUploadRouteProxy 在 127.0.0.1 随机空闲端口启动本地路由代理
@@ -66,11 +89,13 @@ func NewUploadRouteProxy(ctx context.Context, mode string, mappings []statsdb.Ne
 			KeepAlive: 30 * time.Second,
 		},
 		hostMap:          make(map[string]string),
+		tunnels:          make(map[*activeTunnel]struct{}),
 		loginHosts:       make(map[string]int),
 		failedHosts:      make(map[string]time.Time),
 		hostsDialTimeout: defaultLoginHostsDialTimeout,
 		dnsCache:         make(map[string]dnsCacheEntry),
 		dnsAddrs:         []string{"223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53", "8.8.8.8:53"},
+		dohURLs:          []string{"https://223.5.5.5/resolve", "https://1.12.12.12/resolve"},
 	}
 	p.UpdateRouting(mode, mappings)
 
@@ -102,20 +127,22 @@ func (p *UploadRouteProxy) ProxyURL() string {
 	return "http://" + p.addr
 }
 
-// Close 优雅关闭本机路由代理
+// Close 优雅关闭本机路由代理并释放全部活跃隧道
 func (p *UploadRouteProxy) Close() error {
 	if p == nil || p.srv == nil {
 		return nil
 	}
+	p.closeAllTunnels()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return p.srv.Shutdown(ctx)
 }
 
-// UpdateRouting 原子切换路由模式（public/hosts）与内网 Hosts 映射表
-func (p *UploadRouteProxy) UpdateRouting(mode string, mappings []statsdb.NetdiskHostMapping) {
+// UpdateRouting 原子切换路由模式（public/hosts）与内网 Hosts 映射表；
+// 当路由模式或映射表发生实质变更时，主动断开旧模式下已建立的活跃 CONNECT 长连接，迫使上传端立即重连到新线路，并返回断开的隧道数。
+func (p *UploadRouteProxy) UpdateRouting(mode string, mappings []statsdb.NetdiskHostMapping) int {
 	if p == nil {
-		return
+		return 0
 	}
 	normMode := "public"
 	if strings.EqualFold(strings.TrimSpace(mode), "hosts") {
@@ -129,10 +156,79 @@ func (p *UploadRouteProxy) UpdateRouting(mode string, mappings []statsdb.Netdisk
 			hm[host] = ip
 		}
 	}
+
+	var toClose []*activeTunnel
 	p.mu.Lock()
+	changed := p.mode != normMode || !maps.Equal(p.hostMap, hm)
 	p.mode = normMode
 	p.hostMap = hm
 	clear(p.failedHosts)
+	if changed {
+		p.routeGen++
+		for tun := range p.tunnels {
+			if tun.loginPrefer {
+				continue
+			}
+			delete(p.tunnels, tun)
+			toClose = append(toClose, tun)
+		}
+	}
+	p.mu.Unlock()
+
+	if changed {
+		p.dnsMu.Lock()
+		clear(p.dnsCache)
+		p.dnsMu.Unlock()
+	}
+
+	for _, tun := range toClose {
+		if tun.clientConn != nil {
+			_ = tun.clientConn.Close()
+		}
+		if tun.upstreamConn != nil {
+			_ = tun.upstreamConn.Close()
+		}
+	}
+	if len(toClose) > 0 {
+		log.Printf("[netdisk-route-proxy] 路由已切换为 %s，主动断开 %d 条旧 CONNECT 长连接以立即切换出口", normMode, len(toClose))
+	}
+	return len(toClose)
+}
+
+func (p *UploadRouteProxy) closeAllTunnels() {
+	p.mu.Lock()
+	toClose := make([]*activeTunnel, 0, len(p.tunnels))
+	for tun := range p.tunnels {
+		delete(p.tunnels, tun)
+		toClose = append(toClose, tun)
+	}
+	p.mu.Unlock()
+	for _, tun := range toClose {
+		if tun.clientConn != nil {
+			_ = tun.clientConn.Close()
+		}
+		if tun.upstreamConn != nil {
+			_ = tun.upstreamConn.Close()
+		}
+	}
+}
+
+func (p *UploadRouteProxy) registerTunnel(tun *activeTunnel, dialGen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !tun.loginPrefer && p.routeGen != dialGen {
+		return false
+	}
+	if p.tunnels == nil {
+		p.tunnels = make(map[*activeTunnel]struct{})
+	}
+	p.tunnels[tun] = struct{}{}
+	return true
+}
+
+func (p *UploadRouteProxy) unregisterTunnel(tun *activeTunnel) {
+	p.mu.Lock()
+	delete(p.tunnels, tun)
 	p.mu.Unlock()
 }
 
@@ -251,12 +347,13 @@ func (p *UploadRouteProxy) handleConnect(w http.ResponseWriter, r *http.Request)
 		targetAddr = net.JoinHostPort(targetAddr, "443")
 	}
 
-	upstreamConn, err := p.dialTarget(r.Context(), targetAddr, true)
+	dialRes, err := p.dialTarget(r.Context(), targetAddr, true)
 	if err != nil {
 		log.Printf("[netdisk-route-proxy] CONNECT %s 失败(mode=%s): %v", targetAddr, p.Mode(), err)
 		http.Error(w, "connect upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	upstreamConn := dialRes.conn
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -269,6 +366,21 @@ func (p *UploadRouteProxy) handleConnect(w http.ResponseWriter, r *http.Request)
 		upstreamConn.Close()
 		return
 	}
+
+	targetHost, _, _ := net.SplitHostPort(targetAddr)
+	tun := &activeTunnel{
+		clientConn:   clientConn,
+		upstreamConn: upstreamConn,
+		routeMode:    dialRes.routeMode,
+		loginPrefer:  dialRes.loginPrefer,
+		targetHost:   strings.ToLower(strings.TrimSpace(targetHost)),
+	}
+	if !p.registerTunnel(tun, dialRes.routeGen) {
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+		return
+	}
+	defer p.unregisterTunnel(tun)
 
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		clientConn.Close()
@@ -322,7 +434,11 @@ func (p *UploadRouteProxy) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 	tr := &http.Transport{
 		Proxy: nil, // 显式禁用系统代理
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return p.dialTarget(ctx, addr, outReq.URL.Scheme == "https")
+			res, err := p.dialTarget(ctx, addr, outReq.URL.Scheme == "https")
+			if err != nil {
+				return nil, err
+			}
+			return res.conn, nil
 		},
 		DisableCompression: true,
 	}
@@ -347,16 +463,72 @@ func (p *UploadRouteProxy) handleHTTPForward(w http.ResponseWriter, r *http.Requ
 	_, _ = io.CopyBuffer(w, resp.Body, buf)
 }
 
-func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, isHTTPS bool) (net.Conn, error) {
+// lookupHostMappingLocked 在持有 p.mu 读锁时查找域名对应的内网 Hosts IP（精确匹配优先，其次匹配最长子域名后缀）
+func (p *UploadRouteProxy) lookupHostMappingLocked(lowHost string) (string, bool) {
+	if ip, ok := p.hostMap[lowHost]; ok && ip != "" {
+		return ip, true
+	}
+	bestLen := 0
+	bestIP := ""
+	for host, ip := range p.hostMap {
+		if ip == "" || host == "" {
+			continue
+		}
+		if len(host) > bestLen && strings.HasSuffix(lowHost, "."+host) {
+			bestLen = len(host)
+			bestIP = ip
+		}
+	}
+	return bestIP, bestIP != ""
+}
+
+// shouldBypassLocalHostsLocked 在持有 p.mu 读锁时判断公网模式下该域名是否应强制走公网 DNS 绕过本机 hosts / 内网 DNS
+func (p *UploadRouteProxy) shouldBypassLocalHostsLocked(lowHost string) bool {
+	if _, matched := p.lookupHostMappingLocked(lowHost); matched {
+		return true
+	}
+	for host := range p.hostMap {
+		root := extractRootDomain(host)
+		if root != "" && (lowHost == root || strings.HasSuffix(lowHost, "."+root)) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRootDomain 从多级域名提取归属主域（如 oss.simiyun.cn -> simiyun.cn），避免单级或保留测试域名误匹配
+func extractRootDomain(host string) string {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), ".")
+	parts := strings.Split(h, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	last := parts[len(parts)-1]
+	if last == "invalid" || last == "local" || last == "localhost" || last == "test" {
+		return ""
+	}
+	second := parts[len(parts)-2]
+	if len(last) == 2 && (second == "com" || second == "net" || second == "org" || second == "gov" || second == "edu" || second == "co") {
+		if len(parts) < 4 {
+			return ""
+		}
+		return strings.Join(parts[len(parts)-3:], ".")
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
+}
+
+func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, isHTTPS bool) (dialResult, error) {
 	host, port, err := net.SplitHostPort(targetAddr)
 	if err != nil {
-		return nil, err
+		return dialResult{}, err
 	}
 	lowHost := strings.ToLower(strings.TrimSpace(host))
 
 	p.mu.RLock()
 	mode := p.mode
-	mappedIP, hasMapping := p.hostMap[lowHost]
+	gen := p.routeGen
+	mappedIP, hasMapping := p.lookupHostMappingLocked(lowHost)
+	bypassLocalHosts := p.shouldBypassLocalHostsLocked(lowHost)
 	preferHosts := p.loginHosts[lowHost] > 0
 	hostsTimeout := p.hostsDialTimeout
 	upHTTP := p.upstreamHTTP
@@ -386,10 +558,10 @@ func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, is
 			conn, hErr := p.dialer.DialContext(hCtx, "tcp", hostAddr)
 			cancel()
 			if hErr == nil {
-				return conn, nil
+				return dialResult{conn: conn, routeMode: "hosts", routeGen: gen, loginPrefer: true}, nil
 			}
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return dialResult{}, ctx.Err()
 			}
 			p.mu.Lock()
 			if p.failedHosts == nil {
@@ -399,24 +571,40 @@ func (p *UploadRouteProxy) dialTarget(ctx context.Context, targetAddr string, is
 			p.mu.Unlock()
 			log.Printf("[netdisk-route-proxy] 登录优先走内网 Hosts(%s -> %s) 不可达，30s 内自动回退公网: %v", lowHost, hostAddr, hErr)
 		}
-		return p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, isHTTPS, hasMapping, upHTTP, upHTTPS, noProxy, upUser, upPass)
+		conn, dErr := p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, mappedIP, isHTTPS, bypassLocalHosts, upHTTP, upHTTPS, noProxy, upUser, upPass)
+		if dErr != nil {
+			return dialResult{}, dErr
+		}
+		return dialResult{conn: conn, routeMode: "public", routeGen: gen, loginPrefer: true}, nil
 	}
 
 	if mode == "hosts" && hasMapping && mappedIP != "" {
-		return p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(mappedIP, port))
+		conn, dErr := p.dialer.DialContext(ctx, "tcp", net.JoinHostPort(mappedIP, port))
+		if dErr != nil {
+			return dialResult{}, dErr
+		}
+		return dialResult{conn: conn, routeMode: "hosts", routeGen: gen}, nil
 	}
 
 	if mode == "public" {
-		return p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, isHTTPS, hasMapping, upHTTP, upHTTPS, noProxy, upUser, upPass)
+		conn, dErr := p.dialPublicTarget(ctx, host, lowHost, port, targetAddr, mappedIP, isHTTPS, bypassLocalHosts, upHTTP, upHTTPS, noProxy, upUser, upPass)
+		if dErr != nil {
+			return dialResult{}, dErr
+		}
+		return dialResult{conn: conn, routeMode: "public", routeGen: gen}, nil
 	}
 
-	return p.dialer.DialContext(ctx, "tcp", targetAddr)
+	conn, dErr := p.dialer.DialContext(ctx, "tcp", targetAddr)
+	if dErr != nil {
+		return dialResult{}, dErr
+	}
+	return dialResult{conn: conn, routeMode: mode, routeGen: gen}, nil
 }
 
 func (p *UploadRouteProxy) dialPublicTarget(
 	ctx context.Context,
-	host, lowHost, port, targetAddr string,
-	isHTTPS, hasMapping bool,
+	host, lowHost, port, targetAddr, avoidIntranetIP string,
+	isHTTPS, bypassLocalHosts bool,
 	upHTTP, upHTTPS, noProxy, upUser, upPass string,
 ) (net.Conn, error) {
 	upRaw := upHTTPS
@@ -430,8 +618,8 @@ func (p *UploadRouteProxy) dialPublicTarget(
 		return p.dialViaUpstreamProxy(ctx, upRaw, upUser, upPass, targetAddr)
 	}
 
-	if hasMapping && net.ParseIP(host) == nil {
-		if pubIP, ok := p.resolvePublicDNS(ctx, lowHost); ok && pubIP != "" {
+	if bypassLocalHosts && net.ParseIP(host) == nil {
+		if pubIP, ok := p.resolvePublicDNS(ctx, lowHost, avoidIntranetIP); ok && pubIP != "" {
 			pubAddr := net.JoinHostPort(pubIP, port)
 			conn, dErr := p.dialer.DialContext(ctx, "tcp", pubAddr)
 			if dErr == nil {
@@ -441,6 +629,13 @@ func (p *UploadRouteProxy) dialPublicTarget(
 				return nil, ctx.Err()
 			}
 			log.Printf("[netdisk-route-proxy] 公网 DNS 地址(%s -> %s) 建连失败，回退系统直连解析: %v", lowHost, pubAddr, dErr)
+		} else {
+			p.dnsMu.Lock()
+			hasPublicResolvers := len(p.dnsAddrs) > 0 || len(p.dohURLs) > 0
+			p.dnsMu.Unlock()
+			if hasPublicResolvers {
+				log.Printf("[netdisk-route-proxy] 公网 DNS 解析 %s 全部失败（可能 UDP 53/DoH 受限），回退系统解析", lowHost)
+			}
 		}
 	}
 
@@ -500,7 +695,23 @@ func (p *UploadRouteProxy) dialViaUpstreamProxy(ctx context.Context, proxyRaw, u
 	return conn, nil
 }
 
-func (p *UploadRouteProxy) resolvePublicDNS(ctx context.Context, host string) (string, bool) {
+func isSuspectIntranetAnswer(ipStr, avoidIP string) bool {
+	if avoidIP != "" && ipStr == avoidIP {
+		return true
+	}
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
+}
+
+func isNonPublicTestHost(host string) bool {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "localhost" || strings.HasSuffix(h, ".invalid") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".test")
+}
+
+func (p *UploadRouteProxy) resolvePublicDNS(ctx context.Context, host, avoidIntranetIP string) (string, bool) {
 	now := time.Now()
 	p.dnsMu.Lock()
 	if e, ok := p.dnsCache[host]; ok && now.Before(e.expiresAt) {
@@ -508,6 +719,7 @@ func (p *UploadRouteProxy) resolvePublicDNS(ctx context.Context, host string) (s
 		return e.ip, true
 	}
 	dnsServers := append([]string(nil), p.dnsAddrs...)
+	dohServers := append([]string(nil), p.dohURLs...)
 	p.dnsMu.Unlock()
 
 	for _, serverAddr := range dnsServers {
@@ -527,17 +739,88 @@ func (p *UploadRouteProxy) resolvePublicDNS(ctx context.Context, host string) (s
 		chosen := ""
 		for _, a := range addrs {
 			if v4 := a.IP.To4(); v4 != nil {
-				chosen = v4.String()
-				break
+				cand := v4.String()
+				if !isSuspectIntranetAnswer(cand, avoidIntranetIP) {
+					chosen = cand
+					break
+				}
 			}
 		}
 		if chosen == "" {
-			chosen = addrs[0].IP.String()
+			continue
 		}
 		p.dnsMu.Lock()
 		p.dnsCache[host] = dnsCacheEntry{ip: chosen, expiresAt: time.Now().Add(60 * time.Second)}
 		p.dnsMu.Unlock()
 		return chosen, true
+	}
+
+	// UDP 53 全部失败或疑似被局域网路由器劫持为内网地址时，自动回退 HTTPS DoH 获取真实公网 A 记录
+	if len(dnsServers) > 0 && len(dohServers) > 0 && !isNonPublicTestHost(host) {
+		if chosen, ok := p.resolvePublicDoH(ctx, host, avoidIntranetIP, dohServers); ok {
+			p.dnsMu.Lock()
+			p.dnsCache[host] = dnsCacheEntry{ip: chosen, expiresAt: time.Now().Add(60 * time.Second)}
+			p.dnsMu.Unlock()
+			return chosen, true
+		}
+	}
+	return "", false
+}
+
+type dohJSONResponse struct {
+	Status int `json:"Status"`
+	Answer []struct {
+		Type int    `json:"type"`
+		Data string `json:"data"`
+	} `json:"Answer"`
+}
+
+func (p *UploadRouteProxy) resolvePublicDoH(ctx context.Context, host, avoidIntranetIP string, dohServers []string) (string, bool) {
+	cli := &http.Client{
+		Transport: &http.Transport{
+			Proxy:               nil,
+			TLSHandshakeTimeout: 2 * time.Second,
+		},
+		Timeout: 2500 * time.Millisecond,
+	}
+	defer cli.CloseIdleConnections()
+
+	for _, endpoint := range dohServers {
+		reqURL := endpoint + "?name=" + url.QueryEscape(host) + "&type=A"
+		reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		var body dohJSONResponse
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&body)
+		_ = resp.Body.Close()
+		cancel()
+		if decErr != nil || resp.StatusCode != http.StatusOK || body.Status != 0 {
+			continue
+		}
+		for _, ans := range body.Answer {
+			if ans.Type != 1 {
+				continue
+			}
+			ip := net.ParseIP(strings.TrimSpace(ans.Data))
+			if ip == nil {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				cand := v4.String()
+				if !isSuspectIntranetAnswer(cand, avoidIntranetIP) {
+					return cand, true
+				}
+			}
+		}
 	}
 	return "", false
 }

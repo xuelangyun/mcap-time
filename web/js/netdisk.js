@@ -5,6 +5,7 @@
  * - 数据上传结束后自动开始上传至「网盘设置」弹框中选定的云端目标路径。
  */
 
+import { formatETA, formatFinishClock } from "./core/format.js";
 import { createNetdiskSettingsController } from "./netdisk-settings.js";
 import { createUploadLogPanel } from "./upload-log.js";
 
@@ -28,17 +29,6 @@ async function apiJSON(url, opts = {}) {
     throw new Error(data.error || `请求失败 (${resp.status})`);
   }
   return data;
-}
-
-function formatDurationSec(sec) {
-  const n = Math.max(0, Math.floor(Number(sec || 0)));
-  if (!n) return "-";
-  const h = Math.floor(n / 3600);
-  const m = Math.floor((n % 3600) / 60);
-  const s = n % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
 }
 
 function formatUnixTime(ts) {
@@ -231,7 +221,6 @@ export function createNetdiskController({
       ? Math.min(100, Math.max(0, Number(sum.overallPercent || 0)))
       : (aSum.total > 0 && (aSum.pending || 0) === 0 && (aSum.uploading || 0) === 0 && ((aSum.uploaded || 0) + (aSum.duplicate || 0)) > 0 ? 100 : 0);
 
-    const etaSec = upSpeed > 0 && remainBytes > 0 ? Math.ceil(remainBytes / upSpeed) : 0;
     const isFolderStopped = (f) => Boolean(f.StoppedBy) || String(f.FolderStatus || "").toLowerCase() === "stopped";
     const isFolderActive = (f) => !isFolderStopped(f) && (
       Boolean(f.IsTransferring) ||
@@ -247,20 +236,35 @@ export function createNetdiskController({
     const isDone = !isTransferring && !hasStoppedFolder && pct >= 100 && (folders.length > 0 || (aSum.uploaded || 0) > 0 || (aSum.duplicate || 0) > 0);
     const isPaused = !isTransferring && hasStoppedFolder && !isDone;
 
+    // 优先采用后端 30 秒平滑速率估算的预计剩余秒数与完成时刻（与「数据上传」保持一致）
+    const rawEtaSec = Number(sum.etaSeconds || 0);
+    const etaSec = isTransferring && !isPaused
+      ? (rawEtaSec > 0 ? rawEtaSec : (upSpeed > 0 && remainBytes > 0 ? remainBytes / upSpeed : 0))
+      : 0;
+    const etaFinishMs = etaSec > 0
+      ? (Number(sum.etaFinishUnixMs || 0) > 0 ? Number(sum.etaFinishUnixMs) : Date.now() + etaSec * 1000)
+      : 0;
+    const etaText = formatETA(etaSec);
+    const finishClock = etaSec > 0 ? formatFinishClock(etaFinishMs) : "";
+
     let boxState = "is-idle";
     let labelText = "等待任务";
-    if (isTransferring && upSpeed > 0) {
+    let labelTitle = "";
+    if (isPaused) {
+      boxState = "is-paused";
+      labelText = "已暂停（保留续传断点）";
+    } else if (isTransferring && etaText !== "-") {
       boxState = "is-active";
-      labelText = snap.stallWarning ? "正在上传网盘（另有目录停滞，详见日志）" : "正在上传网盘";
+      const baseEta = finishClock ? `剩余约 ${etaText} · 预计 ${finishClock} 完成` : `剩余约 ${etaText}`;
+      labelText = snap.stallWarning ? `${baseEta}（另有目录停滞，详见日志）` : baseEta;
+      labelTitle = remainBytes > 0 ? `剩余待传 ${formatBytes(remainBytes)}` : "";
     } else if (snap.stallWarning && !isPaused) {
       boxState = "is-paused";
       labelText = "上传疑似卡住（详见下方 WS 日志）";
+      labelTitle = snap.stallWarning;
     } else if (isTransferring) {
       boxState = "is-active";
-      labelText = "正在上传网盘";
-    } else if (isPaused) {
-      boxState = "is-paused";
-      labelText = "已暂停（保留续传断点）";
+      labelText = "正在上传网盘 · 正在估算剩余时间…";
     } else if (isDone) {
       boxState = "is-done";
       labelText = "网盘传输已全部完成";
@@ -273,6 +277,7 @@ export function createNetdiskController({
     }
     if (el.ndProgressLabel) {
       el.ndProgressLabel.textContent = labelText;
+      el.ndProgressLabel.title = labelTitle;
     }
     if (el.ndProgressStats) {
       el.ndProgressStats.textContent = `${pct.toFixed(1)}% · ${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`;
@@ -288,7 +293,11 @@ export function createNetdiskController({
       const effMode = snap.effectiveRouteMode || (cfgMode === "public" ? "public" : "hosts");
       const lease = snap.intranetLease || {};
       let routeText = effMode === "hosts" ? "内网 1G" : "公网 2G";
-      if (effMode === "hosts" && lease.enabled && lease.heldBySelf) {
+      if (cfgMode === "hosts") {
+        routeText = "内网 1G（手动固定）";
+      } else if (cfgMode === "public") {
+        routeText = "公网 2G（手动固定）";
+      } else if (effMode === "hosts" && lease.enabled && lease.heldBySelf) {
         routeText = lease.pgOnline === false ? "内网 1G（宽限保活 · PG 较慢）" : "内网 1G（上传中 · 本机占用）";
       } else if (lease.fallbackPublic) {
         if (!lease.pgOnline) {
@@ -297,7 +306,7 @@ export function createNetdiskController({
           const holder = lease.holderHostname || lease.holderLocalIp || "其他机器";
           routeText = `公网 2G（1G 内网正由 ${holder} 跑满）`;
         }
-      } else if ((cfgMode === "auto" || cfgMode === "hosts") && lease.enabled && !lease.heldBySelf) {
+      } else if (cfgMode === "auto" && lease.enabled && !lease.heldBySelf) {
         if (lease.holderHostname || lease.holderLocalIp) {
           const holder = lease.holderHostname || lease.holderLocalIp;
           routeText = `自动分流待命（1G 内网正由 ${holder} 使用）`;
@@ -323,7 +332,10 @@ export function createNetdiskController({
     const speedMB = upSpeed / (1024 * 1024);
     const speedMbps = (upSpeed * 8) / 1e6;
     if (el.ndKpiUpSpeed) el.ndKpiUpSpeed.textContent = `${speedMB.toFixed(2)} MB/s`;
-    if (el.ndKpiUpRemain) el.ndKpiUpRemain.textContent = `${speedMbps.toFixed(1)} Mbps · 剩余 ${formatDurationSec(etaSec)}`;
+    if (el.ndKpiUpRemain) {
+      el.ndKpiUpRemain.textContent = `${speedMbps.toFixed(1)} Mbps · 剩余 ${etaText}`;
+      el.ndKpiUpRemain.title = finishClock ? `预计 ${finishClock} 完成` : "";
+    }
 
     if (el.ndKpiDedupCount) el.ndKpiDedupCount.textContent = `${aSum.duplicate || 0} 条`;
     if (el.ndKpiDedupSub) el.ndKpiDedupSub.textContent = `节省 ${formatBytes(aSum.duplicateBytes || 0)} · 哈希库 ${snap.hashCacheCount || 0}`;
@@ -545,7 +557,21 @@ export function createNetdiskController({
           method: "POST",
           body: JSON.stringify({ mode: btn.dataset.ndRoute })
         });
+        if (res.config) {
+          config = res.config;
+        } else if (config) {
+          config.uploadRouteMode = res.mode || btn.dataset.ndRoute;
+        }
         renderRouteSwitch(res.mode || "auto", res.intranetLease);
+        if (latestSnapshot) {
+          latestSnapshot = {
+            ...latestSnapshot,
+            uploadRouteMode: res.mode || latestSnapshot.uploadRouteMode,
+            effectiveRouteMode: res.effectiveMode || latestSnapshot.effectiveRouteMode,
+            intranetLease: res.intranetLease || latestSnapshot.intranetLease
+          };
+          renderStatusRow(latestSnapshot);
+        }
         showNotice(res.message || "上传线路已切换");
       } catch (err) {
         showError(err.message || "切换上传线路失败");

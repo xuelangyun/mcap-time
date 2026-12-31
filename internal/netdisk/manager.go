@@ -197,9 +197,13 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		if len(initHosts) == 0 {
 			initHosts = statsdb.DefaultNetdiskHostMappings()
 		}
-		// 启动初期默认先按 public 建代理，待注入 PG 租约协调器或显式切换后才启用内网 Hosts；
+		// 若已配置为手动固定内网 Hosts，则启动即生效 hosts；否则默认先按 public 建代理，待注入 PG 租约协调器或开传后由 auto 仲裁。
 		// 登录初始化阶段由 BeginPreferHostsForEndpoint 自动对 Endpoint 域名优先走 Hosts。
-		p, err := NewUploadRouteProxy(ctx, "public", initHosts)
+		initProxyMode := "public"
+		if normalizeUploadRouteMode(cfg.UploadRouteMode) == "hosts" {
+			initProxyMode = "hosts"
+		}
+		p, err := NewUploadRouteProxy(ctx, initProxyMode, initHosts)
 		if err != nil {
 			log.Printf("[网盘上传] 启动内置上传路由代理失败: %v", err)
 		} else {
@@ -430,15 +434,48 @@ func (m *Manager) ApplyUploadRouteForUpload(ctx context.Context) (bool, string) 
 	return m.applyUploadRouteWithOptions(frontCtx, true, true)
 }
 
+func formatEffectiveRouteLabel(effMode string) string {
+	if effMode == "hosts" {
+		return "内网 1G (Hosts)"
+	}
+	return "公网 2G (DNS)"
+}
+
+func formatConfiguredRouteLabel(cfgMode string) string {
+	switch normalizeUploadRouteMode(cfgMode) {
+	case "hosts":
+		return "手动内网 1G"
+	case "public":
+		return "手动公网 2G"
+	default:
+		return "自动分流"
+	}
+}
+
 func (m *Manager) applyUploadRouteWithOptions(ctx context.Context, forceAcquire bool, forcePushDaemon bool) (bool, string) {
 	cfg := m.store.GetNetdiskConfig()
+	normCfgMode := normalizeUploadRouteMode(cfg.UploadRouteMode)
 	srcHosts := cfg.HostsMappings
 	if len(srcHosts) == 0 {
 		srcHosts = statsdb.DefaultNetdiskHostMappings()
 	}
-	effectiveMode, leaseSt := m.resolveEffectiveUploadRoute(ctx, cfg.UploadRouteMode, forceAcquire)
+	prevEffMode := ""
 	if m.uploadProxy != nil {
-		m.uploadProxy.UpdateRouting(effectiveMode, srcHosts)
+		prevEffMode = m.uploadProxy.Mode()
+	}
+	effectiveMode, leaseSt := m.resolveEffectiveUploadRoute(ctx, normCfgMode, forceAcquire)
+	closedTunnels := 0
+	if m.uploadProxy != nil {
+		closedTunnels = m.uploadProxy.UpdateRouting(effectiveMode, srcHosts)
+	}
+	if m.hub != nil && (closedTunnels > 0 || (prevEffMode != "" && prevEffMode != effectiveMode)) {
+		if closedTunnels > 0 {
+			m.hub.AppendLog(fmt.Sprintf("⇄ 上传线路切换：%s → %s（模式：%s，已断开 %d 条旧长连接强制切流）",
+				formatEffectiveRouteLabel(prevEffMode), formatEffectiveRouteLabel(effectiveMode), formatConfiguredRouteLabel(normCfgMode), closedTunnels))
+		} else {
+			m.hub.AppendLog(fmt.Sprintf("⇄ 上传线路切换：%s → %s（模式：%s）",
+				formatEffectiveRouteLabel(prevEffMode), formatEffectiveRouteLabel(effectiveMode), formatConfiguredRouteLabel(normCfgMode)))
+		}
 	}
 	if m.daemonCli == nil || m.uploadProxy == nil {
 		if leaseSt.Message != "" {
@@ -477,22 +514,33 @@ func (m *Manager) applyUploadRouteWithOptions(ctx context.Context, forceAcquire 
 		m.lastPushedRoute = effectiveMode
 		m.leaseMu.Unlock()
 	}
+
+	tunnelNote := ""
+	if closedTunnels > 0 {
+		tunnelNote = fmt.Sprintf("，已断开 %d 条旧连接立即切流", closedTunnels)
+	}
+	if normCfgMode == "hosts" {
+		return true, "已手动固定内网 1G（Hosts 路由，不受自动分流限制" + tunnelNote + "）"
+	}
+	if normCfgMode == "public" {
+		return true, "已手动固定公网 2G（公网 DNS 路由，绕过系统 hosts" + tunnelNote + "）"
+	}
 	if leaseSt.FallbackPublic && leaseSt.Message != "" {
-		return true, leaseSt.Message
+		return true, leaseSt.Message + tunnelNote
 	}
 	if effectiveMode == "hosts" {
 		if leaseSt.Enabled && leaseSt.Message != "" {
-			return true, leaseSt.Message
+			return true, leaseSt.Message + tunnelNote
 		}
 		if leaseSt.Enabled {
-			return true, "上传中 · 本机已占用 1G 内网 Hosts 出口（其余机器自动分流 2G 公网）"
+			return true, "上传中 · 本机已占用 1G 内网 Hosts 出口（其余机器自动分流 2G 公网）" + tunnelNote
 		}
-		return true, "上传已切换为内网 Hosts 路由（无需重启守护进程）"
+		return true, "上传已切换为内网 Hosts 路由（无需重启守护进程" + tunnelNote + "）"
 	}
-	if wantsIntranetSlot(cfg.UploadRouteMode) && leaseSt.Enabled && leaseSt.Message != "" {
-		return true, leaseSt.Message
+	if wantsIntranetSlot(normCfgMode) && leaseSt.Enabled && leaseSt.Message != "" {
+		return true, leaseSt.Message + tunnelNote
 	}
-	return true, "上传已切换为公网 DNS 路由（2G 公网出口，绕过系统 hosts）"
+	return true, "上传已切换为公网 DNS 路由（2G 公网出口，绕过系统 hosts" + tunnelNote + "）"
 }
 
 // UpdateDaemonSettings 更新守护进程连接、低 I/O 调优与 Hosts 映射设置

@@ -66,6 +66,11 @@ type liveFolderState struct {
 	activeFiles             map[string]ActiveFileItem
 }
 
+type etaSpeedSample struct {
+	at    time.Time
+	speed int64
+}
+
 // SSEMessage 表示向浏览器推送的单条网盘 SSE 事件
 type SSEMessage struct {
 	Event string
@@ -105,6 +110,7 @@ type Hub struct {
 	wsEverConn   bool
 	liveFolders  map[string]*liveFolderState
 	speedHistory []SpeedPoint
+	etaSamples   []etaSpeedSample // 30 秒时间加权平滑上传速率窗口（用于估算预计剩余时间与预计完成时刻）
 	recentEvents []WSEvent
 	subs         map[int]chan SSEMessage
 	nextSubID    int
@@ -655,6 +661,11 @@ func (h *Hub) refresh(ctx context.Context, force bool) {
 	snap := h.buildSnapshotLocked(now, reachable, initialized, statusText, rawFolders, upRunning, upSuccess, downRunning, downSuccess)
 	stallWarn, probeFolders := h.evaluateStallsLocked(now, reachable, initialized, snap.Folders, snap.AssignedItems)
 	snap.StallWarning = stallWarn
+	if stallWarn != "" && snap.Summary.TotalUploadSpeed <= 0 {
+		// 全部活跃目录均停滞且无上传速率时隐藏预计完成时间，避免误导
+		snap.Summary.ETASeconds = 0
+		snap.Summary.ETAFinishUnixMs = 0
+	}
 	h.snapshot = snap
 	onFolders := h.onFoldersUpdate
 	foldersCopy := append([]FolderProgress(nil), snap.Folders...)
@@ -686,6 +697,7 @@ func (h *Hub) buildSnapshotLocked(
 
 	var folderUpSpeed, folderDownSpeed int64
 	var folderUpRemain, folderDownRemain int64
+	var activeUploadRemainBytes int64
 	activeKeys := make(map[string]struct{}, len(rawFolders))
 	fileCutoff := now.Add(-6 * time.Second).UnixMilli()
 
@@ -802,6 +814,9 @@ func (h *Hub) buildSnapshotLocked(
 			summary.TotalBytes += fp.RunningInfo.TotalSize
 			summary.TotalFinishedBytes += fp.RunningInfo.FinishedFileSize
 			summary.RemainBytes += fp.RemainBytes
+			if !isStopped && fp.SyncMode != 2 {
+				activeUploadRemainBytes += fp.RemainBytes
+			}
 		}
 
 		enrichedFolders = append(enrichedFolders, fp)
@@ -821,6 +836,7 @@ func (h *Hub) buildSnapshotLocked(
 		summary.TotalFinishedBytes += upRunning.TransferDetail.FinishedSize
 		if rem := upRunning.TransferDetail.TotalSize - upRunning.TransferDetail.FinishedSize; rem > 0 {
 			summary.RemainBytes += rem
+			activeUploadRemainBytes += rem
 		}
 	}
 	if downRunning.TransferDetail.RemainFiles > 0 || len(downRunning.TaskList) > 0 {
@@ -841,6 +857,20 @@ func (h *Hub) buildSnapshotLocked(
 	if summary.TotalBytes > 0 {
 		pct := min((float64(summary.TotalFinishedBytes)*100.0)/float64(summary.TotalBytes), 100)
 		summary.OverallPercent = math.Round(pct*10) / 10
+	}
+
+	hasActiveUpload := summary.TransferringCount > 0 || summary.TotalUploadSpeed > 0
+	if hasActiveUpload && activeUploadRemainBytes > 0 {
+		// 对齐「数据上传」：优先使用 30 秒平滑窗口估算总剩余时间与预计完成时刻，吸收文件切换与校验空隙
+		etaSpeed := h.recordAndEstimateUploadSpeedLocked(now, summary.TotalUploadSpeed)
+		if etaSpeed > 0 {
+			etaSec := float64(activeUploadRemainBytes) / etaSpeed
+			summary.ETASeconds = etaSec
+			summary.ETAFinishUnixMs = now.Add(time.Duration(etaSec * float64(time.Second))).UnixMilli()
+		}
+	} else {
+		// 暂停、空闲或已完成时重置历史速率窗口，避免下次开传沿用旧批次速率
+		h.etaSamples = h.etaSamples[:0]
 	}
 
 	if len(h.speedHistory) >= 60 {
@@ -905,6 +935,75 @@ func (h *Hub) broadcast(msg SSEMessage) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	h.broadcastLocked(msg)
+}
+
+const netdiskETASmoothWindow = 30 * time.Second
+
+// recordAndEstimateUploadSpeedLocked 记录本次上传速率采样并计算过去 30 秒时间加权平均速率（B/s）
+func (h *Hub) recordAndEstimateUploadSpeedLocked(now time.Time, currentUpSpeed int64) float64 {
+	if currentUpSpeed < 0 {
+		currentUpSpeed = 0
+	}
+	if n := len(h.etaSamples); n > 0 && now.Sub(h.etaSamples[n-1].at) > netdiskETASmoothWindow {
+		h.etaSamples = h.etaSamples[:0]
+	}
+	if n := len(h.etaSamples); n == 0 {
+		h.etaSamples = append(h.etaSamples, etaSpeedSample{at: now, speed: currentUpSpeed})
+	} else if now.Sub(h.etaSamples[n-1].at) >= 250*time.Millisecond {
+		h.etaSamples = append(h.etaSamples, etaSpeedSample{at: now, speed: currentUpSpeed})
+	} else {
+		h.etaSamples[n-1] = etaSpeedSample{at: now, speed: currentUpSpeed}
+	}
+
+	winStart := now.Add(-netdiskETASmoothWindow)
+	// 裁剪超出窗口的旧采样，最多保留紧贴 winStart 左侧的 1 个锚点以覆盖完整 30 秒区间
+	drop := 0
+	for drop+1 < len(h.etaSamples) && h.etaSamples[drop+1].at.Before(winStart) {
+		drop++
+	}
+	if drop > 0 {
+		h.etaSamples = append([]etaSpeedSample(nil), h.etaSamples[drop:]...)
+	}
+
+	if len(h.etaSamples) <= 1 {
+		return float64(currentUpSpeed)
+	}
+
+	var weightedSum float64
+	var totalSec float64
+	for i := 0; i < len(h.etaSamples)-1; i++ {
+		segStart := h.etaSamples[i].at
+		if segStart.Before(winStart) {
+			segStart = winStart
+		}
+		segEnd := h.etaSamples[i+1].at
+		if !segEnd.After(segStart) {
+			continue
+		}
+		dt := segEnd.Sub(segStart).Seconds()
+		segSpeed := float64(h.etaSamples[i].speed+h.etaSamples[i+1].speed) * 0.5
+		weightedSum += segSpeed * dt
+		totalSec += dt
+	}
+	if last := h.etaSamples[len(h.etaSamples)-1]; now.After(last.at) {
+		segStart := last.at
+		if segStart.Before(winStart) {
+			segStart = winStart
+		}
+		if dt := now.Sub(segStart).Seconds(); dt > 0 {
+			weightedSum += float64(last.speed) * dt
+			totalSec += dt
+		}
+	}
+
+	if totalSec < 0.5 {
+		return float64(currentUpSpeed)
+	}
+	avg := weightedSum / totalSec
+	if avg <= 0 && currentUpSpeed > 0 {
+		return float64(currentUpSpeed)
+	}
+	return avg
 }
 
 func (h *Hub) broadcastLocked(msg SSEMessage) {

@@ -1,8 +1,11 @@
 package netdisk
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1709,4 +1712,255 @@ func TestNetdiskPauseAndResumeLifecycle(t *testing.T) {
 		t.Fatalf("恢复后条目不应停留在 paused，实际: %+v", snapResumed.AssignedItems)
 	}
 }
+
+func TestManualRouteOverrideBypassesIntranetLease(t *testing.T) {
+	hub := &mockIntranetLeaseHub{
+		pgOnline:   true,
+		holderID:   "other_node",
+		holderHost: "PC-OTHER",
+		holderIP:   "10.20.1.99",
+	}
+
+	st := openTestStore(t)
+	mockDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Code":0,"Message":"OK","Data":"running"}`))
+	}))
+	defer mockDaemon.Close()
+	du, _ := url.Parse(mockDaemon.URL)
+	dPort, _ := strconv.Atoi(du.Port())
+	_, _ = st.UpdateNetdiskConfig(func(c *statsdb.NetdiskConfig) {
+		c.DaemonHost = du.Hostname()
+		c.DaemonPort = dPort
+		c.AutoManage = false
+		c.AutoLogin = false
+	})
+
+	mgr, err := NewManager(ManagerOptions{Store: st, StateDir: t.TempDir(), AutoStart: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		mgr.Cancel()
+		if mgr.uploadProxy != nil {
+			_ = mgr.uploadProxy.Close()
+		}
+	}()
+	mgr.SetIntranetLeaseCoordinator(&mockLeaseClient{hub: hub, clientID: "self_node", hostname: "PC-SELF", localIP: "10.20.1.10"})
+
+	// 1. 空闲态 + 他机占满 1G 槽位时，手动切换「内网 1G (hosts)」必须立即生效，不得被 PG 租约拦回 public
+	cfg, applied, _, err := mgr.SwitchUploadRoute(context.Background(), "hosts", nil)
+	if err != nil || !applied || cfg.UploadRouteMode != "hosts" {
+		t.Fatalf("手动切内网 1G 失败: mode=%q applied=%v err=%v", cfg.UploadRouteMode, applied, err)
+	}
+	eff, leaseSt := mgr.IntranetLeaseSnapshot()
+	if eff != "hosts" || leaseSt.FallbackPublic || mgr.uploadProxy.Mode() != "hosts" {
+		t.Fatalf("手动切内网 1G 应立即生效 hosts，实际 eff=%s proxy=%s st=%+v", eff, mgr.uploadProxy.Mode(), leaseSt)
+	}
+
+	// 2. PG 离线/禁用时，开传或后台同步仍必须保持手动 hosts 不回落公网
+	hub.pgOnline = false
+	mgr.assignedMu.Lock()
+	mgr.assigned["t1/ep1"] = &AssignedEpisodeItem{ID: "t1/ep1", Status: "uploading"}
+	mgr.assignedMu.Unlock()
+	_, _ = mgr.ApplyUploadRouteForUpload(context.Background())
+	eff, leaseSt = mgr.IntranetLeaseSnapshot()
+	if eff != "hosts" || leaseSt.FallbackPublic || mgr.uploadProxy.Mode() != "hosts" {
+		t.Fatalf("PG 离线时手动内网 1G 不应回落公网，实际 eff=%s proxy=%s st=%+v", eff, mgr.uploadProxy.Mode(), leaseSt)
+	}
+
+	// 3. 切回 auto 后在 PG 在线且槽位空闲时自动抢占 1G，再手动切公网 2G 应立即释放 PG 槽位并切回 public
+	hub.pgOnline = true
+	hub.holderID = ""
+	_, _, _, err = mgr.SwitchUploadRoute(context.Background(), "auto", nil)
+	if err != nil {
+		t.Fatalf("切回 auto 失败: %v", err)
+	}
+	if effAuto, stAuto := mgr.IntranetLeaseSnapshot(); effAuto != "hosts" || !stAuto.HeldBySelf || hub.holderID != "self_node" {
+		t.Fatalf("切回 auto 上传中应抢占 PG 槽位，实际 eff=%s holder=%q st=%+v", effAuto, hub.holderID, stAuto)
+	}
+
+	cfgPub, appliedPub, _, err := mgr.SwitchUploadRoute(context.Background(), "public", nil)
+	if err != nil || !appliedPub || cfgPub.UploadRouteMode != "public" {
+		t.Fatalf("手动切公网 2G 失败: mode=%q applied=%v err=%v", cfgPub.UploadRouteMode, appliedPub, err)
+	}
+	if effPub, stPub := mgr.IntranetLeaseSnapshot(); effPub != "public" || stPub.HeldBySelf || mgr.uploadProxy.Mode() != "public" || hub.holderID != "" {
+		t.Fatalf("手动切公网 2G 应立即生效并释放 PG 槽位，实际 eff=%s proxy=%s holder=%q st=%+v", effPub, mgr.uploadProxy.Mode(), hub.holderID, stPub)
+	}
+}
+
+func TestUploadRouteProxyDropsActiveConnectTunnelsOnSwitch(t *testing.T) {
+	// 启动本地回显 TCP 服务模拟内网目标端口
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	_, echoPort, _ := net.SplitHostPort(echoLn.Addr().String())
+
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mappings := []statsdb.NetdiskHostMapping{
+		{IP: "127.0.0.1", Host: "oss.simiyun.cn"},
+		{IP: "127.0.0.1", Host: "disk.simiyun.cn"},
+	}
+	proxy, err := NewUploadRouteProxy(ctx, "hosts", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	proxy.dnsAddrs = nil
+	proxy.dohURLs = nil
+
+	// 验证子域名后缀匹配（bucket1.oss.simiyun.cn -> 127.0.0.1）与公网绕过 hosts 判断（含同主域兄弟子域）
+	proxy.mu.RLock()
+	subIP, subOK := proxy.lookupHostMappingLocked("bucket1.oss.simiyun.cn")
+	bypassSub := proxy.shouldBypassLocalHostsLocked("bucket1.oss.simiyun.cn")
+	bypassSibling := proxy.shouldBypassLocalHostsLocked("cdn.simiyun.cn")
+	bypassOther := proxy.shouldBypassLocalHostsLocked("example.org")
+	proxy.mu.RUnlock()
+	if !subOK || subIP != "127.0.0.1" {
+		t.Fatalf("子域名应匹配父域内网 Hosts 映射，实际 ok=%v ip=%q", subOK, subIP)
+	}
+	if !bypassSub || !bypassSibling || bypassOther {
+		t.Fatalf("公网 DNS 绕过 hosts 匹配结果异常: sub=%v sibling=%v other=%v", bypassSub, bypassSibling, bypassOther)
+	}
+
+	// 经由代理建立一条 CONNECT 长连接隧道，验证收发正常
+	rawConn, err := net.DialTimeout("tcp", proxy.addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("连接本地代理失败: %v", err)
+	}
+	defer rawConn.Close()
+
+	target := net.JoinHostPort("bucket1.oss.simiyun.cn", echoPort)
+	_, err = io.WriteString(rawConn, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(rawConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		t.Fatalf("CONNECT 建连应返回 200，实际 line=%q err=%v", statusLine, err)
+	}
+	for {
+		line, rErr := br.ReadString('\n')
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	if _, err := io.WriteString(rawConn, "ping\n"); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := br.ReadString('\n')
+	if err != nil || reply != "ping\n" {
+		t.Fatalf("CONNECT 隧道应正常转发数据，实际 reply=%q err=%v", reply, err)
+	}
+
+	// 热切换至 public 模式：必须主动断开旧 CONNECT 长连接隧道，避免上传继续复用旧出口
+	closedCnt := proxy.UpdateRouting("public", mappings)
+	if closedCnt != 1 {
+		t.Fatalf("路由热切换应主动断开 1 条活跃 CONNECT 隧道，实际 closed=%d", closedCnt)
+	}
+
+	_ = rawConn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	if n, rErr := br.Read(buf); rErr == nil {
+		t.Fatalf("旧 CONNECT 隧道应已被立即断开，却仍读取到 %d 字节", n)
+	}
+}
+
+func TestHubSmoothUploadETAAndFinishClock(t *testing.T) {
+	cli := NewDaemonClient("127.0.0.1", 63998, "")
+	hub := NewHub(cli, nil, nil)
+
+	const mb = int64(1024 * 1024)
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+
+	activeDir := FolderInfo{
+		SyncMode:      1,
+		LocalRootPath: `D:\data\taskA`,
+		FolderStatus:  "transferring",
+		IsTransferring: true,
+		RunningInfo: RunningInfo{
+			TotalSize:        1000 * mb,
+			FinishedFileSize: 200 * mb,
+		},
+	}
+	pausedDir := FolderInfo{
+		SyncMode:      1,
+		StoppedBy:     "user",
+		LocalRootPath: `D:\data\taskPaused`,
+		FolderStatus:  "stopped",
+		RunningInfo: RunningInfo{
+			TotalSize:        500 * mb,
+			FinishedFileSize: 100 * mb,
+		},
+	}
+
+	// 1. 刚起步收到 100 MB/s：剩余活跃字节 800 MB（忽略已暂停目录的 400 MB），ETA 应为 8 秒且预计完成时刻晚于 t0
+	hub.mu.Lock()
+	hub.liveFolders[normalizePathKey(activeDir.LocalRootPath)] = &liveFolderState{
+		uploadSpeed:   100 * mb,
+		totalBytes:    1000 * mb,
+		finishedBytes: 200 * mb,
+		updatedAt:     t0,
+	}
+	snap0 := hub.buildSnapshotLocked(t0, true, true, "running", []FolderInfo{activeDir, pausedDir}, FileListData{}, FileListData{}, FileListData{}, FileListData{})
+	hub.mu.Unlock()
+
+	if snap0.Summary.ETASeconds < 7.9 || snap0.Summary.ETASeconds > 8.1 {
+		t.Fatalf("初始 ETA 应约为 8.0s（排除已暂停目录剩余字节），实际 %.2fs", snap0.Summary.ETASeconds)
+	}
+	if wantFinish := t0.Add(8 * time.Second).UnixMilli(); snap0.Summary.ETAFinishUnixMs != wantFinish {
+		t.Fatalf("预计完成时间戳不匹配: got=%d want=%d", snap0.Summary.ETAFinishUnixMs, wantFinish)
+	}
+
+	// 2. 持续 10s 保持 100 MB/s 后，在第 12s 遇到文件切换短暂降速到 0 B/s：30s 平滑窗应维持有效平滑 ETA，不会瞬间归零
+	t10 := t0.Add(10 * time.Second)
+	t12 := t0.Add(12 * time.Second)
+	hub.mu.Lock()
+	hub.liveFolders[normalizePathKey(activeDir.LocalRootPath)].updatedAt = t10
+	hub.liveFolders[normalizePathKey(activeDir.LocalRootPath)].finishedBytes = 400 * mb
+	_ = hub.buildSnapshotLocked(t10, true, true, "running", []FolderInfo{activeDir}, FileListData{}, FileListData{}, FileListData{}, FileListData{})
+
+	hub.liveFolders[normalizePathKey(activeDir.LocalRootPath)].uploadSpeed = 0
+	hub.liveFolders[normalizePathKey(activeDir.LocalRootPath)].updatedAt = t12
+	snapDip := hub.buildSnapshotLocked(t12, true, true, "running", []FolderInfo{activeDir}, FileListData{}, FileListData{}, FileListData{}, FileListData{})
+	hub.mu.Unlock()
+
+	if snapDip.Summary.ETASeconds <= 0 || snapDip.Summary.ETAFinishUnixMs <= t12.UnixMilli() {
+		t.Fatalf("文件切换短暂 0 速率时平滑 ETA 不应归零: eta=%.2fs finish=%d", snapDip.Summary.ETASeconds, snapDip.Summary.ETAFinishUnixMs)
+	}
+
+	// 3. 全部暂停后 ETA 与历史平滑采样窗应立即归零
+	t15 := t0.Add(15 * time.Second)
+	hub.mu.Lock()
+	snapPaused := hub.buildSnapshotLocked(t15, true, true, "running", []FolderInfo{pausedDir}, FileListData{}, FileListData{}, FileListData{}, FileListData{})
+	sampleCountAfterPause := len(hub.etaSamples)
+	hub.mu.Unlock()
+
+	if snapPaused.Summary.ETASeconds != 0 || snapPaused.Summary.ETAFinishUnixMs != 0 || sampleCountAfterPause != 0 {
+		t.Fatalf("暂停后应清零 ETA 并重置平滑采样窗: eta=%.2f finish=%d samples=%d", snapPaused.Summary.ETASeconds, snapPaused.Summary.ETAFinishUnixMs, sampleCountAfterPause)
+	}
+}
+
+
 

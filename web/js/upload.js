@@ -1,4 +1,5 @@
 import { createTableCell, createPlainHeaderCell } from "./core/dom.js";
+import { formatETA, formatFinishClock } from "./core/format.js";
 import { createUploadLogPanel } from "./upload-log.js";
 import { createUploadQCController } from "./upload-qc.js";
 
@@ -410,36 +411,6 @@ export function createUploadController({ state, el, loadDirectory, formatHMS, fo
 
   function formatSecHMS(sec) {
     return formatHMS(Math.max(0, Number(sec || 0)) * 1e9);
-  }
-
-  function formatETA(sec) {
-    if (!Number.isFinite(sec) || sec <= 0) return "-";
-    const total = Math.ceil(sec);
-    const d = Math.floor(total / 86400);
-    const h = Math.floor((total % 86400) / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (d > 0) return `${d}天${h}小时${String(m).padStart(2, "0")}分`;
-    if (h > 0) return `${h}小时${String(m).padStart(2, "0")}分`;
-    if (m > 0) return `${m}分${String(s).padStart(2, "0")}秒`;
-    return `${s}秒`;
-  }
-
-  function formatFinishClock(unixMs) {
-    if (!Number.isFinite(unixMs) || unixMs <= 0) return "";
-    const finish = new Date(unixMs);
-    if (Number.isNaN(finish.getTime())) return "";
-    const now = new Date();
-    const hh = String(finish.getHours()).padStart(2, "0");
-    const mm = String(finish.getMinutes()).padStart(2, "0");
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const startOfFinishDay = new Date(finish.getFullYear(), finish.getMonth(), finish.getDate()).getTime();
-    const dayDiff = Math.round((startOfFinishDay - startOfToday) / 86400000);
-    if (dayDiff === 0) return `${hh}:${mm}`;
-    if (dayDiff === 1) return `明日 ${hh}:${mm}`;
-    const mo = String(finish.getMonth() + 1).padStart(2, "0");
-    const da = String(finish.getDate()).padStart(2, "0");
-    return `${mo}-${da} ${hh}:${mm}`;
   }
 
   function bindEvents() {

@@ -115,7 +115,7 @@ func (m *Manager) isActivelyUploadingNetdisk() bool {
 
 func wantsIntranetSlot(configuredMode string) bool {
 	m := strings.ToLower(strings.TrimSpace(configuredMode))
-	return m == "" || m == "auto" || m == "hosts"
+	return m == "" || m == "auto"
 }
 
 func (m *Manager) intranetLeaseLoop() {
@@ -138,7 +138,7 @@ func (m *Manager) intranetLeaseLoop() {
 			nextInterval := intranetLeaseRenewInterval
 			if coord != nil {
 				uploading := m.isActivelyUploadingNetdisk()
-				// 仅当正在上传且允许走内网（auto/hosts），或本机此前持有租约（空闲/切公网需释放）时才同步 PG 租约
+				// 仅当处于 auto 自动分流且正在上传，或本机此前持有租约（空闲/切手动模式需释放）时才同步 PG 租约
 				if wasHeld || (wantsIntranetSlot(cfg.UploadRouteMode) && uploading) {
 					tickCtx, cancel := context.WithTimeout(m.ctx, intranetLeaseBgTimeout)
 					_, _ = m.applyUploadRouteWithOptions(tickCtx, false, false)
@@ -164,18 +164,19 @@ func (m *Manager) intranetLeaseLoop() {
 }
 
 // resolveEffectiveUploadRoute 根据用户配置、当前是否正在上传网盘以及 PostgreSQL 内网 1G 槽位，决定实际生效的路由模式（public | hosts）。
-// 设计目标：内网出口 1G、公网出口 2G，通过 PG 确保同一时间仅 1 台正在上传网盘的机器走 1G 内网，其余上传机器走 2G 公网，合计跑满 3G 总带宽。
-// 抗带宽拥塞规则：
-// 1. 用户配置为 public：固定走 2G 公网，若此前持有内网槽位则立即释放；
-// 2. 用户配置为 auto / hosts 且未启用 PG 协调器：兼容单机/无 PG 单测模式，直接生效 hosts；
-// 3. 用户配置为 auto / hosts 且启用 PG 协调器：
+// 设计目标：内网出口 1G、公网出口 2G，通过 PG 确保同一时间仅 1 台处于 auto 模式的上传机器走 1G 内网，其余上传机器走 2G 公网，合计跑满 3G 总带宽。
+// 路由仲裁规则：
+// 1. 用户手动选择 public：强制固定走 2G 公网，若此前持有内网槽位则立即释放；
+// 2. 用户手动选择 hosts：强制固定走 1G 内网 Hosts（不受上传状态、PG 离线或他机占槽限制），若此前因 auto 持有槽位则顺带释放；
+// 3. 用户选择 auto 且未启用 PG 协调器：兼容单机/无 PG 单测模式，直接生效 hosts；
+// 4. 用户选择 auto 且启用 PG 协调器：
 //    - 仅当「正在上传网盘」或 forceAcquire=true（即将开传）时向 PG 抢占/续租唯一的 1G 内网槽位；
 //    - 抢到槽位则走 1G 内网（hosts）；已被另一台正在上传的机器占满，则自动分流走 2G 公网（public）；
 //    - 若本机已持有有效租约，且在 1G 网口打满时偶发 PG 续租超时（!PGOnline），只要本地租约距过期仍留有 >= 12s 安全余量，
 //      则继续保持 1G 内网不抖动、不回切公网，并加快后台续租重试；仅宽限期真正耗尽才安全切回 2G 公网；
 //    - 当前未在上传网盘（空闲/已暂停/已传完）：不占用 1G 内网槽位，若此前持有则立即释放供其他正在上传的机器利用。
 func (m *Manager) resolveEffectiveUploadRoute(ctx context.Context, configuredMode string, forceAcquire bool) (effectiveMode string, status IntranetLeaseStatus) {
-	wantHosts := wantsIntranetSlot(configuredMode)
+	normMode := normalizeUploadRouteMode(configuredMode)
 
 	m.leaseMu.RLock()
 	coord := m.leaseCoord
@@ -183,29 +184,51 @@ func (m *Manager) resolveEffectiveUploadRoute(ctx context.Context, configuredMod
 	wasHeld := prevStatus.HeldBySelf
 	m.leaseMu.RUnlock()
 
-	if coord == nil {
-		if wantHosts {
-			return "hosts", IntranetLeaseStatus{Enabled: false, HeldBySelf: true}
-		}
-		return "public", IntranetLeaseStatus{Enabled: false}
-	}
-
-	if !wantHosts {
-		if wasHeld {
+	if normMode == "public" {
+		if coord != nil && wasHeld {
 			relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			_ = coord.ReleaseIntranetLease(relCtx)
 			cancel()
 		}
 		st := IntranetLeaseStatus{
-			Enabled:    true,
-			PGOnline:   true,
+			Enabled:    coord != nil,
+			PGOnline:   coord != nil && prevStatus.PGOnline,
 			HeldBySelf: false,
+			Message:    "手动固定 2G 公网出口（绕过系统 hosts）",
 		}
 		m.leaseMu.Lock()
 		m.leaseStatus = st
 		m.effectiveRoute = "public"
 		m.leaseMu.Unlock()
 		return "public", st
+	}
+
+	if normMode == "hosts" {
+		if coord != nil && wasHeld {
+			relCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = coord.ReleaseIntranetLease(relCtx)
+			cancel()
+		}
+		st := IntranetLeaseStatus{
+			Enabled:    coord != nil,
+			PGOnline:   coord != nil && prevStatus.PGOnline,
+			HeldBySelf: false,
+			Message:    "手动固定 1G 内网 Hosts 出口（不受自动分流与 PG 租约限制）",
+		}
+		m.leaseMu.Lock()
+		m.leaseStatus = st
+		m.effectiveRoute = "hosts"
+		m.leaseMu.Unlock()
+		return "hosts", st
+	}
+
+	if coord == nil {
+		st := IntranetLeaseStatus{Enabled: false, HeldBySelf: true}
+		m.leaseMu.Lock()
+		m.leaseStatus = st
+		m.effectiveRoute = "hosts"
+		m.leaseMu.Unlock()
+		return "hosts", st
 	}
 
 	uploading := forceAcquire || m.isActivelyUploadingNetdisk()
